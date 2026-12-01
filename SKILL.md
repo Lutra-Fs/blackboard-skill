@@ -1,87 +1,59 @@
 ---
 name: blackboard
-description: Capture Blackboard Learn course pages and linked files, examine acquisition gaps, or apply reviewed archive changes.
+description: "Capture Blackboard Learn course pages and linked files, inspect acquisition coverage and gaps, or apply reviewed archive changes."
 ---
 
 # Blackboard
 
-Get course evidence and keep its source mappings.
-Use `scripts/blackboard_cli.py` with Python 3.11 or later.
-Replace `<SKILL_ROOT>` with the installed skill directory in the commands below.
-The caller supplies authentication and interprets course content.
+Capture Blackboard Learn course evidence and maintain verifiable source mappings via `scripts/blackboard_cli.py` (Python 3.11+). Resolve `<SKILL_ROOT>` to this skill's directory. The caller supplies authentication and interprets course content.
 
-## 1. Choose the operation
+## Requirements language
 
-Use sufficient local evidence before you request new data.
-Use one existing archive directory for each course.
+In this skill and its references, `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, and `MAY` carry BCP 14 meanings ([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119), [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)) only when capitalized.
 
-| Requested result | Operation | Completion condition |
+## 1. Select operation
+
+Check existing local archive evidence before requesting fresh captures; maintain one archive directory per course.
+
+| Goal | Operation | Done when |
 |---|---|---|
-| Read existing material | Read archived pages and use `files` | Identify readable evidence and any missing or stale sources. |
-| Get current pages | `capture` | `data.published` and `data.crawl.complete` are true. Files can stay undownloaded. |
-| Get current pages and files | `sync` | Get requested resources or report partial coverage with gaps and exclusions. |
-| Fill archive gaps | `fetch` | Get selected resources or report their remaining failures. |
-| Apply reviewed archive changes | `change diff`, then `change apply` | Record the reviewed resource decisions and file actions. |
+| Read existing material | Read archived pages + `files` | Readable evidence and missing/stale sources identified |
+| Capture current pages | `capture` | `data.published == true` and `data.crawl.complete == true` (files optional) |
+| Capture pages + linked files | `sync` | Requested resources acquired, or partial coverage reported with `gaps` and `excluded` |
+| Fill archive gaps | `fetch` | Selected resources acquired, or remaining failures reported |
+| Apply reviewed archive changes | `change diff` → `change apply` | Reviewed resource decisions and file actions recorded |
 
-Use a course URL for the first capture or sync:
+First capture/sync uses a course URL (or course ID + `--site`):
 
 ```bash
 python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" sync \
   https://learn.example.edu/ultra/courses/_123_1/outline --root DIR
-```
 
-For a course ID, supply a site on the first capture:
-
-```bash
 python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" capture \
   _123_1 --site https://learn.example.edu --root DIR
 ```
 
-For an existing snapshot, use `fetch --root DIR`.
-Later commands use the archive's site context.
-Offline inspection needs neither a browser nor a course argument.
+Subsequent `fetch --root DIR` and offline commands reuse the archive's stored site context (offline inspection needs no browser or course argument).
 
-## 2. Prepare access
+## 2. Prepare browser access
 
-For protected requests, use a signed-in `ego-browser`, `browser-use`, or `kimi-webbridge` browser.
-If automatic selection chooses another browser, set `--browser-backend`.
-For browser profiles or login recovery, read [authentication](references/authentication.md).
-For optional services or trusted hosts, read [site configuration](references/site-configuration.md).
+Protected requests require a signed-in `ego-browser`, `browser-use`, or `kimi-webbridge` session (pin via `--browser-backend` when needed). Read [`references/authentication.md`](references/authentication.md) for profile/login recovery and [`references/site-configuration.md`](references/site-configuration.md) for optional services or trusted hosts.
 
-## 3. Do the operation and examine the result
+## 3. Execute and verify coverage
 
-For a first full archive, examine `status`, `files`, and `validate`.
-Examine completion against the requested scope.
-A successful command can leave unavailable resources in `data.gaps`.
-Full acquisition requires `data.coverage.complete`.
-For a selected resource, examine its result and registered file presence.
-Unrelated gaps do not block completion of a targeted task.
+- For a first full archive, inspect `status`, `files`, and `validate`.
+- Evaluate completion against the requested scope: a zero exit can still leave items in `data.gaps`; full acquisition requires `data.coverage.complete == true`. Unrelated gaps do not block a targeted resource task.
+- Report `data.coverage`, `data.gaps`, and `data.excluded` separately (`excluded` records scope boundaries, not acquired files). Check registered paths and `present` via `files`.
+- Paginate JSON listings until `data.next_offset` is `null`. Page hierarchy and file provenance rules live in [`references/hierarchy-sync.md`](references/hierarchy-sync.md).
+- On `blackboard.browser_session_required`, repair login in the same browser profile and run the command in `errors[].solution`. Interrupted runs, damaged state, or caption gaps → [`references/archive-state.md`](references/archive-state.md).
 
-Use `data.coverage`, `data.gaps`, and `data.excluded` in the acquisition report.
-Exclusions describe scope, not acquired files.
-Use `files` to examine registered paths and the `present` field.
-For JSON pages, continue with `data.next_offset` until it is null.
-For page hierarchy and file sources, read [source mappings](references/hierarchy-sync.md).
+## 4. Reviewed archive changes
 
-For `blackboard.browser_session_required`, repair login in the same browser profile.
-Use the command in `errors[].solution` after access returns.
-For interrupted work, damaged state, or caption gaps, read [archive recovery](references/archive-state.md).
+1. Run `change diff --root DIR` to inspect page changes, file hashes, local edits, and gaps; compare actual content before selecting files to keep.
+2. Read [`references/change-plan.md`](references/change-plan.md) before authoring or applying a plan.
+3. Preview via `change apply PLAN.json --root DIR --dry-run`, then apply strictly within the user's authorized scope.
+4. A missing upstream source MUST NOT trigger automatic local deletion (source withdrawals appear as reviewable changes). Run `fetch` only when the task also requires acquiring new files.
 
-## 4. Review changes when requested
+## CLI contract
 
-Use `change diff --root DIR` to examine page changes, file hashes, local edits, and resource gaps.
-Compare the actual source content before you select files to keep.
-Read [change plans](references/change-plan.md) before you make or apply a plan.
-Preview the plan with `change apply PLAN.json --root DIR --dry-run`.
-Apply the plan within the user's authorized scope.
-
-A missing source does not authorize local deletion.
-Plan application records decisions and file actions.
-Get files with `fetch` only when the task also requires acquisition.
-
-## Result reference
-
-For output fields, exit codes, and preview behavior, read [the CLI contract](SPEC.md#results).
-Use command help for other options.
-Use `request get` for raw JSON reads.
-Keep coursework submission, grades, and citation resolution with the caller.
+Output schema, exit codes, and preview semantics live in [`SPEC.md#results`](SPEC.md#results); check `--help` for additional flags. Use `request get` for raw JSON reads. Coursework submission, grading, and citation resolution stay with the calling workflow.

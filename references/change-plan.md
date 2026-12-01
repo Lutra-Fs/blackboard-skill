@@ -73,7 +73,7 @@ Use resource decisions only when evidence supports the individual resource decis
 | `remove_old` | Remove the reviewed old file and keep the new file. |
 
 Both file references need registered paths relative to the course archive and reviewed actual SHA-256 hashes.
-The new file must already exist.
+The new file MUST already exist.
 The CLI checks all deletion entries before it changes files.
 
 If a different resource replaces an active resource's only file version, explicitly exclude the superseded resource.
