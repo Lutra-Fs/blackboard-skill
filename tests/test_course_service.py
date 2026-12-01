@@ -576,6 +576,34 @@ class AcquisitionTransactionTests(unittest.TestCase):
             self.assertEqual(db.recover(), [acq.attempt])
             self.assertTrue(db.reusable(key, 'snap'))
             self.assertEqual(db.files(key=key)[0]['path'], 'reading.pdf')
+            self.assertFalse(acq.stage.parent.exists())
+
+    def test_recover_cleans_interrupted_and_stale_staging(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            with self.assertRaises(RuntimeError):
+                with db.acquisition(key, 'snap') as acq:
+                    stage = acq.stage
+                    (stage / 'partial.pdf').write_bytes(PDF)
+                    raise RuntimeError('simulated interruption')
+            interrupted_dir = stage.parent
+            stage.mkdir(parents=True)
+            (stage / 'partial.pdf').write_bytes(PDF)
+
+            empty_orphan = self.root / '_blackboard/staging/orphan-attempt'
+            empty_orphan.mkdir(parents=True)
+            (empty_orphan / self.root.name).mkdir()
+
+            unknown = self.root / '_blackboard/staging/unknown-attempt'
+            unknown.mkdir(parents=True)
+            (unknown / self.root.name / 'unreviewed.json').parent.mkdir(parents=True)
+            (unknown / self.root.name / 'unreviewed.json').write_text('{}')
+
+            self.assertEqual(db.recover(), [])
+            self.assertFalse(interrupted_dir.exists())
+            self.assertFalse(empty_orphan.exists())
+            self.assertTrue(unknown.exists())
 
 
 class ResourceDecisionOfflineTests(unittest.TestCase):

@@ -445,7 +445,7 @@ class Store:
         staging directory so ``recover()`` can settle it.
         """
         attempt = self.start(key, snapshot)
-        stage = safe_archive_path(self.root, Path('_blackboard/staging') / attempt / self.root.name)
+        stage = self._stage_path(attempt)
         stage.mkdir(parents=True, exist_ok=False)
         record = Acquisition(attempt, stage)
         try:
@@ -474,6 +474,14 @@ class Store:
             _, row = self.attempt(attempt)
             if row['status'] != 'prepared':
                 shutil.rmtree(stage.parent)
+
+    def _stage_path(self, attempt: str) -> Path:
+        return safe_archive_path(self.root, Path('_blackboard/staging') / attempt / self.root.name)
+
+    def _remove_stage(self, attempt: str) -> None:
+        stage_parent = self._stage_path(attempt).parent
+        if stage_parent.exists():
+            shutil.rmtree(stage_parent)
 
     def _collect_stage_sources(self, stage: Path) -> list[tuple[Path, Path]]:
         """Gather provider output files, rewriting embedded staging paths.
@@ -510,11 +518,51 @@ class Store:
                 recovered.append(pending['id'])
             else:
                 self.finish(pending['id'], 'interrupted', {'error': 'Acquisition interrupted before preparation'})
+            self._remove_stage(pending['id'])
         for run in self._data['runs']:
             if run['status'] == 'running':
                 run.update(status='interrupted', finished_at=datetime.now(timezone.utc).isoformat())
         self.save()
+        self._cleanup_stale_staging()
         return recovered
+
+    def _cleanup_stale_staging(self) -> None:
+        staging_root = safe_archive_path(self.root, Path('_blackboard/staging'))
+        if not staging_root.is_dir():
+            return
+        active_attempts = {
+            resource['pending']['id']
+            for resource in self._data['resources'].values()
+            if resource.get('pending')
+        }
+        settled_attempts = {
+            evidence['attempt_id']
+            for resource in self._data['resources'].values()
+            for evidence in resource.get('files', [])
+            if evidence.get('attempt_id')
+        }
+        for resource in self._data['resources'].values():
+            for slot in ('success', 'failure'):
+                if resource.get(slot, {}).get('id'):
+                    settled_attempts.add(resource[slot]['id'])
+        for attempt_dir in list(staging_root.iterdir()):
+            if not attempt_dir.is_dir() or attempt_dir.is_symlink():
+                continue
+            if attempt_dir.name in active_attempts:
+                continue
+            course_stage = attempt_dir / self.root.name
+            if not course_stage.is_dir() or course_stage.is_symlink():
+                continue
+            if any(path.name != self.root.name for path in attempt_dir.iterdir()):
+                continue
+            has_content = any(path.is_file() or path.is_symlink()
+                              for path in course_stage.rglob('*'))
+            if attempt_dir.name in settled_attempts or not has_content:
+                shutil.rmtree(attempt_dir)
+        try:
+            staging_root.rmdir()
+        except OSError:
+            pass
 
     def run(self, command, data, *, run_id=None, status='complete'):
         key = run_id or uuid.uuid4().hex
