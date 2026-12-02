@@ -4,12 +4,9 @@ Read this document for optional service origins and trusted attachment hosts.
 
 ## Supply the site
 
-Use a full course URL or a course ID with `--site URL`.
-Protected requests need a signed-in browser.
-The project has no institutional preset.
-Later commands use the site context recorded in the archive.
+Supply a full course URL or a course ID with `--site URL` on the first capture (the project has no institutional preset); subsequent commands reuse the site context recorded in the archive.
 
-For optional integrations, use `--site-config PATH` instead of `--site`:
+For optional integrations or custom trusted hosts, pass `--site-config PATH` instead of `--site`:
 
 ```json
 {
@@ -25,21 +22,16 @@ For optional integrations, use `--site-config PATH` instead of `--site`:
 
 | Field | Behavior |
 |---|---|
-| `origin` | Required Blackboard site origin. The site's host is trusted for attachments. |
+| `origin` | Required Blackboard site origin. Its exact origin (scheme, host, port) is trusted for attachments. |
 | `trusted_hosts` | Additional explicitly trusted attachment hosts. |
-| `trusted_host_suffixes` | Explicitly trusted host suffixes with multiple labels. |
+| `trusted_host_suffixes` | Explicitly trusted host suffixes with multiple labels (e.g. `example.edu`). |
 | `leganto_origin` | Origin for the optional reading-list integration. |
 | `panopto_origin` | Origin for the optional Panopto integration. |
-| `display_timezone` | Display timezone. The default is UTC. |
+| `display_timezone` | Display timezone (IANA name; default `UTC`). |
 | `ultra_supported` | Set `false` to disable Ultra discovery and route shells. |
 
-Missing integration origins leave those integrations unavailable.
-Ordinary course capture stays usable.
+Omitting integration origins leaves those integrations unavailable while ordinary course capture stays usable.
 
 ## Select trusted hosts
 
-Explicit sites and trusted hosts can use internal addresses, including IPv4 and IPv6.
-TLS certificate verification stays enabled.
-An explicitly selected HTTP site uses HTTP.
-Prefer HTTPS where the site supports it.
-Site or file host selection does not authorize unrelated internal redirect targets.
+Explicitly configured sites and trusted hosts can use internal addresses (including IPv4 and IPv6) and HTTP when specified (prefer HTTPS where supported); TLS certificate verification stays enabled. Redirects to unrelated internal or loopback hosts remain rejected.

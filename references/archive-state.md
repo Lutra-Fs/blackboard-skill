@@ -4,61 +4,40 @@
 
 Read this section after an interrupted operation or a resource failure.
 
-Use the returned facts when they are current.
-If required information is missing or stale, examine `status`.
-Use the command in `errors[].solution` when an error gives recovery instructions.
+Use current command output first, inspect `status` when facts are missing or stale, and run the command in `errors[].solution` when recovery instructions are given.
 
 | Need | Action |
 |---|---|
-| Get missing or failed resources in the default scope | Use `fetch --root DIR`. Completed files stay reusable. |
-| Retry selected resources | Add `--asset ID`. |
+| Get missing or failed resources in the default scope | Run `fetch --root DIR`. Completed files stay reusable. |
+| Retry selected resources | Add `--asset ID` (repeatable). |
 | Recheck a completed resource | Add `--refresh`. Earlier versions stay available. |
-| Retry an unavailable or excluded resource | Apply a `fetch` decision before acquisition. Read [change plans](change-plan.md). |
+| Retry an unavailable or excluded resource | Apply a `fetch` decision first. Read [change plans](change-plan.md). |
 | Restore protected access | Read [authentication](authentication.md). |
 
-A new acquisition failure can leave partial coverage and a nonzero exit code.
-Confirmed unavailable resources stay gaps.
-Scope exclusions appear separately.
-Completed files stay available after later failures.
-Unfinished work can restart.
-Read commands and dry-runs examine or preview work without recovery actions.
-
-Gap entries include `asset_id`, `decision`, `reason`, source-page paths, and `last_error`.
-When available, `last_error` includes `error_code` and `message`.
-Use these facts to select a retry, replacement, or unavailable decision.
+- A new acquisition failure can leave partial coverage and a nonzero exit code while preserving completed files; unfinished runs recover on the next `fetch`.
+- Confirmed `unavailable` resources remain in `data.gaps`, whereas `exclude` decisions appear separately in `data.excluded`.
+- Read commands and `--dry-run` previews never run recovery actions.
+- Gap entries report `asset_id`, `decision`, `reason`, `source_pages`, and `last_error` (`error_code` and `message` when available) to guide a retry, replacement, or `unavailable` decision.
 
 ## State ownership
 
 Read this section when archive identity or registered state is missing or damaged.
 
-Keep each archive with its original site and course.
-Restore a full archive or capture into a new course directory.
-Use the CLI to maintain file registrations and resource decisions.
-
-Incomplete capture preserves the current snapshot.
-A withdrawn source does not remove local files.
-For reviewed file deletion, read [change plans](change-plan.md).
-
-`validate` checks archive integrity and acquisition coverage.
-`metadata_ok` can be true with no integrity `issues`, while missing acquisitions still cause validation failure.
-Examine coverage against the requested task.
-Missing registered files and damaged identity stay errors.
+- Keep each archive bound to its original site and course; if identity or `_blackboard/state.json` is damaged, restore a complete archive or capture into a new course directory.
+- Maintain file registrations and resource decisions through the CLI. Incomplete capture preserves the previous published snapshot, and a withdrawn upstream source leaves local files intact (see [change plans](change-plan.md) for reviewed deletion).
+- `validate` checks both archive integrity and acquisition coverage: `metadata_ok` can be `true` with empty `issues` while missing acquisitions still fail validation (exit `1`). Missing registered files, pending attempts, and damaged identity remain integrity errors (exit `3`).
 
 ## Caption gaps
 
 Read this section when YouTube or TED captions are missing.
 
-Acquisition requests source-provided English captions.
-Use `files` to locate `video.json`.
-Its `caption_probe` records the check time and available language tags.
+Acquisition requests source-provided English captions via `yt-dlp`. Check the resource's `status` first, then inspect `video.json` (located via `files`) when `no-captions` was recorded; its `caption_probe` holds `checked_at`, available language tags, and `reason`.
 
-| Result | Meaning and next action |
+| Field and value | Meaning and next action |
 |---|---|
-| `no-captions` | The check completed without an acquired transcript. Examine the probe reason. |
-| `no-tracks` | The source advertised no tracks at the recorded check time. |
-| `no-requested-language` | The source advertised tracks, but none matched the requested language. |
-| `failed` | Use the current returned error. Correct its cause before a targeted retry. |
+| `status: "no-captions"` | Check completed without a transcript and published `video.json`; counts as settled in `coverage` (not in `data.gaps`). Inspect `caption_probe.reason` below. |
+| `caption_probe.reason: "no-tracks"` | The source advertised no caption tracks at `checked_at`. |
+| `caption_probe.reason: "no-requested-language"` | The source advertised tracks, but none matched English (`en` / regional variants). |
+| `status: "failed"` | Acquisition or advertised-track download failed (`video.json` is not published and the item stays in `data.gaps`). Inspect the returned error or `last_error`, fix the cause (or pass `--youtube-cookies-browser BROWSER` for gated/bot-checked videos), then retry. |
 
-After you correct an acquisition failure, use `fetch --root DIR --asset ID`.
-If the source or caption support changes, recheck with `fetch --root DIR --asset ID --refresh`.
-A retry cannot supply captions that the source does not give.
+After fixing a failure, retry with `fetch --root DIR --asset ID`. If the source later adds captions, recheck with `fetch --root DIR --asset ID --refresh`.

@@ -1,28 +1,21 @@
 # Change plans
 
-Read this document before you make or apply resource decisions and file actions.
+Read this document before authoring or applying resource decisions and file actions.
 
 ## Examine the evidence
 
-Use `change diff --root DIR`.
-The result reports:
+Run `change diff --root DIR` to inspect:
 
-- The current `base_snapshot` and changes from the previous published snapshot.
-- Source-page paths.
-- All kept registered file versions.
-- Actual and original SHA-256 hashes, with local modification flags.
-- Resource gaps and exclusions.
+- `base_snapshot` and `pages` changes from `before_snapshot`.
+- `source_pages` paths and attachment URLs.
+- All kept registered file versions, with original `sha256`, `current_sha256`, and `locally_modified` flags.
+- Resource `gaps`, `excluded`, and `pending_file_cleanup`.
 
-For an archive without recorded snapshot history, `before_snapshot` and `pages` are null.
-For a known first capture, the baseline is empty and its nodes appear as additions.
-
-Read page and file content.
-Record whether a revision replaces or complements an earlier version.
+For a legacy archive without snapshot history, `before_snapshot` and `pages` are `null`. For a known first capture, the baseline is empty and its nodes appear as additions. Read actual page and file content to decide whether a revision replaces or complements an earlier version.
 
 ## Write the plan
 
-Replace every placeholder below with a reviewed value from the archive.
-Use the actual file hashes reported by `change diff`.
+Replace every placeholder below with reviewed values and actual `current_sha256` hashes from `change diff`:
 
 ```json
 {
@@ -46,24 +39,17 @@ Use the actual file hashes reported by `change diff`.
 }
 ```
 
-`resources` and `files` are optional arrays.
-Supply at least one entry.
-Give each entry a nonempty reason.
-Unlisted items stay unchanged.
+`resources` and `files` are optional arrays; supply at least one entry, give every entry a nonempty `reason`, and omit unchanged items.
 
 ### Resource decisions
 
 | Decision | Effect |
 |---|---|
 | `fetch` | Restore normal acquisition attempts on the next fetch. |
-| `unavailable` | Keep the requirement as a gap. Skip routine acquisition attempts. |
-| `exclude` | Place the resource outside scope. Report it in `excluded`. |
+| `unavailable` | Keep the requirement as a gap and skip routine acquisition attempts. |
+| `exclude` | Place the resource outside scope and report it in `excluded`. |
 
-A new decision replaces the previous decision.
-Explicit asset selection and refresh respect these decisions.
-To retry a decided resource, apply `fetch` first.
-For a global authentication failure, restore access externally.
-Use resource decisions only when evidence supports the individual resource decision.
+A new decision replaces the previous one. Both `--asset` selection and `--refresh` honor `unavailable` and `exclude`; apply `fetch` first to retry a decided resource. Use decisions only when evidence supports the individual resource (for global login failures, restore browser authentication instead).
 
 ### File actions
 
@@ -72,32 +58,19 @@ Use resource decisions only when evidence supports the individual resource decis
 | `keep_both` | Keep both files and record the review. |
 | `remove_old` | Remove the reviewed old file and keep the new file. |
 
-Both file references need registered paths relative to the course archive and reviewed actual SHA-256 hashes.
-The new file MUST already exist.
-The CLI checks all deletion entries before it changes files.
+Both `old` and `new` references require registered paths relative to the course archive and reviewed actual 64-digit lowercase SHA-256 hashes. The `new` file must already exist on disk and pass validation for `remove_old`; the CLI validates all deletion entries before modifying files.
 
-If a different resource replaces an active resource's only file version, explicitly exclude the superseded resource.
-This decision prevents automatic acquisition of the superseded resource.
-Kept replacements for the same resource stay reusable.
+If `remove_old` replaces a file of an active (planned) resource with a file owned by another resource, set a non-`fetch` decision (typically `exclude`) on the superseded resource in the plan or beforehand; otherwise `change apply` rejects the plan and future fetches would re-acquire it. Kept replacements for the same resource stay reusable.
 
 ## Preview and apply
 
-Replace `<SKILL_ROOT>` with the installed skill directory.
+Replace `<SKILL_ROOT>` with this skill's directory:
 
 ```bash
 python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR --dry-run
 python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR
 ```
 
-Apply within the user's authorized scope.
-Plan application records decisions and file actions.
-It does not get resources or restore login.
-A stale snapshot or file hash blocks execution.
-Use the returned solution to examine the evidence again.
-
-Before a new plan, recover unfinished acquisitions with `fetch`.
-After a file cleanup failure, correct the cause.
-Use the same `change apply` plan again.
-The error reports completed and pending deletion entries.
-Completed actions can stay when later cleanup fails.
-A repeated plan finishes local cleanup without resource acquisition.
+- You MUST NOT run `change apply` with `remove_old` without comparing actual file content, previewing with `--dry-run`, and staying within the user's authorized scope, because `remove_old` permanently deletes local files that may carry annotations or unique content.
+- `change apply` runs offline, recording decisions and performing local file actions only. A stale snapshot or file hash blocks execution (exit `3`); run the command in `errors[].solution` to refresh `change diff`.
+- Recover unfinished acquisitions with `fetch` before applying a new plan. If file cleanup fails mid-batch, fix the filesystem error and rerun the exact same `change apply` plan; the error reports `completed` and `pending` entries, and rerunning finishes cleanup without downloading resources.

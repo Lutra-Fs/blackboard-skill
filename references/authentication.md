@@ -1,31 +1,22 @@
 # Browser authentication
 
-Read this document when you select a browser profile or recover protected access.
+Read this document when selecting a browser backend/profile or recovering protected access.
 
 ## Prepare access
 
-Sign in through the browser profile that Blackboard will use.
-If automatic selection chooses another browser, set `--browser-backend`.
-The CLI checks browser dependencies when it needs them.
+Sign in externally in the browser profile Blackboard will use; the CLI checks browser dependencies lazily when a protected request runs (default backend chain: `ego`, `browser-use`, `kimi`).
 
-`--browser-session` identifies an automation group.
-It does not identify a cookie profile.
-Closing an Ego task group keeps the profile's authentication.
-
-Protected requests use the browser's authentication.
-Public document and caption acquisition need no Blackboard browser.
+- Pass `--browser-backend` on `capture`, `sync`, or `fetch`, or set `BLACKBOARD_BROWSER_BACKEND` to pin or reorder backends for any protected command (including `request get`, which has no `--browser-backend` flag).
+- `--browser-session` (on `capture`, `sync`, `fetch`) names an automation task group rather than a cookie profile; closing an Ego task group preserves the profile's login.
+- Public document and caption acquisition need no Blackboard browser. If a public YouTube or TED caption attempt fails (e.g., bot check or gated video), `sync` and `fetch` accept `--youtube-cookies-browser BROWSER` as an optional `yt-dlp` fallback.
 
 ## Restore access
 
-A detected login failure returns `blackboard.browser_session_required` and stops acquisition.
-An inaccessible browser returns `browser.unavailable`.
-Other resource failures appear individually.
+A detected login failure returns `blackboard.browser_session_required` (exit `4`) and stops acquisition; an inaccessible browser returns `browser.unavailable` (exit `4`). Other resource failures appear individually.
 
 1. Read the current error and `errors[].solution`.
 2. Sign in externally in the same browser profile.
-3. Use the command given in the solution.
-4. Examine the result against the requested scope.
+3. Run the recovery command from `errors[].solution`.
+4. Verify the result against the requested scope.
 
-Completed acquisitions stay available.
-External batch runners can stop when they detect the authentication error code.
-For other retry conditions, read [archive recovery](archive-state.md#continue-or-retry).
+Completed acquisitions stay reusable, and external batch runners can halt on `blackboard.browser_session_required`. For non-authentication retries, read [archive recovery](archive-state.md#continue-or-retry).
