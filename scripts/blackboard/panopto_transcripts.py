@@ -5,7 +5,7 @@ import json
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from .archive_io import (
@@ -14,11 +14,13 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .browser_backend import BrowserSession
 from . import captions
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
+
+if TYPE_CHECKING:
+    from .browser_backend import BrowserSession
 
 
 def captions_to_srt(captions_list: list[dict[str, Any]]) -> str:
@@ -84,7 +86,7 @@ def iter_panopto_links(
     site = site_config
     links: dict[str, PanoptoLink] = {}
     for page in pages:
-        for item in page.external_links + [vars(a) for a in page.attachments] + page.child_links:
+        for item in page.external_links + [a.to_dict() for a in page.attachments] + page.child_links:
             add_unique_link(links, PanoptoLink(
                 item.get("href") or "", course_root=root.resolve(),
                 page_id=page.content_id, page_title=page.title,

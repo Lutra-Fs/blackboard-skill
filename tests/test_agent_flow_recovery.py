@@ -256,7 +256,7 @@ class AgentRecoveryTests(unittest.TestCase):
         self.assertEqual(verify.call_count, 1)
         self.assertEqual(plan.call_count, 1)
 
-    def test_inventory_reads_each_page_artifact_once(self):
+    def test_inventory_uses_embedded_tree_links_and_falls_back_once_for_legacy(self):
         recording_url = self.site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000002'
         self.page = replace(self.page,
                             attachments=self.page.attachments + [Attachment('Recording', recording_url)],
@@ -274,10 +274,24 @@ class AgentRecoveryTests(unittest.TestCase):
              patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
             code, payload = self.invoke('fetch', '--dry-run')
         self.assertEqual(code, 0, payload)
-        self.assertEqual(reads.count('source.json'), 1)
-        self.assertEqual(reads.count('links.json'), 1)
+        self.assertEqual(reads.count('source.json'), 0)
+        self.assertEqual(reads.count('links.json'), 0)
         results = payload['data']['results']
         self.assertEqual([row['kind'] for row in results], ['attachments', 'external-docs', 'youtube', 'panopto'])
+
+        # Legacy archives without embedded links still read each page artifact once.
+        tree_path = self.root / '_blackboard/course-tree.json'
+        tree = json.loads(tree_path.read_text(encoding='utf-8'))
+        for node in tree['nodes']:
+            node.pop('links', None)
+        tree_path.write_text(json.dumps(tree), encoding='utf-8')
+        reads.clear()
+        with patch.object(Path, 'read_text', record), \
+             patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
+            code, payload = self.invoke('fetch', '--dry-run')
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(reads.count('source.json'), 1)
+        self.assertEqual(reads.count('links.json'), 1)
         self.assertEqual(results[-1]['url'], recording_url)
         for gap in payload['data']['gaps']:
             self.assertEqual(gap['source_pages'][0]['id'], self.page.content_id)

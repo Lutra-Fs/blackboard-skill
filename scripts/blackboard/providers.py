@@ -26,8 +26,6 @@ from . import panopto_transcripts as pan
 from . import reading_lists as rl
 from .resource_store import Store, asset_id, file_evidence, stable_url, _needs_action
 from .redaction import clean
-from .safe_fetch import cdn_path_key, filename_from_content_disposition
-from .runtime import CommandRunner
 from .site_config import SiteConfig
 from .sync_models import Page
 from .ultra_content import canonical_ultra_course_url
@@ -48,6 +46,11 @@ class StaticResource(TypedDict):
     source: Any
 
 
+def _default_runner():
+    from .runtime import CommandRunner
+    return CommandRunner()
+
+
 @dataclass
 class FetchContext:
     """Per-fetch context handed to the provider hooks.
@@ -63,7 +66,7 @@ class FetchContext:
     request: FetchRequest
     snapshot: str
     session_factory: Callable[[], Any]
-    runner: CommandRunner = field(default_factory=CommandRunner)
+    runner: Any = field(default_factory=_default_runner)
 
 
 def _record(kind: str, url: str, source: Any, metadata: dict[str, Any] | None = None) -> StaticResource:
@@ -100,6 +103,8 @@ class Provider:
 
 
 def attachment_download(session, attachment, destination, stage, *, site_config: SiteConfig):
+    from .safe_fetch import cdn_path_key, filename_from_content_disposition
+
     if not is_trusted_attachment_source_url(attachment.href, site_config=site_config):
         raise ArchiveIntegrityError('Attachment source is not authorized')
     _, fetcher = session.transport()
@@ -207,9 +212,10 @@ class YouTubeProvider(Provider):
             canonical = yt.canonical_viewer_url(link.url)
             configured_browser = ctx.request.youtube_cookies_browser or None
             runner = ctx.runner
+            from .runtime import CommandExecutionError
             try:
                 meta = yt.fetch_video_metadata(canonical, cookies_browser=None, runner=runner)
-            except yt.CommandExecutionError:
+            except CommandExecutionError:
                 if not configured_browser:
                     raise
                 meta = yt.fetch_video_metadata(canonical, cookies_browser=configured_browser, runner=runner)

@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .archive_io import (
     ArchiveIntegrityError,
     atomic_write_json,
-    atomic_write_text,
     load_course_tree,
     load_json_object,
     safe_archive_path,
@@ -73,13 +73,13 @@ class ArchiveState:
             raise ArchiveIntegrityError(f"Prepared course tree does not belong to run {expected_run_id}")
         return tree
 
-    def load_tree_pages(
+    def validate_tree_structure(
         self,
         tree: dict[str, Any],
         *,
         expected_run_id: str | None = None,
-    ) -> list[Page]:
-        """Rehydrate and verify every page selected by one tree payload."""
+    ) -> tuple[str, list[tuple[str, Path, dict[str, Any]]]]:
+        """Validate tree generation/path invariants without reading page files."""
         if expected_run_id is not None and tree.get("run_id") != expected_run_id:
             raise ArchiveIntegrityError(
                 f"Published course tree does not belong to resumable run {expected_run_id}"
@@ -87,26 +87,85 @@ class ArchiveState:
         generation_id = str(tree.get("generation_id") or "")
         if generation_id:
             generation_id = safe_path_component(generation_id, label="metadata generation id")
-        tree_course_id = str(tree.get("course_id") or "")
-        tree_site_origin = str(tree.get("site_origin") or "").strip()
-        pages: list[Page] = []
+        entries: list[tuple[str, Path, dict[str, Any]]] = []
+        verified_dirs: set[str] = set()
         for node in tree["nodes"]:
             content_id = safe_path_component(str(node.get("id") or ""), label="published content id")
             page_dir = safe_archive_path(
                 self.root,
                 str(node.get("page_dir") or ""),
                 label=f"published page directory for {content_id}",
+                root_resolved=True,
+                verified_dirs=verified_dirs,
             )
             if generation_id:
                 expected_page_dir = safe_archive_path(
                     self.root,
                     Path("_blackboard/generations") / generation_id / "pages" / content_id,
                     label=f"generation page directory for {content_id}",
+                    root_resolved=True,
+                    verified_dirs=verified_dirs,
                 )
                 if page_dir != expected_page_dir:
                     raise ArchiveIntegrityError(
                         f"Published tree mixes metadata generations for {content_id}: {page_dir}"
                     )
+            entries.append((content_id, page_dir, node))
+        return generation_id, entries
+
+    def load_tree_pages(
+        self,
+        tree: dict[str, Any],
+        *,
+        expected_run_id: str | None = None,
+        verify_page_files: bool = True,
+    ) -> list[Page]:
+        """Rehydrate pages selected by one tree payload.
+
+        When ``verify_page_files`` is False and a node carries an embedded
+        ``links`` index, the page is reconstructed directly from ``course-tree.json``
+        without opening per-page ``source.json``/``links.json``/``page.md`` files
+        (avoiding hundreds of iCloud Drive dataless materializations).
+        """
+        generation_id, entries = self.validate_tree_structure(tree, expected_run_id=expected_run_id)
+        tree_course_id = str(tree.get("course_id") or "")
+        tree_site_origin = str(tree.get("site_origin") or "").strip()
+        pages: list[Page] = []
+        for content_id, page_dir, node in entries:
+            embedded_links = node.get("links")
+            if not verify_page_files and isinstance(embedded_links, dict):
+                raw_attachments = embedded_links.get("attachments")
+                if not isinstance(raw_attachments, list) or any(not isinstance(item, dict) for item in raw_attachments):
+                    raise ArchiveIntegrityError(f"Published tree has invalid embedded attachments: {content_id}")
+                attachments = [
+                    Attachment(
+                        text=str(item.get("text") or ""),
+                        href=str(item.get("href") or ""),
+                        mime_type=str(item.get("mime_type")) if item.get("mime_type") else None,
+                        source_kind=str(item.get("source_kind")) if item.get("source_kind") else None,
+                        original_filename=str(item.get("original_filename")) if item.get("original_filename") else None,
+                    )
+                    for item in raw_attachments
+                ]
+                breadcrumbs = [str(value) for value in (node.get("breadcrumbs") or [])]
+                pages.append(Page(
+                    content_id=content_id,
+                    title=str(node.get("title") or content_id),
+                    parent_title=str(node.get("parent_title")) if node.get("parent_title") else None,
+                    parent_id=str(node.get("parent_id")) if node.get("parent_id") else None,
+                    depth=max(0, len(breadcrumbs) - 1),
+                    breadcrumbs=breadcrumbs,
+                    url=str(node.get("fetched_url") or ""),
+                    body_text="",
+                    attachments=attachments,
+                    child_links=list(embedded_links.get("child_pages") or []),
+                    external_links=list(embedded_links.get("external_links") or []),
+                    unresolved_assets=list(embedded_links.get("unresolved_embedded_assets") or []),
+                    node_type_hint=str(node.get("node_type") or "") or None,
+                    description_text="",
+                    due_at=str(node.get("due_at")) if node.get("due_at") else None,
+                ))
+                continue
             source = load_json_object(page_dir / "source.json", required=True)
             links = load_json_object(page_dir / "links.json", required=True)
             assert source is not None and links is not None
@@ -218,15 +277,21 @@ class MetadataWriter:
             staged_page_dir = staging_root / "pages" / content_id
             source = self._source_for(page, page_hash)
             links = {
-                "attachments": [attachment.__dict__ for attachment in page.attachments],
+                "attachments": [attachment.to_dict() for attachment in page.attachments],
                 "child_pages": page.child_links,
                 "external_links": page.external_links,
                 "unresolved_embedded_assets": page.unresolved_assets,
             }
             staged_page_dir.mkdir(parents=True, exist_ok=False)
-            atomic_write_text(staged_page_dir / "page.md", self._page_markdown(page, text))
-            atomic_write_json(staged_page_dir / "links.json", links)
-            atomic_write_json(staged_page_dir / "source.json", source)
+            # Staging is private and unpublished until os.replace(staging_root, published_root),
+            # so direct writes avoid thousands of redundant per-file fsync() calls on APFS/iCloud.
+            (staged_page_dir / "page.md").write_text(self._page_markdown(page, text), encoding="utf-8")
+            with (staged_page_dir / "links.json").open("w", encoding="utf-8") as handle:
+                json.dump(links, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            with (staged_page_dir / "source.json").open("w", encoding="utf-8") as handle:
+                json.dump(source, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
             self._validate_staged_page(page, page_hash, staged_page_dir)
             nodes.append(self._node_for(page, page_hash, page_dir))
 
@@ -268,7 +333,21 @@ class MetadataWriter:
         # the attachment index are additive, so readers of the previous tree
         # remain valid until this pointer changes.
         atomic_write_json(self.state.course_tree_path, tree_payload)
+        keep = {generation_id}
+        if tree_payload.get("previous_snapshot"):
+            keep.add(str(tree_payload["previous_snapshot"]))
+        self._prune_old_generations(keep)
         return tree_payload
+
+    def _prune_old_generations(self, keep: set[str]) -> None:
+        """Retain the current and immediate previous generations; prune older ones."""
+        generations_dir = safe_archive_path(self.state.root, "_blackboard/generations", root_resolved=True)
+        if not generations_dir.is_dir():
+            return
+        for entry in list(generations_dir.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or entry.name.startswith(".") or entry.name in keep:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
 
     def _validate_staged_page(self, page: Page, page_hash: str, page_dir: Path) -> None:
         markdown = page_dir / "page.md"
@@ -338,6 +417,12 @@ class MetadataWriter:
             "external_link_count": source["external_link_count"],
             "unresolved_embedded_asset_count": source["unresolved_embedded_asset_count"],
             "captured_at": source["captured_at"],
+            "links": {
+                "attachments": [attachment.to_dict() for attachment in page.attachments],
+                "child_pages": page.child_links,
+                "external_links": page.external_links,
+                "unresolved_embedded_assets": page.unresolved_assets,
+            },
         }
 
     def _page_markdown(self, page: Page, text: str) -> str:
@@ -380,6 +465,8 @@ def _markdown_section(markdown: str, heading: str) -> str:
 
 def _local_due_display(value: str, timezone_name: str = "Australia/Sydney") -> str:
     """Render an API timestamp in the configured display timezone."""
+    from zoneinfo import ZoneInfo
+
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:

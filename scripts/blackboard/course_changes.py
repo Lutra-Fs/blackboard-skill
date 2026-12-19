@@ -1,12 +1,13 @@
 """Offline change facts and explicit archive decisions; no plan lifecycle."""
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import sys
 from pathlib import Path
 
-from .archive_io import ArchiveIntegrityError, safe_archive_path
+from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState
 from .cli_requests import CLI_PATH, UsageError
 from .content_rules import sha256_file
@@ -24,23 +25,36 @@ class ChangeStale(ArchiveIntegrityError):
         self.solution = f'Run {command}, review current files and resource facts, then update the plan.'
 
 
-def change_diff(root):
+def change_diff(root, *, verify_cloud: bool = False):
     from .course_service import _coverage, resolve_site, verify_snapshot
     from . import providers
 
     state = ArchiveState(root)
     tree = state.existing_tree
-    pages = verify_snapshot(state, tree)
+    pages = verify_snapshot(state, tree, verify_page_files=False)
     previous = tree.get('previous_snapshot')
     before = state.load_generation_tree(previous) if previous else None
     with Store(root) as db:
         files = db.files()
         pending_cleanup = db.cleanup_pending()
-    for row in files:
-        row['current_sha256'] = sha256_file(Path(row['absolute_path'])) if row['present'] else None
-        row['locally_modified'] = row['present'] and row['current_sha256'] != row['sha256']
-    planned = providers.plan_catalog(root, state, tree, pages, resolve_site(None, tree))
-    inventory = _coverage(root, tree, pages, planned)
+        for row in files:
+            if not row['present']:
+                row['cloud_only'] = False
+                row['current_sha256'] = None
+                row['locally_modified'] = False
+                continue
+            path = Path(row['absolute_path'])
+            if not verify_cloud and is_dataless(path):
+                actual_size = os.lstat(path).st_size
+                row['cloud_only'] = True
+                row['current_sha256'] = None
+                row['locally_modified'] = True if actual_size != row['size'] else None
+            else:
+                row['cloud_only'] = False
+                row['current_sha256'] = sha256_file(path)
+                row['locally_modified'] = row['current_sha256'] != row['sha256']
+        planned = providers.plan_catalog(root, state, tree, pages, resolve_site(None, tree))
+        inventory = _coverage(root, tree, pages, planned, db=db)
     return {'base_snapshot': tree.get('generation_id') or 'legacy',
             'before_snapshot': previous,
             'pages': tree_diff(before, tree) if 'previous_snapshot' in tree else None,
@@ -86,7 +100,7 @@ def apply_plan(root, plan, *, dry_run=False):
         raise UsageError('Plan requires a non-empty resources or files array')
     state = ArchiveState(root)
     tree = state.existing_tree
-    pages = verify_snapshot(state, tree)
+    pages = verify_snapshot(state, tree, verify_page_files=False)
     snapshot = tree.get('generation_id') or 'legacy'
     if plan.get('base_snapshot') != snapshot:
         raise ChangeStale('Plan snapshot no longer matches the published archive', root)

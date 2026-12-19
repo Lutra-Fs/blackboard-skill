@@ -13,7 +13,7 @@ from .content_rules import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Attachment:
     text: str
     href: str
@@ -25,8 +25,17 @@ class Attachment:
     def filename(self) -> str:
         return safe_filename(self.original_filename or self.text, self.href)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "href": self.href,
+            "mime_type": self.mime_type,
+            "source_kind": self.source_kind,
+            "original_filename": self.original_filename,
+        }
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class Page:
     content_id: str
     title: str

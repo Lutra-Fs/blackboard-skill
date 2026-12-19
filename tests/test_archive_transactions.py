@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
@@ -122,12 +123,12 @@ class MetadataGenerationTests(unittest.TestCase):
             root = Path(temp_dir)
             state = ArchiveState(root)
             page = self.page("assessment", "Lesson Plan")
-            page = Page(**{
-                **page.__dict__,
-                "body_text": "",
-                "description_text": "Write a lesson plan.",
-                "due_at": "2026-09-11T13:59:00.000Z",
-            })
+            page = replace(
+                page,
+                body_text="",
+                description_text="Write a lesson plan.",
+                due_at="2026-09-11T13:59:00.000Z",
+            )
             writer = MetadataWriter(state, "_1_1", run_id="run-description", site_config=EXAMPLE_SITE)
             writer.write_page_artifacts([page], {"status": "complete", "safe_to_replace": True})
 

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from .archive_io import (
@@ -17,10 +17,12 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
-from .runtime import CommandExecutionError, CommandRunner
 from .url_policy import is_video_transcript_url
 
 from .sync_models import Page
+
+if TYPE_CHECKING:
+    from .runtime import CommandRunner
 
 # Default English includes regional tags and the original automatic track.
 # Select one available track per requested language, preferring manual captions;
@@ -112,7 +114,7 @@ def add_unique_link(links: dict[str, YouTubeLink], link: YouTubeLink) -> None:
 def iter_youtube_links(root: Path, *, pages: list[Page]) -> list[YouTubeLink]:
     links: dict[str, YouTubeLink] = {}
     for page in pages:
-        for item in page.external_links + [vars(a) for a in page.attachments] + page.child_links:
+        for item in page.external_links + [a.to_dict() for a in page.attachments] + page.child_links:
             add_unique_link(links, YouTubeLink(
                 item.get("href") or "", course_root=root.resolve(),
                 page_id=page.content_id, page_title=page.title,
@@ -141,6 +143,8 @@ def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, run
     through :func:`safe_video_summary`, which projects it onto an allowlist.
     yt-dlp selects the correct extractor (YouTube or TED) from the URL host.
     """
+    from .runtime import CommandExecutionError, CommandRunner
+
     if not canonical_url:
         raise CommandExecutionError("youtube fetch requested with empty canonical URL")
     runner = runner or CommandRunner()
@@ -169,6 +173,8 @@ def fetch_transcript(
     Prefers a manual caption track over auto-generated captions. Returns None
     when yt-dlp cannot produce a VTT body for the requested language.
     """
+    from .runtime import CommandRunner
+
     runner = runner or CommandRunner()
     with tempfile.TemporaryDirectory(prefix="youtube-transcript-") as workdir:
         out_template = str(Path(workdir) / "%(title)s [%(id)s]")

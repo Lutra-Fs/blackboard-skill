@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 from .archive_io import (
@@ -14,8 +14,6 @@ from .archive_io import (
     utc_now_iso,
 )
 from .content_rules import bucket_for_hierarchy, sha256_file
-from .runtime import CommandRunner
-from .safe_fetch import HttpFetcher, FetchError
 from .site_config import SiteConfig
 from .url_policy import (
     is_blackboard_url,
@@ -27,6 +25,9 @@ from .url_policy import (
 )
 
 from .sync_models import Page
+
+if TYPE_CHECKING:
+    from .runtime import CommandRunner
 
 # Document extensions captured by this stage. Anything else in external_links is
 # left as a plain web link (org sites, search portals) — link-only is correct.
@@ -136,7 +137,7 @@ def iter_external_documents(
     nodes = _node_lookup(tree)
     for page in pages:
         node = nodes.get(page.content_id, {})
-        for item in page.external_links + [vars(a) for a in page.attachments] + page.child_links:
+        for item in page.external_links + [a.to_dict() for a in page.attachments] + page.child_links:
             href = item.get("href") or ""
             if not is_external_document_url(href, site_config=site):
                 continue
@@ -189,6 +190,8 @@ def download_document(
             "filename": filename,
             "destination": str(absolute_dest),
         }
+    from .safe_fetch import FetchError, HttpFetcher
+
     fetcher = HttpFetcher()
     working = absolute_dest.with_name(absolute_dest.name + ".part")
     working.unlink(missing_ok=True)

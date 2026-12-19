@@ -1,5 +1,6 @@
 """Capture/publish and materialize are separate, idempotent operations."""
 from __future__ import annotations
+import os
 import shlex
 import sys
 import uuid
@@ -8,19 +9,41 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .archive_io import ArchiveIntegrityError, safe_archive_path
+from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
-from .browser_backend import BrowserSession
 from .crawl_policy import evaluate_crawl_completeness
-from .cookie_store import CookieStore
 from . import providers
 from .resource_store import Store, asset_id, clean, file_evidence, stable_url, _acquisition_errors, _needs_action
-from .rest_crawler import RestCrawler
-from .safe_fetch import HttpFetcher, cdn_path_key
 from .sync_models import Attachment
-from .ultra_content import parse_course_id
 from .site_config import SiteConfig, from_origin, site_config_from_dict
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    'BrowserSession': ('.browser_backend', 'BrowserSession'),
+    'CookieStore': ('.cookie_store', 'CookieStore'),
+    'RestCrawler': ('.rest_crawler', 'RestCrawler'),
+    'HttpFetcher': ('.safe_fetch', 'HttpFetcher'),
+    'cdn_path_key': ('.safe_fetch', 'cdn_path_key'),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_ATTRS.get(name)
+    if target is not None:
+        import importlib
+        mod = importlib.import_module(target[0], __package__)
+        val = getattr(mod, target[1])
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    val = globals().get(name)
+    if val is not None:
+        return val
+    return __getattr__(name)
+
 
 def resolve_site(explicit: SiteConfig | None, tree: dict | None, *, course=None) -> SiteConfig:
     """Use the explicit site, published archive, or caller's course URL."""
@@ -48,6 +71,7 @@ def resolve_site(explicit: SiteConfig | None, tree: dict | None, *, course=None)
 
 
 def resolve_course(value, site_config: SiteConfig):
+    from .ultra_content import parse_course_id
     from .url_policy import require_blackboard_id
     try:
         if str(value).startswith('_'):
@@ -77,14 +101,14 @@ class Session:
         self.site = site_config
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
-        self.browser = BrowserSession(session=options.browser_session or default_session,
-                                      backend=options.browser_backend)
+        self.browser = _lazy('BrowserSession')(session=options.browser_session or default_session,
+                                               backend=options.browser_backend)
         # Same-browser invariant by construction: the store reads cookies
         # through the very session object that navigates, so there is no
         # backend parameter to keep in sync.
-        self.cookies = CookieStore(self.browser, domains=self.site.cookie_origins())
-        self.fetcher = HttpFetcher(cookie_store=self.cookies, auth_origin=self.site.origin,
-                                   site_config=self.site)
+        self.cookies = _lazy('CookieStore')(self.browser, domains=self.site.cookie_origins())
+        self.fetcher = _lazy('HttpFetcher')(cookie_store=self.cookies, auth_origin=self.site.origin,
+                                            site_config=self.site)
 
     def transport(self):
         """Return business transports without navigating or checking login."""
@@ -95,7 +119,11 @@ class Session:
         self.cookies.refresh()
 
     def close(self):
-        self.browser.close()
+        try:
+            if hasattr(self.fetcher, 'close'):
+                self.fetcher.close()
+        finally:
+            self.browser.close()
 
 
 def ensure_writable(root):
@@ -117,10 +145,10 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
     if state.existing_tree and _site_origin_mismatch(state.existing_tree, site):
         raise ArchiveIntegrityError('Site origin does not match existing archive')
     if state.existing_tree:
-        verify_snapshot(state, state.existing_tree)
+        state.validate_tree_structure(state.existing_tree)
     if pages is None:
         _, fetcher = session.transport()
-        crawler = RestCrawler(fetcher, course_id, site_config=site)
+        crawler = _lazy('RestCrawler')(fetcher, course_id, site_config=site)
         pages = crawler.crawl()
         source_status = {'rest': crawler.rest_status}
     # Strip transient credentials from both structured metadata and body URLs.
@@ -149,16 +177,17 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
         return result
 
 
-def verify_snapshot(state, tree):
+def verify_snapshot(state, tree, *, verify_page_files: bool = True):
     if not tree or not isinstance(tree.get('nodes'), list):
         raise ArchiveIntegrityError('Published course tree is missing or invalid')
     from .archive_checks import verify_node_links
-    pages = state.load_tree_pages(tree)
-    for node,page in zip(tree['nodes'],pages):
-        verify_node_links(node, {'attachments':[a.__dict__ for a in page.attachments]})
-        if node.get('page_text_sha256') and node['page_text_sha256'] != page.text_hash:
+    pages = state.load_tree_pages(tree, verify_page_files=verify_page_files)
+    for node, page in zip(tree['nodes'], pages):
+        verify_node_links(node, {'attachments': [a.to_dict() for a in page.attachments]})
+        page_files_read = verify_page_files or not isinstance(node.get('links'), dict)
+        if page_files_read and node.get('page_text_sha256') and node['page_text_sha256'] != page.text_hash:
             raise ArchiveIntegrityError('Tree/source text hash disagreement')
-        if node.get('description_text_sha256'):
+        if page_files_read and node.get('description_text_sha256'):
             from .content_rules import normalize_block, sha256_text
             if node['description_text_sha256'] != sha256_text(normalize_block(page.description_text)):
                 raise ArchiveIntegrityError('Tree/source description hash disagreement')
@@ -182,46 +211,75 @@ def _resource_catalog(db, planned):
     return catalog
 
 
-def _coverage(root, tree, pages, planned):
-    with Store(root) as db:
-        catalog = _resource_catalog(db, planned)
+def _coverage(root, tree, pages, planned, *, db: Store | None = None):
+    source_by_id: dict[str, dict[str, str]] = {}
+    sources_by_url: dict[str, list[dict[str, str]]] = {}
+    for page, node in zip(pages, tree['nodes']):
+        src = {'id': page.content_id, 'title': page.title,
+               'path': str(Path(node['page_dir']) / 'page.md')}
+        source_by_id[page.content_id] = src
+        seen_urls: set[str] = set()
+        for u in ([a.href for a in page.attachments] +
+                  [link.get('href', '') for link in page.external_links]):
+            su = stable_url(u)
+            if su and su not in seen_urls:
+                seen_urls.add(su)
+                sources_by_url.setdefault(su, []).append(src)
+
+    def _compute(store: Store) -> dict[str, Any]:
+        catalog = _resource_catalog(store, planned)
         # Dynamic recordings/discovery are not enumerated by the static tree.
         expected = list(dict.fromkeys([item['asset_id'] for item in planned] +
                     [key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery')]))
-        available = {key for key in catalog if db.reusable(key)}
+        verified_dirs: set[str] = set()
+        available = {key for key in catalog if store.reusable(key, _verified_dirs=verified_dirs)}
         gaps, excluded = [], []
         for key in expected:
             row = catalog[key]
-            info = db.decision_info(key) or {'decision': 'fetch', 'reason': ''}
-            sources = [{'id': page.content_id, 'title': page.title,
-                        'path': str(Path(node['page_dir']) / 'page.md')}
-                       for page, node in zip(pages, tree['nodes'])
-                       if page.content_id in row.get('metadata', {}).get('source_ids', []) or any(stable_url(u) == row['url'] for u in
-                              [a.href for a in page.attachments] +
-                              [link.get('href', '') for link in page.external_links])]
+            info = store.decision_info(key) or {'decision': 'fetch', 'reason': ''}
+            source_ids = row.get('metadata', {}).get('source_ids') or ()
+            if source_ids:
+                by_url = sources_by_url.get(row['url'], [])
+                seen_ids: set[str] = set()
+                sources = []
+                for cid in source_ids:
+                    if cid in source_by_id and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        sources.append(source_by_id[cid])
+                for src in by_url:
+                    if src['id'] not in seen_ids:
+                        seen_ids.add(src['id'])
+                        sources.append(src)
+            else:
+                sources = list(sources_by_url.get(row['url'], ()))
             detail = {'asset_id': key, 'kind': row['kind'], 'url': row['url'],
                       'decision': info['decision'], 'reason': info['reason'],
                       'source_pages': sources, 'present': key in available}
             if info['decision'] == 'exclude':
                 excluded.append(detail)
             elif key not in available:
-                failure = db.failure(key)
+                failure = store.failure(key)
                 detail['last_error'] = ({'error_code': failure.get('error_code', 'download.failed'),
                                          'message': failure['error']} if failure else None)
                 gaps.append(detail)
         # Retained historical exclusions remain visible even after source withdrawal.
         for key in catalog.keys() - set(expected):
-            info = db.decision_info(key)
+            info = store.decision_info(key)
             if info and info['decision'] == 'exclude':
                 excluded.append({'asset_id': key, **info, 'present': key in available,
                                  'url': catalog[key]['url'], 'source_pages': []})
-        pending = db.pending_ids()
-        cleanup = db.cleanup_pending()
-    return {'complete': not gaps and not pending and not cleanup,
-            'expected_resources': len(expected),
-            'locally_available': sum(key in available for key in expected),
-            'gaps': gaps, 'excluded': excluded, 'pending_resource_ids': pending,
-            'pending_file_cleanup': len(cleanup)}
+        pending = store.pending_ids()
+        cleanup = store.cleanup_pending()
+        return {'complete': not gaps and not pending and not cleanup,
+                'expected_resources': len(expected),
+                'locally_available': sum(key in available for key in expected),
+                'gaps': gaps, 'excluded': excluded, 'pending_resource_ids': pending,
+                'pending_file_cleanup': len(cleanup)}
+
+    if db is not None:
+        return _compute(db)
+    with Store(root) as store:
+        return _compute(store)
 
 
 def _identity_state_issue(existing_tree, identity, site_config):
@@ -258,7 +316,7 @@ def status(root, *, site_config: SiteConfig | None = None):
             'ready': False,
             'next_steps': [shlex.join([sys.executable, str(cli), 'capture', '<COURSE_URL>', '--root', str(root)])],
         }
-    pages = verify_snapshot(state, state.existing_tree)
+    pages = verify_snapshot(state, state.existing_tree, verify_page_files=False)
     if site_config and _site_origin_mismatch(state.existing_tree, site_config):
         raise ArchiveIntegrityError('Site config does not match the published course tree')
     if not safe_archive_path(root, '_blackboard/state.json').exists():
@@ -294,7 +352,10 @@ def status(root, *, site_config: SiteConfig | None = None):
         files = db.files()
         attempts = db.attempts()
         runs = list(reversed(db.runs()))
-    generations_dir = safe_archive_path(root, '_blackboard/generations')
+        site = resolve_site(site_config, state.existing_tree)
+        planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
+        inventory = _coverage(root, state.existing_tree, pages, planned, db=db)
+    generations_dir = safe_archive_path(root, '_blackboard/generations', root_resolved=True)
     published = state.existing_tree.get('generation_id')
     # A healthy verdict requires a present archive identity.
     assert identity is not None
@@ -302,9 +363,6 @@ def status(root, *, site_config: SiteConfig | None = None):
         p.name for p in generations_dir.iterdir()
         if p.is_dir() and not p.name.startswith('.') and p.name != published
     ) if generations_dir.exists() else []
-    site = resolve_site(site_config, state.existing_tree)
-    planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
-    inventory = _coverage(root, state.existing_tree, pages, planned)
     return {'course_id': state.existing_tree.get('course_id'), 'site_origin': state.existing_tree.get('site_origin') or identity.get('origin'),
             'archive_identity': identity, 'snapshot': state.existing_tree.get('generation_id'),
             'readiness': 'ready' if inventory['complete'] else 'partial', 'ready': inventory['complete'],
@@ -327,24 +385,27 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     # chain BrowserSession resolves (pinned/env-aware, never re-implemented
     # here). This command cleans up its own task group afterward; cookies
     # remain in the browser profile.
-    browser = BrowserSession(session='blackboard-request')
+    browser = _lazy('BrowserSession')(session='blackboard-request')
+    fetcher = None
     try:
-        cookies = CookieStore(browser, domains=site.cookie_origins())
-        fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin,
-                              site_config=site)
+        cookies = _lazy('CookieStore')(browser, domains=site.cookie_origins())
+        fetcher = _lazy('HttpFetcher')(cookie_store=cookies, auth_origin=site.origin,
+                                       site_config=site)
         result = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
     finally:
+        if fetcher is not None and hasattr(fetcher, 'close'):
+            fetcher.close()
         browser.close()
     return {'path': path, 'data': result}
 
 
-def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=False, probe=None):
+def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=False, probe=None, batch_save=False):
     key = asset_id(kind, url)
     info = db.decision_info(key)
     if info and info['decision'] != 'fetch':
         return {'asset_id': key, 'kind': kind, 'url': stable_url(url),
                 'status': info['decision'], 'reason': info['reason']}
-    key = db.asset(kind, url, metadata)
+    key = db.asset(kind, url, metadata, save=not batch_save)
     reusable = None if refresh else db.reusable(key, None if kind == 'attachments' else snapshot)
     if reusable and kind == 'attachments' and probe is not None:
         prior = db.revision(key)
@@ -357,11 +418,11 @@ def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=Fa
             if head is None:
                 db.finish(db.start(key, snapshot), 'failed', {'error': 'Remote revision check failed'})
                 return {**reusable, 'status':'failed', 'error':'Remote revision check failed; existing local files preserved'}
-            remote = cdn_path_key(head.get('effective_url') or '')
+            remote = _lazy('cdn_path_key')(head.get('effective_url') or '')
             if prior.get('cdn_path') != remote:
                 reusable = None
             else:
-                db.asset(kind,url,{'checked_snapshot':snapshot})
+                db.asset(kind, url, {'checked_snapshot': snapshot}, save=not batch_save)
     if reusable:
         return reusable
     with db.acquisition(key, snapshot) as acquisition:
@@ -397,7 +458,7 @@ def _offline_fetch_plan(root, state, tree, site, expected_identity):
     Read before any recovery, discovery or session activity: this is what
     makes a decided-only request a genuinely offline skip.
     """
-    pages = verify_snapshot(state, tree)
+    pages = verify_snapshot(state, tree, verify_page_files=False)
     snapshot = tree.get('generation_id') or 'legacy'
     with Store(root) as planning_db:
         _verify_state_identity(planning_db, expected_identity)
@@ -446,16 +507,80 @@ def _partition_selected(work, selected_ids, decided, decided_row, answered_ids=(
     return retained, decided_work
 
 
+_PROBE_WORKERS = 6
+
+
+def _prefetch_probes(db, ctx, work, registry):
+    """Run independent attachment revision probes concurrently over Keep-Alive connections."""
+    if db is None or ctx is None or ctx.request.refresh:
+        return {}
+    pending_probes: list[tuple[str, Callable[[], Any]]] = []
+    verified_dirs: set[str] = set()
+    for k, u, _m, _cb in work:
+        if k != 'attachments':
+            continue
+        key = asset_id(k, u)
+        info = db.decision_info(key)
+        if info and info['decision'] != 'fetch':
+            continue
+        if not db.reusable(key, None, _verified_dirs=verified_dirs):
+            continue
+        if db.revision(key).get('checked_snapshot') == ctx.snapshot:
+            continue
+        probe_fn = registry[k].probe(ctx, u)
+        if probe_fn is not None:
+            pending_probes.append((key, probe_fn))
+    if len(pending_probes) < 2:
+        return {}
+    # Initialise the session (and browser cookie read) once on the main thread
+    # before fanning out pure HTTP probes across worker threads.
+    ctx.session_factory()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_probe(item: tuple[str, Callable[[], Any]]) -> tuple[str, str, Any]:
+        key, fn = item
+        try:
+            return key, 'ok', fn()
+        except _acquisition_errors() as exc:
+            return key, 'err', exc
+
+    prefetched: dict[str, tuple[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=min(_PROBE_WORKERS, len(pending_probes))) as pool:
+        for key, status_tag, payload in pool.map(_run_probe, pending_probes):
+            prefetched[key] = (status_tag, payload)
+    return prefetched
+
+
 def _materialize_work(db, ctx, work, prefix):
     """Materialize until authentication fails; keep earlier resource outcomes."""
     registry = providers.REGISTRY
+    prefetched = _prefetch_probes(db, ctx, work, registry)
     results = list(prefix)
-    for k, u, m, callback in work:
-        if any(row.get('needs_action') for row in results):
-            break
-        results.append(materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
-                                   refresh=ctx.request.refresh,
-                                   probe=registry[k].probe(ctx, u)))
+    try:
+        for k, u, m, callback in work:
+            if any(row.get('needs_action') for row in results):
+                break
+            key = asset_id(k, u)
+            if key in prefetched:
+                tag, payload = prefetched[key]
+                def probe_fn(_tag=tag, _payload=payload):
+                    if _tag == 'err':
+                        raise _payload
+                    return _payload
+            else:
+                probe_fn = registry[k].probe(ctx, u)
+            if db is not None:
+                row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
+                                  refresh=ctx.request.refresh,
+                                  probe=probe_fn, batch_save=True)
+            else:
+                row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
+                                  refresh=ctx.request.refresh,
+                                  probe=probe_fn)
+            results.append(row)
+    finally:
+        if db is not None:
+            db.flush()
     failed = any(r['status'] == 'failed' for r in results)
     outcome = ('needs-action' if any(r.get('needs_action') for r in results if r['status'] == 'failed')
                else 'partial' if failed else 'complete')
@@ -574,11 +699,33 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
             session.close()
 
 
-def validate(root, *, site_config: SiteConfig | None = None):
+def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False):
     state = ArchiveState(root)
     issues = []
-    # verify_snapshot already verifies node links and tree/source agreement.
-    pages = verify_snapshot(state, state.existing_tree)
+    tree = state.existing_tree
+    if not tree or not isinstance(tree.get('nodes'), list):
+        raise ArchiveIntegrityError('Published course tree is missing or invalid')
+    cloud_only_pages = 0
+    if deep:
+        pages = verify_snapshot(state, tree, verify_page_files=True)
+    else:
+        _, entries = state.validate_tree_structure(tree)
+        any_dataless_page = False
+        for content_id, page_dir, _node in entries:
+            page_artifacts = (page_dir / 'source.json', page_dir / 'links.json', page_dir / 'page.md')
+            if any(is_dataless(p) for p in page_artifacts):
+                any_dataless_page = True
+                cloud_only_pages += 1
+        if any_dataless_page:
+            pages = verify_snapshot(state, tree, verify_page_files=False)
+            for content_id, page_dir, _node in entries:
+                for name in ('source.json', 'links.json', 'page.md'):
+                    artifact = page_dir / name
+                    if not artifact.is_file():
+                        issues.append(f'Missing page artifact: {artifact.relative_to(state.root)}')
+        else:
+            pages = verify_snapshot(state, tree, verify_page_files=True)
+    cloud_only_files = 0
     with Store(root) as db:
         identity = db.identity()
         verdict = _identity_state_issue(state.existing_tree, identity, site_config)
@@ -593,21 +740,34 @@ def validate(root, *, site_config: SiteConfig | None = None):
             if not f['present']:
                 issues.append('Missing registered file: ' + f['path'])
                 continue
+            path = Path(f['absolute_path'])
+            if not deep and is_dataless(path):
+                try:
+                    actual_size = os.lstat(path).st_size
+                except OSError as exc:
+                    issues.append(f['path'] + ': ' + str(exc))
+                    continue
+                if actual_size != f['size']:
+                    issues.append(f"{f['path']}: Cloud placeholder size mismatch (expected {f['size']}, got {actual_size})")
+                else:
+                    cloud_only_files += 1
+                continue
             try:
-                file_evidence(Path(f['absolute_path']))
+                file_evidence(path)
             except (RuntimeError, ValueError, OSError) as exc:
                 issues.append(f['path'] + ': ' + str(exc))
         pending_ids = db.pending_ids()
         prepared_attempts = db.prepared_attempt_count()
+        site = resolve_site(site_config, state.existing_tree)
+        planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
+        inventory = _coverage(root, state.existing_tree, pages, planned, db=db)
     if site_config and _site_origin_mismatch(state.existing_tree, site_config):
         issues.append('Site config does not match the published course tree')
-    site = resolve_site(site_config, state.existing_tree)
-    planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
-    inventory = _coverage(root, state.existing_tree, pages, planned)
     pending = len(pending_ids) + inventory['pending_file_cleanup']
     coverage_ok = inventory['complete']
     return {'snapshot': state.existing_tree.get('generation_id'), 'site_origin': state.existing_tree.get('site_origin') or (identity or {}).get('origin'),
             'archive_identity': identity, 'nodes': len(pages), 'files': len(files),
-            'metadata_ok':True, 'coverage':inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded'],
+            'cloud_only_pages': cloud_only_pages, 'cloud_only_files': cloud_only_files,
+            'metadata_ok': True, 'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded'],
             'pending_attempts': pending, 'prepared_attempts': prepared_attempts,
             'issues': issues, 'ok': not issues and not pending and coverage_ok}

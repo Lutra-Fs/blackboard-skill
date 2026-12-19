@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,7 +61,36 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
-    atomic_write_text(path, as_json(data))
+    """Stream-serialize JSON atomically without holding a full duplicate string in RAM."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        directory_fd = os.open(path.parent, directory_flags)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_json_value(path: Path, *, required: bool = False) -> Any:
@@ -135,23 +165,52 @@ def load_course_tree(path: Path, *, required: bool = False) -> dict[str, Any] | 
     return tree
 
 
-def safe_archive_path(root: Path, relative: str | Path, *, label: str = "archive path") -> Path:
+def safe_archive_path(
+    root: Path,
+    relative: str | Path,
+    *,
+    label: str = "archive path",
+    root_resolved: bool = False,
+    verified_dirs: set[str] | None = None,
+) -> Path:
     """Resolve an archive-relative path while rejecting traversal and symlink escapes."""
-    root = Path(root).expanduser().resolve()
-    raw = Path(relative)
-    if raw.is_absolute() or not raw.parts or raw == Path("."):
+    root_path = root if (root_resolved and isinstance(root, Path)) else Path(root).expanduser().resolve()
+    raw = relative if isinstance(relative, Path) else Path(relative)
+    parts = raw.parts
+    if raw.is_absolute() or not parts or raw == Path("."):
         raise ArchiveIntegrityError(f"Invalid {label}: {relative!s}")
-    current = root
-    for part in raw.parts:
-        current = current / part
-        if current.is_symlink():
+    if ".." in parts:
+        raise ArchiveIntegrityError(f"{label} escapes archive root: {relative!s}")
+    cur = os.fspath(root_path)
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        if part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if idx < last_idx and verified_dirs is not None:
+            if cur in verified_dirs:
+                continue
+            if os.path.islink(cur):
+                raise ArchiveIntegrityError(f"{label} traverses a symlink: {relative!s}")
+            verified_dirs.add(cur)
+        elif os.path.islink(cur):
             raise ArchiveIntegrityError(f"{label} traverses a symlink: {relative!s}")
-    candidate = (root / raw).resolve(strict=False)
+    return Path(cur)
+
+
+SF_DATALESS = getattr(stat, "SF_DATALESS", 0x40000000)
+
+
+def is_dataless(path: Path) -> bool:
+    """Return True when *path* is a cloud-evicted (macOS APFS SF_DATALESS) file.
+
+    Uses ``os.lstat`` only so checking never triggers iCloud Drive download.
+    """
     try:
-        candidate.relative_to(root)
-    except ValueError as exc:
-        raise ArchiveIntegrityError(f"{label} escapes archive root: {relative!s}") from exc
-    return candidate
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(info, "st_flags", 0) & SF_DATALESS)
 
 
 def safe_path_component(value: str, *, label: str) -> str:

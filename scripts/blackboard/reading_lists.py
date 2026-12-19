@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from .archive_io import (
@@ -14,11 +14,13 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .browser_backend import BrowserSession
-from .safe_fetch import HttpFetcher, FetchError
 from .site_config import SiteConfig
 from .sync_models import Page
 from .url_policy import is_blackboard_url, is_leganto_url
+
+if TYPE_CHECKING:
+    from .browser_backend import BrowserSession
+    from .safe_fetch import HttpFetcher
 
 
 def leganto_list_id(url: str, *, site_config: SiteConfig) -> str | None:
@@ -152,6 +154,8 @@ def export_leganto_excel(
         return {"status": "failed", "reason": "leganto-excel-url-missing"}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = out_path.with_name(out_path.name + ".part")
+    from .safe_fetch import FetchError
+
     try:
         fetcher.download(excel_url, temporary, url_policy=lambda url: is_leganto_url(url, site_config=site))
     except FetchError as exc:
@@ -216,6 +220,8 @@ def export_reading_list(
     out_dir.mkdir(parents=True, exist_ok=True)
     temporary = out_path.with_name(out_path.name + ".part")
     temporary.unlink(missing_ok=True)
+    from .safe_fetch import FetchError
+
     try:
         fetcher.download(export_url, temporary, url_policy=lambda url: is_leganto_url(url, site_config=site))
     except FetchError as exc:

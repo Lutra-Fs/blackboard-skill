@@ -9,12 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from .archive_io import ArchiveIntegrityError
-from .course_lock import LOCK_CONFLICT_EXIT_CODE, CourseLock, LockBusyError
-from .resource_store import clean
-from .site_config import load_site_config, from_origin
-from .browser_backend import BrowserUnavailable, SessionRequired
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
-from . import course_service as service
+from .redaction import clean
+
+LOCK_CONFLICT_EXIT_CODE = 75
+KINDS = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs')
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -84,7 +83,7 @@ def build_parser():
             sub.add_argument('--browser-backend',
                              help='Pin the browser backend: ego, browser-use, kimi, auto, or a comma-separated priority list')
         if name in ('sync','fetch'):
-            sub.add_argument('--kind', choices=service.KINDS, action='append', help='Restrict resource kinds; repeatable; default is all')
+            sub.add_argument('--kind', choices=KINDS, action='append', help='Restrict resource kinds; repeatable; default is all')
             sub.add_argument('--asset', action='append', help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
             sub.add_argument('--refresh', action='store_true', help='Recheck even successful resources; preserves old files')
             sub.add_argument('--url', help='Fetch one explicitly known trusted attachment URL (mutually exclusive with --asset)')
@@ -97,9 +96,15 @@ def build_parser():
                 child = actions.add_parser(action, help='Inspect change facts' if action == 'diff' else 'Apply a change plan')
                 child.add_argument('--root', type=Path, required=True, help='Existing course directory')
                 child.add_argument('--format', choices=('json', 'data'), default='json')
+                if action == 'diff':
+                    child.add_argument('--verify-cloud', action='store_true',
+                                       help='Materialize and hash iCloud dataless files when checking local edits')
                 if action == 'apply':
                     child.add_argument('plan', type=Path, help='Change plan JSON file')
                     child.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
+        if name == 'validate':
+            sub.add_argument('--deep', action='store_true',
+                             help='Force full content verification including iCloud dataless files')
         if name == 'files':
             sub.add_argument('--asset', help='Filter to one stable resource ID')
             sub.add_argument('--limit', type=int, default=100, help='Page size (1..10000); follow data.next_offset for more pages')
@@ -122,8 +127,10 @@ def execute(args) -> tuple[dict[str, Any], int]:
     origin = getattr(args, 'site', None)
     try:
         if origin:
+            from .site_config import from_origin
             args.site = from_origin(origin)
         elif getattr(args, 'site_config', None):
+            from .site_config import load_site_config
             args.site = load_site_config(args.site_config)
         else:
             args.site = None
@@ -142,20 +149,24 @@ def execute(args) -> tuple[dict[str, Any], int]:
     if command == 'change':
         from .course_changes import change_diff, apply_plan
         if args.change_action == 'diff':
-            return change_diff(root), 0
+            return change_diff(root, verify_cloud=args.verify_cloud), 0
         try:
             plan = json.loads(args.plan.expanduser().read_text())
         except (OSError, ValueError) as exc:
             raise UsageError(f'Cannot read change plan: {exc}') from exc
         if args.dry_run:
             return apply_plan(root, plan, dry_run=True), 0
+        from . import course_service as service
+        from .course_lock import CourseLock
         service.ensure_writable(root)
         with CourseLock(root, operation='change apply'):
             return apply_plan(root, plan), 0
     if command == 'files':
         if args.limit < 1 or args.limit > 10000 or args.offset < 0:
             raise UsageError('--limit must be 1..10000 and --offset nonnegative')
-        files = service.read_files(root, args.asset)
+        from .resource_store import Store
+        with Store(root) as db:
+            files = db.files(key=args.asset)
         if args.format == 'paths':
             missing = sum(1 for f in files if not f['present'])
             if missing:
@@ -163,18 +174,20 @@ def execute(args) -> tuple[dict[str, Any], int]:
             return {'files': files, 'total': len(files), 'next_offset': None}, 0
         end = args.offset + args.limit
         return {'files': files[args.offset:end], 'total': len(files), 'next_offset': end if end < len(files) else None}, 0
+    from . import course_service as service
     if command == 'request':
         return service.request_get(root, args.path, site_config=args.site), 0
     if command == 'status':
         result = service.status(root, site_config=args.site)
         return result, 0
     if command == 'validate':
-        result = service.validate(root, site_config=args.site)
+        result = service.validate(root, site_config=args.site, deep=args.deep)
         pending = result.get('pending_attempts', result.get('prepared_attempts', 0))
         return result, 0 if result['ok'] else (3 if result['issues'] or pending else 1)
     service.ensure_writable(root)
     def write():
         from .archive_repository import ArchiveState
+        from .browser_backend import SessionRequired
         course = args.course if command in ('capture','sync') else ArchiveState(root).existing_tree.get('course_id')
         # fetch lazily creates a session only when a default-scope provider needs
         # authentication.  A decided-only fetch therefore does not open the
@@ -210,6 +223,7 @@ def execute(args) -> tuple[dict[str, Any], int]:
                 session.close()
     if args.dry_run:
         return write()
+    from .course_lock import CourseLock
     with CourseLock(root, operation=command):
         return write()
 
@@ -275,18 +289,19 @@ def main(argv=None):
         solution = getattr(exc, 'solution', None) or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
         data, code, errors = getattr(exc, 'data', {}), 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
     except Exception as exc:
-        if isinstance(exc, LockBusyError): code = LOCK_CONFLICT_EXIT_CODE
+        exc_type_name = type(exc).__name__
+        if exc_type_name == 'LockBusyError': code = LOCK_CONFLICT_EXIT_CODE
         elif isinstance(exc, ArchiveIntegrityError): code = 3
         elif isinstance(exc, (UsageError, argparse.ArgumentError)): code = 2
-        elif isinstance(exc, BrowserUnavailable): code = 4
-        elif isinstance(exc, SessionRequired): code = 4 if exc.retryable else 1
+        elif exc_type_name == 'BrowserUnavailable': code = 4
+        elif exc_type_name == 'SessionRequired': code = 4 if getattr(exc, 'retryable', False) else 1
         else: code = 1
         data = {'readiness': 'damaged', 'ready': False} if isinstance(exc, ArchiveIntegrityError) and command in ('status','validate') else {}
         data = getattr(exc, 'data', data)
-        errors = [{'code': getattr(exc, 'code', type(exc).__name__), 'message': str(exc)}]
+        errors = [{'code': getattr(exc, 'code', exc_type_name), 'message': str(exc)}]
         if getattr(exc, 'solution', None):
             errors[0]['solution'] = exc.solution
-        if isinstance(exc, SessionRequired) and args is not None:
+        if exc_type_name == 'SessionRequired' and args is not None:
             errors[0]['solution'] = getattr(exc, 'solution', None) or auth_solution(args)
     payload = clean({'schema_version': 2, 'command': command, 'ok': code == 0,
                      'status': 'complete' if code == 0 else {3:'blocked',4:'needs-action',LOCK_CONFLICT_EXIT_CODE:'locked',130:'interrupted'}.get(code,'failed'),

@@ -13,12 +13,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .archive_io import ArchiveIntegrityError, atomic_write_json, load_json_object, safe_archive_path
+from .archive_io import ArchiveIntegrityError, atomic_write_json, is_dataless, load_json_object, safe_archive_path
 from .content_rules import sha256_file
 # Redaction of persisted values (key-name and query based) lives in
 # ``redaction`` with the single shared secret-key vocabulary; this module
 # re-exports the names its callers use.
 from .redaction import clean, stable_url
+
+
+_SHA256_RE = re.compile(r'[a-f0-9]{64}')
 
 
 def dumps(value):
@@ -106,6 +109,7 @@ class Store:
         self.root = root.resolve()
         self.path = safe_archive_path(self.root, '_blackboard/state.json', label='course state')
         self.writable = create
+        self._dirty = False
         data = load_json_object(self.path)
         if data is None:
             if not create:
@@ -163,6 +167,7 @@ class Store:
         def require(condition):
             if not condition:
                 raise ValueError('State invariant failed')
+        verified_dirs: set[str] = set()
         try:
             require(self._data['schema_version'] == 1)
             require(isinstance(self._data['resources'], dict) and isinstance(self._data['runs'], list))
@@ -177,10 +182,10 @@ class Store:
                 require(isinstance(resource['files'], list))
                 paths = set()
                 for item in resource['files']:
-                    safe_archive_path(self.root, item['path'])
+                    safe_archive_path(self.root, item['path'], root_resolved=True, verified_dirs=verified_dirs)
                     require(item['path'] not in paths)
                     paths.add(item['path'])
-                    require(re.fullmatch(r'[a-f0-9]{64}', item['sha256']))
+                    require(_SHA256_RE.fullmatch(item['sha256']))
                     require(isinstance(item['size'], int) and item['size'] >= 0)
                     require(all(isinstance(item[k], str) for k in ('validation', 'attempt_id', 'snapshot')))
                 for slot in ('success', 'failure', 'pending'):
@@ -199,9 +204,9 @@ class Store:
                         if item['status'] == 'prepared':
                             require(item['final_status'] in ('complete', 'no-captions'))
                             for f in item['files']:
-                                safe_archive_path(self.root, f['source'])
-                                safe_archive_path(self.root, f['path'])
-                                require(re.fullmatch(r'[a-f0-9]{64}', f['sha256']))
+                                safe_archive_path(self.root, f['source'], root_resolved=True, verified_dirs=verified_dirs)
+                                safe_archive_path(self.root, f['path'], root_resolved=True, verified_dirs=verified_dirs)
+                                require(_SHA256_RE.fullmatch(f['sha256']))
                                 require(isinstance(f['size'], int) and f['size'] >= 0)
                                 require(isinstance(f['validation'], str))
                 if 'decision' in resource:
@@ -212,8 +217,8 @@ class Store:
             require(isinstance(self._data.get('file_cleanup', []), list))
             for entry in self._data.get('file_cleanup', []):
                 for side in ('old', 'new'):
-                    safe_archive_path(self.root, entry[side]['path'])
-                    require(re.fullmatch(r'[a-f0-9]{64}', entry[side]['sha256']))
+                    safe_archive_path(self.root, entry[side]['path'], root_resolved=True, verified_dirs=verified_dirs)
+                    require(_SHA256_RE.fullmatch(entry[side]['sha256']))
             for run in self._data['runs']:
                 require(all(isinstance(run[k], str) for k in ('id', 'command', 'started_at', 'status')))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -225,10 +230,17 @@ class Store:
         self.check()
         try:
             atomic_write_json(self.path, self._data)
+            self._dirty = False
         except Exception:
             # Keep caller recovery decisions consistent with the durable state.
             self._data = load_json_object(self.path) or {'schema_version': 1, 'resources': {}, 'runs': []}
+            self._dirty = False
             raise
+
+    def flush(self):
+        """Persist deferred in-memory metadata updates (e.g. batched probe checks)."""
+        if self._dirty:
+            self.save()
 
     def ensure_identity(self, origin: str, course_id: str) -> dict[str, str]:
         """Bind this state file to one site origin and course id.
@@ -257,13 +269,22 @@ class Store:
     def __exit__(self, *args):
         self.close()
 
-    def asset(self, kind, url, metadata=None):
+    def asset(self, kind, url, metadata=None, *, save: bool = True):
         key = asset_id(kind, url)
+        existed = key in self._data['resources']
         resource = self._data['resources'].setdefault(key, {'kind': kind, 'url': stable_url(url), 'files': []})
-        revision = {k: clean(v) for k,v in (metadata or {}).items() if k in ('cdn_path', 'checked_snapshot')}
+        revision = {k: clean(v) for k, v in (metadata or {}).items() if k in ('cdn_path', 'checked_snapshot')}
+        changed = not existed
         if revision:
-            resource['revision'] = {**resource.get('revision', {}), **revision}
-        self.save()
+            merged = {**resource.get('revision', {}), **revision}
+            if merged != resource.get('revision'):
+                resource['revision'] = merged
+                changed = True
+        if changed:
+            if save:
+                self.save()
+            else:
+                self._dirty = True
         return key
 
     def revision(self, key):
@@ -361,13 +382,28 @@ class Store:
         resource.pop('pending', None)
         self.save()
 
-    def reusable(self, key, snapshot=None):
+    def reusable(self, key, snapshot=None, *, _verified_dirs: set[str] | None = None):
         outcome = self.success(key)
         if not outcome or (snapshot is not None and outcome['snapshot'] != snapshot):
             return None
-        if all(safe_archive_path(self.root, p).is_file() for p in outcome['paths']):
+        if all(safe_archive_path(self.root, p, root_resolved=True, verified_dirs=_verified_dirs).is_file() for p in outcome['paths']):
             return {'asset_id': key, 'status': 'skipped', 'files': outcome['paths'], 'previous_status': outcome['status']}
         return None
+
+    def _matches_existing_target(self, target: Path, expected_sha256: str, expected_size: int,
+                                 registered: list[dict[str, Any]]) -> bool:
+        """Check whether *target* matches *expected_sha256* without downloading dataless iCloud files."""
+        if not target.is_file():
+            return False
+        if is_dataless(target):
+            try:
+                actual_size = os.lstat(target).st_size
+            except OSError:
+                return False
+            return actual_size == expected_size and any(
+                f['sha256'] == expected_sha256 and f['size'] == expected_size for f in registered
+            )
+        return sha256_file(target) == expected_sha256
 
     def prepare(self, attempt, sources, *, status='complete', result=None):
         """Persist exact publication and completion intent before touching targets."""
@@ -379,11 +415,16 @@ class Store:
             target = safe_archive_path(self.root, relative, label='published file')
             registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == str(relative)]
             known_different = any(f['sha256'] != evidence['sha256'] for f in registered)
-            if known_different or (target.exists() and (not target.is_file() or sha256_file(target) != evidence['sha256'])):
+            if known_different or (target.exists() and not self._matches_existing_target(
+                target, evidence['sha256'], evidence['size'], registered
+            )):
                 stem = target.stem.encode('utf-8')[:150].decode('utf-8', errors='ignore')
                 target = target.with_name(f'{stem} [{evidence["sha256"]}]{target.suffix}')
-            if target.exists() and sha256_file(target) != evidence['sha256']:
-                raise ArchiveIntegrityError('Content-addressed destination collision')
+            if target.exists():
+                target_rel = str(target.relative_to(self.root))
+                target_registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == target_rel]
+                if not self._matches_existing_target(target, evidence['sha256'], evidence['size'], target_registered):
+                    raise ArchiveIntegrityError('Content-addressed destination collision')
             prepared.append({**evidence, 'source': str(source.resolve().relative_to(self.root)), 'path': str(target.relative_to(self.root))})
         pending.update(status='prepared', files=prepared, final_status=status)
         if result and result.get('cdn_path'):
@@ -401,7 +442,8 @@ class Store:
             target = safe_archive_path(self.root, item['path'])
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
-                if sha256_file(target) != item['sha256']:
+                registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == item['path']]
+                if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
                     raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
             else:
                 if not source.is_file() or sha256_file(source) != item['sha256']:
@@ -591,11 +633,12 @@ class Store:
 
     def files(self, *, key=None) -> list[dict[str, Any]]:
         out = []
+        verified_dirs: set[str] = set()
         for identity, resource in self._data['resources'].items():
             if key and identity != key:
                 continue
             for evidence in resource['files']:
-                path = safe_archive_path(self.root, evidence['path'])
+                path = safe_archive_path(self.root, evidence['path'], root_resolved=True, verified_dirs=verified_dirs)
                 present = path.is_file()
                 out.append({**evidence, 'asset_id': identity, 'kind': resource['kind'], 'url': resource['url'],
                             'metadata': resource.get('revision', {}), 'present': present,

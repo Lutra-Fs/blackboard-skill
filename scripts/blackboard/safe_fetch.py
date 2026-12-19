@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import ssl
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request
 
 from .url_policy import is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
 from .browser_backend import SessionRequired
@@ -169,6 +172,121 @@ class _LimitedRedirectHandler(HTTPRedirectHandler):
         return request
 
 
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+
+class _ConnectionPool:
+    """Thread-safe per-origin HTTP/1.1 Keep-Alive connection pool."""
+
+    def __init__(self, *, max_per_host: int = 8) -> None:
+        self._max_per_host = max_per_host
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+        self._ssl_context: ssl.SSLContext | None = None
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            with self._lock:
+                if self._ssl_context is None:
+                    self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def checkout(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        with self._lock:
+            bucket = self._idle.get(key)
+            if bucket:
+                conn = bucket.pop()
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        conn.close()
+                        return self._new_connection(scheme, host, port, timeout), False
+                return conn, True
+        return self._new_connection(scheme, host, port, timeout), False
+
+    def _new_connection(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._get_ssl_context())
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def checkin(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) < self._max_per_host:
+                bucket.append(conn)
+                return
+        conn.close()
+
+    def close(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+
+class _PooledResponse:
+    """Adapter presenting a urllib-like response over a pooled ``http.client`` connection."""
+
+    def __init__(
+        self,
+        resp: http.client.HTTPResponse,
+        conn: http.client.HTTPConnection,
+        pool: _ConnectionPool,
+        key: tuple[str, str, int],
+        url: str,
+    ) -> None:
+        self._resp = resp
+        self._conn = conn
+        self._pool = pool
+        self._key = key
+        self._url = url
+        self._closed = False
+        self.status = resp.status
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def geturl(self) -> str:
+        return self._url
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._resp.read(amt)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        reusable = False
+        try:
+            if not self._resp.will_close:
+                if self._resp.length == 0:
+                    self._resp.read()
+                reusable = self._resp.isclosed()
+        except OSError:
+            reusable = False
+        if reusable:
+            self._pool.checkin(self._key, self._conn)
+        else:
+            try:
+                self._resp.close()
+            finally:
+                self._conn.close()
+
+
 class HttpFetcher:
     """Bounded HTTP(S) client backed by the stdlib ``urllib``, cookie-authorised.
 
@@ -201,6 +319,11 @@ class HttpFetcher:
         self.auth_origin = auth_origin
         self.site = site_config
         self._opener = None
+        self._pool = _ConnectionPool()
+
+    def close(self) -> None:
+        """Close all idle Keep-Alive connections held by this fetcher."""
+        self._pool.close()
 
     def _build_request(
         self,
@@ -220,6 +343,97 @@ class HttpFetcher:
             merged.update(headers)
         return Request(url, headers=merged, method=method)
 
+    def _pooled_open(
+        self,
+        request: Request,
+        *,
+        timeout: int,
+        url_policy: Callable[[str], bool],
+    ) -> _PooledResponse:
+        """Dispatch *request* over the Keep-Alive pool with redirect & cookie isolation."""
+        orig_url = request.full_url
+        url = orig_url
+        method = request.get_method()
+        headers = dict(request.header_items())
+        headers.setdefault("Connection", "keep-alive")
+        max_hops = _LimitedRedirectHandler.max_redirections
+        for _ in range(max_hops + 1):
+            parsed = urlsplit(url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if scheme == "https" else 80)
+            target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            key = (scheme, host, port)
+            conn, reused = self._pool.checkout(scheme, host, port, timeout)
+            try:
+                conn.request(method, target, headers=headers)
+                resp = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                conn.close()
+                if not reused:
+                    raise
+                conn, _ = self._pool.checkout(scheme, host, port, timeout)
+                try:
+                    conn.request(method, target, headers=headers)
+                    resp = conn.getresponse()
+                except Exception:
+                    conn.close()
+                    raise
+            except Exception:
+                conn.close()
+                raise
+
+            if resp.status in _REDIRECT_STATUSES and resp.headers.get("Location"):
+                location = resp.headers.get("Location", "")
+                new_url = urljoin(url, location)
+                # Drain small redirect bodies so the origin connection can be reused immediately.
+                try:
+                    if not resp.will_close and resp.length is not None and resp.length <= 65536:
+                        resp.read()
+                        self._pool.checkin(key, conn)
+                    else:
+                        resp.close()
+                        conn.close()
+                except OSError:
+                    conn.close()
+                if _protected(url, self.auth_origin) and _login_target(new_url, self.auth_origin):
+                    raise SessionRequired('Blackboard redirected a protected request to sign-in')
+                if not _allowed_target(new_url, url_policy, self.auth_origin, self.site):
+                    raise FetchError("Redirect target rejected before dispatch")
+                prev_cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), None)
+                headers = {k: v for k, v in headers.items() if k.lower() not in ("cookie", "authorization", "host")}
+                if self.cookie_store is None and _at_origin(new_url, url) and prev_cookie:
+                    headers["Cookie"] = prev_cookie
+                elif self.cookie_store is not None:
+                    cookie = self.cookie_store.cookie_header(new_url)
+                    if cookie:
+                        headers["Cookie"] = cookie
+                if resp.status in (301, 302, 303) and method not in ("GET", "HEAD"):
+                    method = "GET"
+                url = new_url
+                continue
+
+            if resp.status >= 400:
+                status_code = resp.status
+                reason = resp.reason
+                try:
+                    if not resp.will_close and resp.length is not None and resp.length <= 65536:
+                        resp.read()
+                        self._pool.checkin(key, conn)
+                    else:
+                        resp.close()
+                        conn.close()
+                except OSError:
+                    conn.close()
+                if (status_code == 401 and _protected(orig_url, self.auth_origin)
+                        and _protected(url, self.auth_origin)):
+                    raise SessionRequired('Blackboard rejected the browser session (HTTP 401)')
+                raise FetchError(reason or f"HTTP {status_code}", http_status=status_code)
+
+            return _PooledResponse(resp, conn, self._pool, key, url)
+
+        raise FetchError("Too many HTTP redirects")
+
     def _open(
         self,
         request: Request,
@@ -227,20 +441,14 @@ class HttpFetcher:
         timeout: int,
         url_policy: Callable[[str], bool],
     ) -> Any:
-        """Open with urllib, validate the final URL policy, raise FetchError.
-
-        This is the single transport boundary: every urllib exception type
-        (``HTTPError``, ``URLError``, ``TimeoutError``, ``OSError``) is converted
-        to :class:`FetchError` here, so no caller ever sees a raw urllib
-        exception. The ``http_status`` is preserved on ``HTTPError`` so callers
-        can distinguish 401 (cookie expired) from 404 (absent) from 500 (server).
-        """
+        """Open with Keep-Alive pool (or injected test opener), validate final URL policy."""
         try:
             if not _allowed_target(request.full_url, url_policy, self.auth_origin, self.site):
                 raise FetchError("Request URL rejected before dispatch")
-            opener = self._opener or build_opener(_LimitedRedirectHandler(url_policy, self.cookie_store,
-                                                self.auth_origin, self.site))
-            response = opener.open(request, timeout=timeout)
+            if self._opener is not None:
+                response = self._opener.open(request, timeout=timeout)
+            else:
+                response = self._pooled_open(request, timeout=timeout, url_policy=url_policy)
         except HTTPError as exc:
             # A CDN's expired signed link or a course 403 is not a lost browser session.
             if (exc.code == 401 and _protected(request.full_url, self.auth_origin)
@@ -249,7 +457,7 @@ class HttpFetcher:
             raise FetchError(
                 exc.reason or f"HTTP {exc.code}", http_status=exc.code,
             ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise FetchError(f"HTTP transfer failed: {exc}") from exc
         effective_url = response.geturl()
         if _protected(request.full_url, self.auth_origin) and _login_target(effective_url, self.auth_origin):
