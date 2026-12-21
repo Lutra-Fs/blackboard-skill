@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import time
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from .bbml import (
     classify_content_handler,
@@ -32,6 +33,7 @@ from .safe_fetch import FetchError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
 from .ultra_content import build_lti_launch_url
+from .url_policy import require_blackboard_id
 
 
 # Fixed Ultra route shells. These are UI navigation entries, not content nodes,
@@ -65,7 +67,7 @@ class RestCrawler:
 
     def __init__(self, fetcher: Any, course_id: str, *, site_config: SiteConfig) -> None:
         self.fetcher = fetcher
-        self.course_id = course_id
+        self.course_id = require_blackboard_id(course_id, label="Blackboard course id")
         self.site = site_config
         self.rest_status: dict[str, Any] = {
             "attempted": False,
@@ -260,8 +262,13 @@ class RestCrawler:
             detail_url = str(node.get("contentDetailUrl") or "")
             if "/forums/" not in detail_url:
                 continue
-            forum_id = detail_url.split("/forums/")[1].split("/")[0].split("?")[0]
-            if not forum_id:
+            raw_forum_id = detail_url.split("/forums/")[1].split("/")[0].split("?")[0]
+            if not raw_forum_id:
+                continue
+            try:
+                forum_id = require_blackboard_id(raw_forum_id, label="Blackboard forum id")
+            except ValueError as exc:
+                errors.append({"phase": "discussion-forums", "error": str(exc)})
                 continue
             forum_title = str(node.get("title") or forum_id).strip()
             forum_page_id = f"discussion-forum-{forum_id}"
@@ -303,8 +310,13 @@ class RestCrawler:
         breadcrumbs_prefix: list[str] | None = None,
     ) -> None:
         """Build a Page for one discussion message and recurse into its replies."""
-        msg_id = str(message.get("id") or "").strip()
-        if not msg_id:
+        raw_msg_id = str(message.get("id") or "").strip()
+        if not raw_msg_id:
+            return
+        try:
+            msg_id = require_blackboard_id(raw_msg_id, label="Blackboard message id")
+        except ValueError as exc:
+            errors.append({"phase": f"discussion-messages-{forum_id}", "error": str(exc)})
             return
         msg_subject = str(message.get("subject") or "(no subject)").strip()
         raw_body = message.get("body")
@@ -553,15 +565,21 @@ class RestCrawler:
         validation) is delegated to :meth:`_fetch_collection`; per-page errors
         are recorded in ``errors`` rather than raised.
         """
+        content_id = require_blackboard_id(content_id, label="Blackboard content id")
         path = f"/learn/api/public/v1/courses/{self.course_id}/contents/{content_id}/attachments"
         results = self._fetch_collection(
             path, phase=f"file-attachments-{content_id}", errors=errors
         )
         attachments: list[Attachment] = []
         for item in results:
-            att_id = str(item.get("id") or "")
+            raw_att_id = str(item.get("id") or "").strip()
             file_name = str(item.get("fileName") or "").strip()
-            if not att_id or not file_name:
+            if not raw_att_id or not file_name:
+                continue
+            try:
+                att_id = require_blackboard_id(raw_att_id, label="Blackboard attachment id")
+            except ValueError as exc:
+                errors.append({"phase": f"file-attachments-{content_id}", "error": str(exc)})
                 continue
             download_url = (
                 f"{self.site.origin}/learn/api/public/v1/courses/{self.course_id}"
@@ -578,6 +596,40 @@ class RestCrawler:
             )
         return attachments
 
+    def _validate_rest_path(
+        self, path: Any, *, allow_same_origin_url: bool = False
+    ) -> str | None:
+        """Validate a Blackboard REST path (or same-origin REST URL) and return a normalized relative path.
+
+        Rejects non-strings, whitespace/control characters, backslashes, protocol-relative
+        ``//`` paths, non-``/learn/api/`` paths, ``..`` traversal segments, fragments, and
+        any target that leaves ``self.site.origin`` (including alternate ports).
+        """
+        if not isinstance(path, str) or not path:
+            return None
+        if "\\" in path or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+            return None
+        candidate = path
+        if allow_same_origin_url and candidate.lower().startswith(("http://", "https://")):
+            if not self.site.matches_origin(candidate):
+                return None
+            parsed_abs = urlsplit(candidate)
+            if parsed_abs.fragment:
+                return None
+            candidate = parsed_abs.path + (f"?{parsed_abs.query}" if parsed_abs.query else "")
+        if not candidate.startswith("/learn/api/") or candidate.startswith("//"):
+            return None
+        url = f"{self.site.origin}{candidate}"
+        if not self.site.matches_origin(url):
+            return None
+        parsed = urlsplit(url)
+        if parsed.fragment or not parsed.path.startswith("/learn/api/"):
+            return None
+        decoded_path = unquote(parsed.path)
+        if "\\" in decoded_path or any(seg == ".." for seg in decoded_path.split("/")):
+            return None
+        return candidate
+
     def _rest_get(self, path: str) -> Any:
         """Issue an authenticated GET to a Blackboard REST path.
 
@@ -586,13 +638,16 @@ class RestCrawler:
         cannot see) via the session's CDP cookie store, so the request
         authorises directly — no browser tab or in-page XHR is involved.
         """
-        url = f"{self.site.origin}{path}"
+        validated_path = self._validate_rest_path(path, allow_same_origin_url=False)
+        if validated_path is None:
+            raise RestError(f"Invalid Blackboard REST path: {path!r}")
+        url = f"{self.site.origin}{validated_path}"
         time.sleep(_REST_CALL_DELAY_SECONDS)
         self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0)) + 1
         try:
-            return self.fetcher.fetch_json(url)
+            return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
         except FetchError as exc:
-            raise RestError(f"REST {path} failed: {exc}", http_status=exc.http_status) from exc
+            raise RestError(f"REST {validated_path} failed: {exc}", http_status=exc.http_status) from exc
 
     def _fetch_collection(
         self,
@@ -622,18 +677,19 @@ class RestCrawler:
         error surfacing instead.
         """
         results: list[dict[str, Any]] = []
-        next_path: str | None = path
+        next_path: Any = path
         page = 0
         visited: set[str] = set()
         while next_path:
-            if not isinstance(next_path, str) or next_path in visited:
-                errors.append({"phase":phase,"error":"invalid or repeated pagination cursor"})
+            normalized_path = self._validate_rest_path(next_path, allow_same_origin_url=True)
+            if normalized_path is None or normalized_path in visited:
+                errors.append({"phase": phase, "error": "invalid or repeated pagination cursor"})
                 self.rest_status["pagination_truncated"] = True
                 break
-            visited.add(next_path)
+            visited.add(normalized_path)
             page += 1
             try:
-                payload = self._rest_get(next_path)
+                payload = self._rest_get(normalized_path)
             except RestError as exc:
                 # A 404 on an optional collection (e.g. a course with no
                 # discussion forums) is an empty collection, not an error.
