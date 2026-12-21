@@ -8,6 +8,8 @@ import re
 import shutil
 import stat
 import uuid
+import zipfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -25,6 +27,12 @@ from .redaction import clean, stable_url
 _SHA256_RE = re.compile(r'[a-f0-9]{64}')
 FileStatKey = tuple[int, int, int, int]
 VERIFIED_EVIDENCE_KEY = '_verified_evidence'
+
+MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+MAX_ZIP_COMPRESSION_RATIO = 100
+ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
+_ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
 
 def file_stat_key(path: Path) -> FileStatKey | None:
@@ -95,9 +103,79 @@ def matches_registered_file(
     return _verify_file_sha256(path, expected_sha256, verified_hashes)
 
 
+def _validate_zip_container(
+    z: zipfile.ZipFile,
+    archive_size: int,
+    prefix: str | None = None,
+    *,
+    max_entries: int | None = None,
+    max_uncompressed_bytes: int | None = None,
+    max_compression_ratio: int | None = None,
+    ratio_min_uncompressed_bytes: int | None = None,
+    chunk_size: int | None = None,
+) -> None:
+    """Validate ZIP/Office structure and stream-decompress members within strict bounds."""
+    entry_limit = MAX_ZIP_ENTRIES if max_entries is None else max_entries
+    byte_limit = MAX_ZIP_UNCOMPRESSED_BYTES if max_uncompressed_bytes is None else max_uncompressed_bytes
+    ratio_limit = MAX_ZIP_COMPRESSION_RATIO if max_compression_ratio is None else max_compression_ratio
+    ratio_floor = ZIP_RATIO_MIN_UNCOMPRESSED_BYTES if ratio_min_uncompressed_bytes is None else ratio_min_uncompressed_bytes
+    read_chunk = _ZIP_READ_CHUNK_BYTES if chunk_size is None else chunk_size
+
+    infos = z.infolist()
+    if len(infos) > entry_limit:
+        raise ArchiveIntegrityError(f'ZIP entry count exceeds limit ({entry_limit})')
+
+    if prefix:
+        has_content_types = False
+        has_prefix = False
+        for info in infos:
+            if info.filename == '[Content_Types].xml':
+                has_content_types = True
+            if info.filename.startswith(prefix):
+                has_prefix = True
+            if has_content_types and has_prefix:
+                break
+        if not (has_content_types and has_prefix):
+            raise ArchiveIntegrityError('Invalid Office/ZIP container')
+
+    ratio_byte_limit = max(ratio_floor, archive_size * ratio_limit)
+    effective_limit = min(byte_limit, ratio_byte_limit)
+
+    declared_total = 0
+    for info in infos:
+        if info.file_size < 0:
+            raise ArchiveIntegrityError('Invalid ZIP member size')
+        declared_total += info.file_size
+        if declared_total > byte_limit:
+            raise ArchiveIntegrityError(
+                f'ZIP uncompressed size exceeds limit ({byte_limit} bytes)'
+            )
+    if declared_total > ratio_byte_limit:
+        raise ArchiveIntegrityError(
+            f'ZIP compression ratio exceeds limit ({ratio_limit}:1)'
+        )
+
+    total_read = 0
+    for info in infos:
+        with z.open(info, 'r') as member:
+            while True:
+                to_read = min(read_chunk, effective_limit - total_read + 1)
+                chunk = member.read(to_read)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > effective_limit:
+                    if total_read > byte_limit:
+                        raise ArchiveIntegrityError(
+                            f'ZIP uncompressed size exceeds limit ({byte_limit} bytes)'
+                        )
+                    raise ArchiveIntegrityError(
+                        f'ZIP compression ratio exceeds limit ({ratio_limit}:1)'
+                    )
+
+
 def validate_file_signature(path: Path, expected_name: str | None = None) -> int:
     """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
-    import zipfile
     name = (expected_name or path.name).lower()
     if not path.is_file() or path.is_symlink():
         raise ArchiveIntegrityError('Missing, empty or symlink file')
@@ -114,13 +192,11 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
             if b'%%EOF' not in f.read():
                 raise ArchiveIntegrityError('Incomplete PDF: EOF marker missing')
     elif name.endswith(('.xlsx', '.docx', '.pptx', '.zip')):
+        prefix = {'xlsx': 'xl/', 'docx': 'word/', 'pptx': 'ppt/'}.get(name.rsplit('.', 1)[-1])
         try:
             with zipfile.ZipFile(path) as z:
-                names = set(z.namelist())
-                prefix = {'xlsx': 'xl/', 'docx': 'word/', 'pptx': 'ppt/'}.get(name.rsplit('.', 1)[-1])
-                if z.testzip() or (prefix and ('[Content_Types].xml' not in names or not any(n.startswith(prefix) for n in names))):
-                    raise ArchiveIntegrityError('Invalid Office/ZIP container')
-        except zipfile.BadZipFile as exc:
+                _validate_zip_container(z, size, prefix=prefix)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
             raise ArchiveIntegrityError('Expected Office/ZIP container') from exc
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
