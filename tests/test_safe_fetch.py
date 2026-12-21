@@ -373,6 +373,177 @@ class CrossOriginCookieIsolationTests(unittest.TestCase):
         self.assertEqual(new_req.get_header("Cookie"), "session=abc")
 
 
+class _CountingTcpListener:
+    """Minimal 127.0.0.1 TCP listener that counts accepted connections."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(5)
+        self._sock.settimeout(0.1)
+        self.port: int = self._sock.getsockname()[1]
+        self.connections: int = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+class NonCanonicalIpLiteralTests(unittest.TestCase):
+    def test_url_policy_rejects_noncanonical_and_nonpublic_ip_literals(self) -> None:
+        from blackboard.external_documents import is_external_document_url
+        from blackboard.url_policy import is_public_ip_address, is_safe_public_https_url
+        from site_fixture import EXAMPLE_SITE
+
+        blocked_urls = [
+            "https://127.1/canary.pdf",
+            "https://2130706433/canary.pdf",
+            "https://0x7f000001/canary.pdf",
+            "https://0177.0.0.1/canary.pdf",
+            "https://127.0.1/canary.pdf",
+            "https://0x7f.0.0.1/canary.pdf",
+            "https://[::ffff:127.0.0.1]/canary.pdf",
+            "https://[::ffff:10.0.0.1]/canary.pdf",
+            "https://[::ffff:169.254.169.254]/canary.pdf",
+            "https://224.0.0.1/canary.pdf",
+            "https://[ff02::1]/canary.pdf",
+            "https://[ff0e::1]/canary.pdf",
+            "https://100.64.0.1/canary.pdf",
+            "https://0.0.0.0/canary.pdf",
+            "https://[::]/canary.pdf",
+            "https://169.254.169.254/canary.pdf",
+        ]
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_public_https_url(url))
+                self.assertFalse(is_external_document_url(url, site_config=EXAMPLE_SITE))
+
+        allowed_urls = [
+            "https://93.184.216.34/doc.pdf",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/doc.pdf",
+            "https://example.com/doc.pdf",
+        ]
+        for url in allowed_urls:
+            with self.subTest(url=url):
+                self.assertTrue(is_safe_public_https_url(url))
+
+        self.assertTrue(is_public_ip_address("93.184.216.34"))
+        self.assertTrue(is_public_ip_address("2606:2800:220:1:248:1893:25c8:1946"))
+        self.assertFalse(is_public_ip_address("::ffff:127.0.0.1"))
+        self.assertFalse(is_public_ip_address("224.0.0.1"))
+        self.assertFalse(is_public_ip_address("100.64.0.1"))
+
+    def test_shorthand_ipv4_literals_never_open_socket(self) -> None:
+        from blackboard import external_documents as ed
+        from blackboard import runtime
+
+        listener = _CountingTcpListener()
+        fetcher = HttpFetcher()
+        try:
+            shorthand_urls = [
+                f"https://127.1:{listener.port}/canary.pdf",
+                f"https://2130706433:{listener.port}/canary.pdf",
+                f"https://0x7f000001:{listener.port}/canary.pdf",
+                f"https://0177.0.0.1:{listener.port}/canary.pdf",
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                for idx, url in enumerate(shorthand_urls):
+                    with self.subTest(url=url):
+                        with self.assertRaises(FetchError):
+                            fetcher.download(url, out_dir / f"s{idx}.pdf")
+                        with self.assertRaises(FetchError):
+                            fetcher.fetch_json(url)
+                        self.assertIsNone(fetcher.probe(url))
+                        doc = ed.ExternalDoc(url, course_root=out_dir, normalized_bucket="10_Week_01")
+                        res = ed.download_document(doc, runner=runtime.CommandRunner())
+                        self.assertEqual(res["status"], "failed")
+
+            self.assertEqual(listener.connections, 0)
+        finally:
+            fetcher.close()
+            listener.close()
+
+    def test_redirects_to_noncanonical_ipv4_literals_are_rejected_before_connect(self) -> None:
+        import http.server
+        import threading
+        from urllib.request import Request
+
+        sink = _CountingTcpListener()
+        redirect_status = [302]
+        redirect_location = [f"https://127.1:{sink.port}/canary.pdf"]
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.send_response(redirect_status[0])
+                self.send_header("Location", redirect_location[0])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            shorthand_targets = [
+                f"https://127.1:{sink.port}/canary.pdf",
+                f"https://2130706433:{sink.port}/canary.pdf",
+                f"https://0x7f000001:{sink.port}/canary.pdf",
+                f"https://0177.0.0.1:{sink.port}/canary.pdf",
+            ]
+            handler = _LimitedRedirectHandler(auth_origin=origin)
+            req = Request(f"{origin}/go")
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "out.pdf"
+                for code in (301, 302, 307, 308):
+                    redirect_status[0] = code
+                    for target in shorthand_targets:
+                        redirect_location[0] = target
+                        with self.subTest(code=code, target=target):
+                            with self.assertRaises(FetchError):
+                                fetcher.download(f"{origin}/go", dest)
+                            with self.assertRaises(FetchError):
+                                fetcher.fetch_json(f"{origin}/go")
+                            self.assertIsNone(fetcher.probe(f"{origin}/go"))
+                            with self.assertRaises(FetchError):
+                                handler.redirect_request(req, None, code, "Redirect", {}, target)
+
+            self.assertEqual(sink.connections, 0)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+            sink.close()
+
+
 class PostFormJsonTests(unittest.TestCase):
     def test_post_form_json_sends_body_headers_and_only_panopto_cookies(self) -> None:
         from blackboard.cookie_store import CookieStore
