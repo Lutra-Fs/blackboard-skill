@@ -12,7 +12,14 @@ from .archive_repository import ArchiveState
 from .cli_requests import CLI_PATH, UsageError
 from .content_rules import sha256_file
 from .crawl_policy import tree_diff
-from .resource_store import FileStatKey, Store, clean, file_stat_key, validate_file_signature
+from .resource_store import (
+    FileStatKey,
+    Store,
+    clean,
+    file_stat_key,
+    matches_registered_file,
+    validate_file_signature,
+)
 
 
 class ChangeStale(ArchiveIntegrityError):
@@ -92,16 +99,13 @@ def _file_ref(
     if str(relative) not in registered and not (removal_saved and not path.exists()):
         raise UsageError('File is not registered: ' + str(relative))
     if not (removal_saved and not path.exists()):
-        resolved = path.resolve()
-        stat_key = file_stat_key(path)
-        cached = verified_hashes.get(resolved) if verified_hashes is not None else None
-        if cached is not None and stat_key is not None and cached[0] == stat_key and cached[1] == ref['sha256']:
-            pass
-        elif not path.is_file() or sha256_file(path) != ref['sha256']:
+        stat_key = file_stat_key(path) if verified_hashes is not None and not is_dataless(path) else None
+        if not matches_registered_file(
+            path, ref['sha256'], registered.get(str(relative), []), verified_hashes=verified_hashes
+        ):
             raise ChangeStale('Reviewed file missing or changed: ' + str(relative), root)
-        elif verified_hashes is not None and stat_key is not None:
-            if file_stat_key(path) == stat_key:
-                verified_hashes[resolved] = (stat_key, ref['sha256'])
+        if verified_hashes is not None and stat_key is not None and file_stat_key(path) == stat_key:
+            verified_hashes[path.resolve()] = (stat_key, ref['sha256'])
     return {'path': str(relative), 'sha256': ref['sha256']}
 
 
@@ -167,7 +171,14 @@ def apply_plan(root, plan, *, dry_run=False):
                 raise UsageError('Old/new files must differ and each old file must occur once')
             seen_paths.add(old['path'])
             if entry['action'] == 'remove_old':
-                validate_file_signature(safe_archive_path(root, new['path']))
+                new_path = safe_archive_path(root, new['path'])
+                if is_dataless(new_path):
+                    if not matches_registered_file(
+                        new_path, new['sha256'], registered.get(new['path'], []), require_nonempty=True
+                    ):
+                        raise ArchiveIntegrityError('Missing, empty or symlink file')
+                else:
+                    validate_file_signature(new_path)
                 new_assets = {row['asset_id'] for row in registered[new['path']]}
                 for row in registered.get(old['path'], []):
                     key = row['asset_id']
