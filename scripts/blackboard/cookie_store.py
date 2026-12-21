@@ -19,6 +19,7 @@ call REST APIs and download attachments directly.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -40,6 +41,7 @@ class CookieStore:
         self.domains = tuple(domains)
         self._cached: list[dict[str, Any]] | None = None
         self._cache_at: float = 0.0
+        self._lock = threading.Lock()
 
     def cookie_header(self, url: str = "", *, max_age_seconds: float = 300.0) -> str:
         """Return a ``name=value; name=value; ...`` string for the URL's origin.
@@ -49,30 +51,42 @@ class CookieStore:
         matching so cross-origin cookies are not leaked.
         """
         now = time.time()
-        if self._cached is None or (now - self._cache_at) > max_age_seconds:
-            self._cached = self._fetch_raw()
-            self._cache_at = now
+        cache_at = self._cache_at
+        cached = self._cached
+        if cached is None or (now - cache_at) > max_age_seconds:
+            with self._lock:
+                cached = self._cached
+                if cached is None or (now - self._cache_at) > max_age_seconds:
+                    cached = self._fetch_raw()
+                    self._cached = cached
+                    self._cache_at = now
         if not url:
-            return self._all_cookies_header()
-        return self._filtered_header(url)
+            return self._all_cookies_header(cached)
+        return self._filtered_header(url, cached)
 
     def refresh(self) -> str:
         """Force a re-fetch on the next :meth:`cookie_header` call."""
-        self._cached = None
-        return self.cookie_header()
+        with self._lock:
+            self._cached = None
+            cached = self._fetch_raw()
+            self._cached = cached
+            self._cache_at = time.time()
+        return self._all_cookies_header(cached)
 
-    def _all_cookies_header(self) -> str:
-        pairs = [f"{c['name']}={c['value']}" for c in (self._cached or []) if c.get("name") and c.get("value")]
+    def _all_cookies_header(self, cookies: list[dict[str, Any]] | None = None) -> str:
+        cookie_list = self._cached if cookies is None else cookies
+        pairs = [f"{c['name']}={c['value']}" for c in (cookie_list or []) if c.get("name") and c.get("value")]
         return "; ".join(pairs)
 
-    def _filtered_header(self, url: str) -> str:
+    def _filtered_header(self, url: str, cookies: list[dict[str, Any]] | None = None) -> str:
+        cookie_list = self._cached if cookies is None else cookies
         parsed_url = urlparse(url)
         request_host = (parsed_url.hostname or "").lower()
         if not request_host:
-            return self._all_cookies_header()
+            return self._all_cookies_header(cookie_list)
         request_path = parsed_url.path or "/"
         pairs: list[str] = []
-        for cookie in self._cached or []:
+        for cookie in cookie_list or []:
             name = str(cookie.get("name") or "")
             value = str(cookie.get("value") or "")
             if not name or not value:

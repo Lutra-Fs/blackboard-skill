@@ -534,7 +534,13 @@ def _prefetch_probes(db, ctx, work, registry):
         return {}
     # Initialise the session (and browser cookie read) once on the main thread
     # before fanning out pure HTTP probes across worker threads.
-    ctx.session_factory()
+    session = ctx.session_factory()
+    cookies = getattr(session, 'cookies', None)
+    if cookies is not None and callable(getattr(cookies, 'cookie_header', None)):
+        try:
+            cookies.cookie_header()
+        except _acquisition_errors():
+            return {}
     from concurrent.futures import ThreadPoolExecutor
 
     def _run_probe(item: tuple[str, Callable[[], Any]]) -> tuple[str, str, Any]:
