@@ -405,6 +405,87 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertEqual(store_cls.call_args.kwargs['domains'], EXAMPLE_SITE.cookie_origins())
         session_cls.return_value.close.assert_called_once()
 
+    def test_request_get_enforces_exact_origin_on_redirects(self):
+        from blackboard.safe_fetch import _ConnectionPool
+        from blackboard.site_config import SiteConfig
+
+        site = SiteConfig(origin='https://bb.example.edu')
+        svc.capture(self.root, '_1_1', None, pages=[page()],
+                    source_status={'rest': {'errors': []}}, site_config=site)
+
+        dispatched: list[tuple[str, str, int, str]] = []
+        routes = {
+            ('bb.example.edu', 443, '/redirect-same'): (302, {'Location': 'https://bb.example.edu/data.json'}, b''),
+            ('bb.example.edu', 443, '/data.json'): (200, {'Content-Type': 'application/json'}, b'{"ok": true}'),
+            ('bb.example.edu', 443, '/redirect-domain'): (
+                302, {'Location': 'https://bb.example.edu.canary.test/data.json'}, b'',
+            ),
+            ('bb.example.edu', 443, '/redirect-port'): (
+                302, {'Location': 'https://bb.example.edu:8443/data.json'}, b'',
+            ),
+        }
+
+        class _FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes):
+                self.status = status
+                self.reason = 'Found' if status == 302 else 'OK'
+                self.headers = headers
+                self.will_close = True
+                self.length = len(body)
+                self._buf = io.BytesIO(body)
+                self._closed = False
+
+            def read(self, amt: int | None = None) -> bytes:
+                data = self._buf.read(amt)
+                if amt is None or not data:
+                    self._closed = True
+                return data
+
+            def isclosed(self) -> bool:
+                return self._closed
+
+            def close(self) -> None:
+                self._closed = True
+
+        class _FakeConn:
+            def __init__(self, scheme: str, host: str, port: int):
+                self._scheme = scheme
+                self._host = host
+                self._port = port
+                self._resp = None
+
+            def request(self, method: str, target: str, body=None, headers=None) -> None:
+                dispatched.append((self._scheme, self._host, self._port, target))
+                status, resp_headers, resp_body = routes[(self._host, self._port, target)]
+                self._resp = _FakeResponse(status, resp_headers, resp_body)
+
+            def getresponse(self):
+                assert self._resp is not None
+                return self._resp
+
+            def close(self) -> None:
+                pass
+
+        def fake_checkout(pool_self, scheme: str, host: str, port: int, timeout: int):
+            return _FakeConn(scheme, host, port), False
+
+        cookie_store = MagicMock()
+        cookie_store.cookie_header.return_value = 'BbRouter=secret'
+
+        with patch.object(_ConnectionPool, 'checkout', fake_checkout), \
+             patch.object(svc, 'CookieStore', return_value=cookie_store), \
+             patch.object(svc, 'BrowserSession'):
+            same = svc.request_get(self.root, '/redirect-same', site_config=site)
+            self.assertEqual(same, {'path': '/redirect-same', 'data': {'ok': True}})
+
+            for bad_path in ('/redirect-domain', '/redirect-port'):
+                with self.subTest(path=bad_path):
+                    with self.assertRaises(FetchError) as ctx:
+                        svc.request_get(self.root, bad_path, site_config=site)
+                    self.assertEqual(str(ctx.exception), 'Redirect target rejected before dispatch')
+
+        self.assertTrue(all(host == 'bb.example.edu' and port == 443 for _, host, port, _ in dispatched))
+
     def test_status_lists_other_generations(self):
         published=self.capture()['snapshot']
         (self.root/'_blackboard/generations'/'20260101-000000-test').mkdir(parents=True)
