@@ -32,28 +32,14 @@ Explicit internal sites are supported.
 Each archive belongs to one site and course.
 Offline inspection needs no browser.
 
-| Command | Behavior |
-|---|---|
-| `capture` | Get page text and hierarchy. Publish only a full capture. |
-| `sync` | Capture pages, then get resources from the published snapshot. |
-| `fetch` | Get resources from an existing snapshot. Reuse completed files. |
-| `status` | Report the current snapshot and acquisition state. |
-| `files` | Report registered files, source mappings, and file presence. |
-| `validate` | Examine archive integrity, registered files, and acquisition coverage. |
-| `change diff` | Report snapshot changes, file facts, and resource gaps. |
-| `change apply` | Apply a reviewed change plan. |
-| `request get` | Read raw site JSON without archive changes. |
-
 Read [SKILL.md](SKILL.md) for the workflow.
-Read command help for options.
+Run `python3 scripts/blackboard_cli.py --help` and `<command> --help` for subcommands and options.
 
 ## Results
 
 The default output is one schema-v2 JSON envelope on stdout.
 Progress messages go to stderr.
-`--format data` prints the payload.
-`files --format paths` prints present absolute file paths.
-Errors can still return a JSON envelope with these formats.
+On errors, non-default `--format` modes still write a JSON envelope to stderr.
 
 A full capture becomes the current snapshot.
 Incomplete enumeration preserves the previous snapshot.
@@ -66,22 +52,7 @@ Excluded resources stay visible outside scope.
 `validate` checks registered files even when a resource decision changes its scope.
 A decision cannot hide a missing or damaged registered file.
 
-| Preview | Result |
-|---|---|
-| `capture --dry-run` | Preview capture metadata without publication. |
-| `sync --dry-run` | Preview capture metadata only. |
-| `fetch --dry-run` | Preview acquisition without file acquisition. |
-| `change apply --dry-run` | Examine and preview the plan without archive changes. |
-
-| Exit code | Meaning |
-|---|---|
-| 0 | Command success. Examine coverage separately. |
-| 1 | Failed operation or partial acquisition. |
-| 2 | Invalid input. |
-| 3 | Integrity failure or stale plan blocks the operation. |
-| 4 | Browser, authentication, or dependency action required. |
-| 75 | Another writer holds the archive lock. |
-| 130 | Interrupted operation. |
+Run `python3 scripts/blackboard_cli.py --help` for exit codes and `<command> --help` for `--format` and `--dry-run` behavior.
 
 ## Recovery and reviewed changes
 
