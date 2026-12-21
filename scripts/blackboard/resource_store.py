@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,6 +23,34 @@ from .redaction import clean, stable_url
 
 
 _SHA256_RE = re.compile(r'[a-f0-9]{64}')
+FileStatKey = tuple[int, int, int, int]
+VERIFIED_EVIDENCE_KEY = '_verified_evidence'
+
+
+def file_stat_key(path: Path) -> FileStatKey | None:
+    """Return (st_dev, st_ino, st_size, st_mtime_ns) for a non-empty regular file."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except (OSError, AttributeError):
+        return None
+
+
+def _verify_file_sha256(
+    path: Path,
+    expected_sha256: str,
+    verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None,
+) -> bool:
+    stat_key = file_stat_key(path)
+    if stat_key is not None and verified_hashes:
+        cached = verified_hashes.get(path.resolve())
+        if cached is not None and cached[0] == stat_key and cached[1] == expected_sha256:
+            return True
+    if path.is_symlink() or not path.is_file():
+        return False
+    return sha256_file(path) == expected_sha256
 
 
 def dumps(value):
@@ -32,11 +61,14 @@ def asset_id(kind: str, url: str) -> str:
     return kind + ':' + hashlib.sha256(stable_url(url).encode()).hexdigest()[:24]
 
 
-def file_evidence(path: Path, expected_name: str | None = None) -> dict:
+def validate_file_signature(path: Path, expected_name: str | None = None) -> int:
     """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
     import zipfile
     name = (expected_name or path.name).lower()
-    if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
+    if not path.is_file() or path.is_symlink():
+        raise ArchiveIntegrityError('Missing, empty or symlink file')
+    size = path.stat().st_size
+    if size == 0:
         raise ArchiveIntegrityError('Missing, empty or symlink file')
     with path.open('rb') as f:
         head = f.read(1024)
@@ -44,7 +76,7 @@ def file_evidence(path: Path, expected_name: str | None = None) -> dict:
         if b'%PDF-' not in head:
             raise ArchiveIntegrityError('Expected PDF signature')
         with path.open('rb') as f:
-            f.seek(max(0, path.stat().st_size - 65536))
+            f.seek(max(0, size - 65536))
             if b'%%EOF' not in f.read():
                 raise ArchiveIntegrityError('Incomplete PDF: EOF marker missing')
     elif name.endswith(('.xlsx', '.docx', '.pptx', '.zip')):
@@ -66,7 +98,13 @@ def file_evidence(path: Path, expected_name: str | None = None) -> dict:
         json.loads(path.read_text())  # Lists are valid caption documents.
     elif head.lstrip().lower().startswith((b'<!doctype html', b'<html')) and not name.endswith(('.html', '.htm')):
         raise ArchiveIntegrityError('Unexpected HTML response')
-    return {'sha256': sha256_file(path), 'size': path.stat().st_size, 'validation': 'signature-container'}
+    return size
+
+
+def file_evidence(path: Path, expected_name: str | None = None) -> dict[str, Any]:
+    """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
+    size = validate_file_signature(path, expected_name=expected_name)
+    return {'sha256': sha256_file(path), 'size': size, 'validation': 'signature-container'}
 
 
 class Acquisition:
@@ -110,6 +148,7 @@ class Store:
         self.path = safe_archive_path(self.root, '_blackboard/state.json', label='course state')
         self.writable = create
         self._dirty = False
+        self._prepared_source_hashes: dict[str, dict[Path, tuple[FileStatKey, str]]] = {}
         data = load_json_object(self.path)
         if data is None:
             if not create:
@@ -307,7 +346,7 @@ class Store:
         self._data['file_cleanup'] = list(entries)
         self.save()
 
-    def recover_cleanup(self):
+    def recover_cleanup(self, *, verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None):
         completed = []
         while self.cleanup_pending():
             entry = self.cleanup_pending()[0]
@@ -317,10 +356,10 @@ class Store:
             registered = {f['path'] for r in self._data['resources'].values() for f in r['files']}
             if old['path'] not in registered or new['path'] not in registered:
                 raise ArchiveIntegrityError('Cleanup references unregistered files')
-            if not replacement.is_file() or sha256_file(replacement) != new['sha256']:
+            if not _verify_file_sha256(replacement, new['sha256'], verified_hashes):
                 raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
-            if target.exists():
-                if not target.is_file() or sha256_file(target) != old['sha256']:
+            if target.exists() or target.is_symlink():
+                if not _verify_file_sha256(target, old['sha256'], verified_hashes):
                     raise ArchiveIntegrityError('Cleanup target changed; existing file preserved')
                 target.unlink()
                 descriptor = os.open(target.parent, os.O_RDONLY)
@@ -405,13 +444,32 @@ class Store:
             )
         return sha256_file(target) == expected_sha256
 
-    def prepare(self, attempt, sources, *, status='complete', result=None):
+    def prepare(
+        self,
+        attempt,
+        sources,
+        *,
+        status='complete',
+        result=None,
+        verified_evidence: dict[Path, tuple[FileStatKey, dict[str, Any]]] | None = None,
+    ):
         """Persist exact publication and completion intent before touching targets."""
         _key, pending = self.attempt(attempt)
         prepared = []
+        attempt_hashes: dict[Path, tuple[FileStatKey, str]] = {}
         for source, relative in sources:
             source = Path(source)
-            evidence = file_evidence(source)
+            resolved_source = source.resolve()
+            stat_key = file_stat_key(source)
+            cached = verified_evidence.get(resolved_source) if verified_evidence else None
+            if cached is not None and stat_key is not None and cached[0] == stat_key:
+                evidence = dict(cached[1])
+            else:
+                evidence = file_evidence(source)
+                after_key = file_stat_key(source)
+                stat_key = after_key if after_key is not None and after_key == stat_key else None
+            if stat_key is not None:
+                attempt_hashes[resolved_source] = (stat_key, evidence['sha256'])
             target = safe_archive_path(self.root, relative, label='published file')
             registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == str(relative)]
             known_different = any(f['sha256'] != evidence['sha256'] for f in registered)
@@ -425,50 +483,58 @@ class Store:
                 target_registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == target_rel]
                 if not self._matches_existing_target(target, evidence['sha256'], evidence['size'], target_registered):
                     raise ArchiveIntegrityError('Content-addressed destination collision')
-            prepared.append({**evidence, 'source': str(source.resolve().relative_to(self.root)), 'path': str(target.relative_to(self.root))})
+            prepared.append({**evidence, 'source': str(resolved_source.relative_to(self.root)), 'path': str(target.relative_to(self.root))})
         pending.update(status='prepared', files=prepared, final_status=status)
         if result and result.get('cdn_path'):
             pending['revision'] = {'cdn_path': stable_url(result['cdn_path']), 'checked_snapshot': pending['snapshot']}
         self.save()
+        if attempt_hashes:
+            self._prepared_source_hashes[attempt] = attempt_hashes
+        else:
+            self._prepared_source_hashes.pop(attempt, None)
         return prepared
 
     def publish(self, attempt):
-        key, pending = self.attempt(attempt)
-        if pending['status'] != 'prepared':
-            raise ArchiveIntegrityError('Publication requires a prepared acquisition')
-        prepared = pending['files']
-        for item in prepared:
-            source = safe_archive_path(self.root, item['source'])
-            target = safe_archive_path(self.root, item['path'])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == item['path']]
-                if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
-                    raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
-            else:
-                if not source.is_file() or sha256_file(source) != item['sha256']:
-                    raise ArchiveIntegrityError('Prepared source missing or changed')
-                with source.open('rb') as f:
-                    os.fsync(f.fileno())
-                os.link(source, target)
-                fd = os.open(target.parent, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        resource = self._data['resources'][key]
-        paths = {f['path']: f for f in resource['files']}
-        for item in prepared:
-            previous = paths.get(item['path'])
-            if previous and previous['sha256'] != item['sha256']:
-                raise ArchiveIntegrityError('Registered original hash disagrees with publication')
-            if not previous:
-                resource['files'].append({k: item[k] for k in ('path', 'sha256', 'size', 'validation')} |
-                                         {'attempt_id': attempt, 'snapshot': pending['snapshot']})
-        if 'revision' in pending:
-            resource['revision'] = pending['revision']
-        self.finish(attempt, pending['final_status'], {})
-        return prepared
+        attempt_hashes = self._prepared_source_hashes.get(attempt)
+        try:
+            key, pending = self.attempt(attempt)
+            if pending['status'] != 'prepared':
+                raise ArchiveIntegrityError('Publication requires a prepared acquisition')
+            prepared = pending['files']
+            for item in prepared:
+                source = safe_archive_path(self.root, item['source'])
+                target = safe_archive_path(self.root, item['path'])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == item['path']]
+                    if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
+                        raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
+                else:
+                    if not _verify_file_sha256(source, item['sha256'], attempt_hashes):
+                        raise ArchiveIntegrityError('Prepared source missing or changed')
+                    with source.open('rb') as f:
+                        os.fsync(f.fileno())
+                    os.link(source, target)
+                    fd = os.open(target.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            resource = self._data['resources'][key]
+            paths = {f['path']: f for f in resource['files']}
+            for item in prepared:
+                previous = paths.get(item['path'])
+                if previous and previous['sha256'] != item['sha256']:
+                    raise ArchiveIntegrityError('Registered original hash disagrees with publication')
+                if not previous:
+                    resource['files'].append({k: item[k] for k in ('path', 'sha256', 'size', 'validation')} |
+                                             {'attempt_id': attempt, 'snapshot': pending['snapshot']})
+            if 'revision' in pending:
+                resource['revision'] = pending['revision']
+            self.finish(attempt, pending['final_status'], {})
+            return prepared
+        finally:
+            self._prepared_source_hashes.pop(attempt, None)
 
     @contextmanager
     def acquisition(self, key: str, snapshot: str) -> Iterator[Acquisition]:
@@ -493,17 +559,19 @@ class Store:
         try:
             yield record
             result = record.result
+            verified_evidence = result.pop(VERIFIED_EVIDENCE_KEY, None) if isinstance(result, dict) else None
             status = result.get('status', 'failed')
             if status not in ('downloaded', 'skipped', 'no-captions'):
                 self.finish(attempt, 'failed', result)
                 record.outcome = {'asset_id': key, 'status': 'failed', 'result': clean(result)}
             else:
-                sources = self._collect_stage_sources(stage)
+                sources = self._collect_stage_sources(stage, verified_evidence=verified_evidence)
                 if not sources and status != 'no-captions':
                     raise ArchiveIntegrityError('Successful provider returned no files')
                 report = json.loads(dumps(result).replace(str(stage), str(self.root)))
                 self.prepare(attempt, sources,
-                             status='no-captions' if status == 'no-captions' else 'complete', result=report)
+                             status='no-captions' if status == 'no-captions' else 'complete',
+                             result=report, verified_evidence=verified_evidence)
                 published = self.publish(attempt)
                 record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
         except _acquisition_errors() as exc:
@@ -525,7 +593,12 @@ class Store:
         if stage_parent.exists():
             shutil.rmtree(stage_parent)
 
-    def _collect_stage_sources(self, stage: Path) -> list[tuple[Path, Path]]:
+    def _collect_stage_sources(
+        self,
+        stage: Path,
+        *,
+        verified_evidence: dict[Path, tuple[FileStatKey, dict[str, Any]]] | None = None,
+    ) -> list[tuple[Path, Path]]:
         """Gather provider output files, rewriting embedded staging paths.
 
         Provider metadata may embed temporary absolute staging paths; those
@@ -545,6 +618,8 @@ class Store:
                 else:
                     body = clean(body)
                 path.write_text(body, encoding='utf-8')
+                if verified_evidence is not None:
+                    verified_evidence.pop(path.resolve(), None)
             sources.append((path, path.relative_to(stage)))
         return sources
 
