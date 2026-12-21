@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 from .archive_io import (
     atomic_write_json,
@@ -15,12 +16,14 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
+from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
 
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
+    from .safe_fetch import HttpFetcher
 
 
 def captions_to_srt(captions_list: list[dict[str, Any]]) -> str:
@@ -334,6 +337,165 @@ def delivery_script(video_id: str, is_tid: bool) -> str:
   return JSON.stringify({{ ok: !delivery.ErrorCode, delivery, captions }});
 }})()
 """
+
+
+_CAPTION_WORKERS = 4
+_AUTH_ERROR_PHRASES = (
+    "unauthori",
+    "sign in",
+    "signin",
+    "login",
+    "log in",
+    "not logged in",
+    "session expired",
+    "authentication",
+)
+
+
+class PanoptoAuthError(RuntimeError):
+    """Raised when Panopto rejects cookies or redirects to sign-in."""
+
+
+def _encode_uri_component(value: Any) -> str:
+    """Match JavaScript ``encodeURIComponent`` escaping."""
+    return quote(str(value), safe="-_.!~*'()")
+
+
+def delivery_info_url(site_config: SiteConfig) -> str:
+    """Return the configured Panopto ``DeliveryInfo.aspx`` endpoint URL."""
+    if not site_config.panopto_origin:
+        raise ValueError("Panopto origin is not configured")
+    return f"{site_config.panopto_origin.rstrip('/')}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+
+
+def delivery_form_body(video_id: str, is_tid: bool, language: Any = None) -> str:
+    """Build the exact form-encoded POST body expected by ``DeliveryInfo.aspx``."""
+    encoded_id = _encode_uri_component(video_id)
+    has_language = language is not None and str(language) != ""
+    if is_tid:
+        if has_language:
+            return (
+                f"tid={encoded_id}&getCaptions=true"
+                f"&language={_encode_uri_component(language)}&responseType=json"
+            )
+        return (
+            f"&tid={encoded_id}&isLiveNotes=false&refreshAuthCookie=true"
+            "&isActiveBroadcast=false&isEditing=false&isKollectiveAgentInstalled=false"
+            "&isEmbed=false&responseType=json"
+        )
+    if has_language:
+        return (
+            f"deliveryId={encoded_id}&getCaptions=true"
+            f"&language={_encode_uri_component(language)}&responseType=json"
+        )
+    return f"deliveryId={encoded_id}&isEmbed=true&responseType=json"
+
+
+def has_panopto_cookies(fetcher: Any, *, site_config: SiteConfig) -> bool:
+    """Return True when Panopto cookies are available (or no cookie store is attached)."""
+    cookie_store = getattr(fetcher, "cookie_store", None)
+    if cookie_store is None:
+        return True
+    return bool(cookie_store.cookie_header(delivery_info_url(site_config)))
+
+
+def _is_auth_fetch_error(exc: FetchError) -> bool:
+    if exc.http_status == 401:
+        return True
+    message = str(exc)
+    if "Redirect target rejected" in message or "non-JSON response" in message:
+        return True
+    return False
+
+
+def _is_auth_delivery_error(delivery: Any) -> bool:
+    if not isinstance(delivery, dict):
+        return False
+    error_code = delivery.get("ErrorCode")
+    if not error_code:
+        return False
+    if error_code == 401:
+        return True
+    message = str(delivery.get("ErrorMessage") or "").lower()
+    return any(phrase in message for phrase in _AUTH_ERROR_PHRASES)
+
+
+def fetch_delivery_info(
+    fetcher: HttpFetcher,
+    link: PanoptoLink,
+    *,
+    site_config: SiteConfig,
+    max_caption_workers: int = _CAPTION_WORKERS,
+) -> dict[str, Any]:
+    """Fetch Panopto delivery metadata and captions directly via HTTP POST.
+
+    Returns a ``{ok, delivery, captions}`` payload matching :func:`save_transcripts`.
+    Raises :class:`PanoptoAuthError` when Panopto cookies are rejected or redirected
+    to authentication so callers can run a one-time browser auth bootstrap.
+    """
+    endpoint = delivery_info_url(site_config)
+    policy = lambda url: is_panopto_url(url, site_config=site_config)
+
+    try:
+        delivery = fetcher.post_form_json(
+            endpoint,
+            delivery_form_body(link.video_id, link.is_tid),
+            url_policy=policy,
+        )
+    except FetchError as exc:
+        if _is_auth_fetch_error(exc):
+            raise PanoptoAuthError(f"Panopto authentication required: {exc}") from exc
+        if exc.http_status is not None:
+            return {
+                "ok": False,
+                "delivery": {"ErrorCode": exc.http_status, "ErrorMessage": str(exc)},
+                "captions": [],
+            }
+        raise
+
+    if not isinstance(delivery, dict):
+        return {
+            "ok": False,
+            "delivery": {"ErrorMessage": "invalid-delivery-response"},
+            "captions": [],
+        }
+    if _is_auth_delivery_error(delivery):
+        raise PanoptoAuthError(
+            f"Panopto rejected delivery request (ErrorCode={delivery.get('ErrorCode')}): "
+            f"{delivery.get('ErrorMessage') or 'authentication required'}"
+        )
+    if delivery.get("ErrorCode"):
+        return {"ok": False, "delivery": delivery, "captions": []}
+
+    detail = delivery.get("Delivery")
+    raw_available = detail.get("AvailableCaptions") if isinstance(detail, dict) else None
+    languages = [
+        item["Language"]
+        for item in (raw_available or [])
+        if isinstance(item, dict) and item.get("Language") is not None and str(item.get("Language")) != ""
+    ]
+
+    def _fetch_caption(language: Any) -> dict[str, Any]:
+        body = delivery_form_body(link.video_id, link.is_tid, language)
+        try:
+            content = fetcher.post_form_json(endpoint, body, url_policy=policy)
+        except FetchError as exc:
+            if _is_auth_fetch_error(exc):
+                raise PanoptoAuthError(f"Panopto authentication required: {exc}") from exc
+            if exc.http_status is not None:
+                content = {"ErrorCode": exc.http_status, "ErrorMessage": str(exc)}
+            else:
+                raise
+        return {"language": language, "content": content}
+
+    if len(languages) >= 2 and max_caption_workers > 1:
+        workers = min(max_caption_workers, len(languages))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            caption_rows = list(pool.map(_fetch_caption, languages))
+    else:
+        caption_rows = [_fetch_caption(lang) for lang in languages]
+
+    return {"ok": True, "delivery": delivery, "captions": caption_rows}
 
 
 def safe_caption_items(captions_list: Any) -> list[dict[str, Any]]:

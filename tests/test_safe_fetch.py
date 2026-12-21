@@ -373,5 +373,179 @@ class CrossOriginCookieIsolationTests(unittest.TestCase):
         self.assertEqual(new_req.get_header("Cookie"), "session=abc")
 
 
+class PostFormJsonTests(unittest.TestCase):
+    def test_post_form_json_sends_body_headers_and_only_panopto_cookies(self) -> None:
+        from blackboard.cookie_store import CookieStore
+        from blackboard.site_config import SiteConfig
+        from blackboard.url_policy import is_panopto_url
+
+        site = SiteConfig(
+            origin="https://learn.example.edu",
+            panopto_origin="https://example.au.panopto.com",
+            leganto_origin="https://example.leganto.exlibrisgroup.com",
+        )
+        fake_browser = MagicMock()
+        fake_browser.cookies.return_value = [
+            {"name": "BbRouter", "value": "bb-secret", "domain": "learn.example.edu", "path": "/", "secure": True},
+            {"name": ".ASPXAUTH", "value": "panopto-secret", "domain": "example.au.panopto.com", "path": "/", "secure": True},
+            {"name": "institute", "value": "leganto-secret", "domain": "example.leganto.exlibrisgroup.com", "path": "/", "secure": True},
+        ]
+        store = CookieStore(fake_browser, domains=site.cookie_origins())
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        resp = _FakeResponse(body=b'{"Delivery":{"SessionName":"Week 1"}}', url=endpoint)
+        fetcher = HttpFetcher(cookie_store=store, auth_origin=site.origin, site_config=site)
+        opener = MagicMock()
+        opener.open.return_value = resp
+        fetcher._opener = opener
+
+        payload = "deliveryId=rec-1&isEmbed=true&responseType=json"
+        result = fetcher.post_form_json(
+            endpoint,
+            payload,
+            url_policy=lambda u: is_panopto_url(u, site_config=site),
+        )
+        self.assertEqual(result, {"Delivery": {"SessionName": "Week 1"}})
+        req = opener.open.call_args[0][0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.data, payload.encode("utf-8"))
+        self.assertEqual(req.get_header("Accept"), "application/json, text/javascript, */*; q=0.01")
+        self.assertEqual(req.get_header("Content-type"), "application/x-www-form-urlencoded;charset=UTF-8")
+        self.assertEqual(req.get_header("Cookie"), ".ASPXAUTH=panopto-secret")
+        self.assertNotIn("BbRouter", req.get_header("Cookie") or "")
+        self.assertNotIn("institute", req.get_header("Cookie") or "")
+
+    def test_post_form_json_rejects_disallowed_url_before_dispatch(self) -> None:
+        from blackboard.site_config import SiteConfig
+        from blackboard.url_policy import is_panopto_url
+
+        site = SiteConfig(
+            origin="https://learn.example.edu",
+            panopto_origin="https://example.au.panopto.com",
+        )
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
+        opener = MagicMock()
+        fetcher._opener = opener
+        with self.assertRaises(FetchError):
+            fetcher.post_form_json(
+                "https://evil.example.com/Panopto/Pages/Viewer/DeliveryInfo.aspx",
+                "deliveryId=rec-1&isEmbed=true&responseType=json",
+                url_policy=lambda u: is_panopto_url(u, site_config=site),
+            )
+        opener.open.assert_not_called()
+
+    def test_post_form_json_strips_cookies_on_cross_origin_redirect_and_reuses_keepalive(self) -> None:
+        import http.server
+        import threading
+        from blackboard.cookie_store import CookieStore
+        from blackboard.site_config import SiteConfig
+
+        seen: list[dict[str, object]] = []
+
+        class _TargetHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                seen.append({"host": "target", "method": "GET", "cookie": self.headers.get("Cookie")})
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        target_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+        target_port = target_server.server_address[1]
+
+        class _OriginHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8")
+                seen.append({
+                    "host": "origin",
+                    "method": "POST",
+                    "path": self.path,
+                    "body": body,
+                    "cookie": self.headers.get("Cookie"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "accept": self.headers.get("Accept"),
+                })
+                if self.path == "/redirect-cross":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{target_port}/landed")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                resp = b'{"echo": "' + body.encode("utf-8") + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        origin_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+        origin_port = origin_server.server_address[1]
+        t1 = threading.Thread(target=origin_server.serve_forever, daemon=True)
+        t2 = threading.Thread(target=target_server.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            site = SiteConfig(
+                origin=f"http://127.0.0.1:{origin_port}",
+                panopto_origin=f"http://127.0.0.1:{origin_port}",
+                leganto_origin=f"http://localhost:{target_port}",
+            )
+            fake_browser = MagicMock()
+            fake_browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "panopto-tok", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            store = CookieStore(fake_browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=store, auth_origin=site.origin, site_config=site)
+            try:
+                # 1. Direct POST succeeds and sends form body + cookie.
+                r1 = fetcher.post_form_json(
+                    f"http://127.0.0.1:{origin_port}/Panopto/Pages/Viewer/DeliveryInfo.aspx",
+                    "deliveryId=a&isEmbed=true&responseType=json",
+                    url_policy=lambda u: True,
+                )
+                self.assertEqual(r1, {"echo": "deliveryId=a&isEmbed=true&responseType=json"})
+                self.assertEqual(seen[0]["cookie"], ".ASPXAUTH=panopto-tok")
+                self.assertEqual(seen[0]["content_type"], "application/x-www-form-urlencoded;charset=UTF-8")
+                self.assertEqual(seen[0]["accept"], "application/json, text/javascript, */*; q=0.01")
+
+                # 2. Cross-origin redirect strips the 127.0.0.1 cookie before hitting localhost.
+                r2 = fetcher.post_form_json(
+                    f"http://127.0.0.1:{origin_port}/redirect-cross",
+                    "deliveryId=b&isEmbed=true&responseType=json",
+                    url_policy=lambda u: True,
+                )
+                self.assertEqual(r2, {"ok": True})
+                target_hits = [row for row in seen if row["host"] == "target"]
+                self.assertEqual(len(target_hits), 1)
+                self.assertIsNone(target_hits[0]["cookie"])
+
+                # 3. Redirect to disallowed host is rejected before dispatch.
+                with self.assertRaises(FetchError):
+                    fetcher.post_form_json(
+                        f"http://127.0.0.1:{origin_port}/redirect-cross",
+                        "deliveryId=c&isEmbed=true&responseType=json",
+                        url_policy=lambda u: u.startswith(f"http://127.0.0.1:{origin_port}/"),
+                    )
+            finally:
+                fetcher.close()
+        finally:
+            origin_server.shutdown()
+            target_server.shutdown()
+            origin_server.server_close()
+            target_server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

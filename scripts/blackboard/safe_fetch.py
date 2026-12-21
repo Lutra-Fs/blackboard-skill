@@ -331,6 +331,7 @@ class HttpFetcher:
         *,
         method: str | None = None,
         headers: dict[str, str] | None = None,
+        data: bytes | None = None,
     ) -> Request:
         merged: dict[str, str] = {"User-Agent": self._USER_AGENT}
         if self.cookie_store is not None:
@@ -341,7 +342,7 @@ class HttpFetcher:
                 raise SessionRequired('No browser cookies are available for this protected Blackboard request')
         if headers:
             merged.update(headers)
-        return Request(url, headers=merged, method=method)
+        return Request(url, data=data, headers=merged, method=method)
 
     def _pooled_open(
         self,
@@ -354,6 +355,7 @@ class HttpFetcher:
         orig_url = request.full_url
         url = orig_url
         method = request.get_method()
+        body = request.data
         headers = dict(request.header_items())
         headers.setdefault("Connection", "keep-alive")
         max_hops = _LimitedRedirectHandler.max_redirections
@@ -366,7 +368,7 @@ class HttpFetcher:
             key = (scheme, host, port)
             conn, reused = self._pool.checkout(scheme, host, port, timeout)
             try:
-                conn.request(method, target, headers=headers)
+                conn.request(method, target, body=body, headers=headers)
                 resp = conn.getresponse()
             except _STALE_CONN_ERRORS:
                 conn.close()
@@ -374,7 +376,7 @@ class HttpFetcher:
                     raise
                 conn, _ = self._pool.checkout(scheme, host, port, timeout)
                 try:
-                    conn.request(method, target, headers=headers)
+                    conn.request(method, target, body=body, headers=headers)
                     resp = conn.getresponse()
                 except Exception:
                     conn.close()
@@ -410,6 +412,11 @@ class HttpFetcher:
                         headers["Cookie"] = cookie
                 if resp.status in (301, 302, 303) and method not in ("GET", "HEAD"):
                     method = "GET"
+                    body = None
+                    headers = {
+                        k: v for k, v in headers.items()
+                        if k.lower() not in ("content-type", "content-length")
+                    }
                 url = new_url
                 continue
 
@@ -611,28 +618,7 @@ class HttpFetcher:
         finally:
             response.close()
 
-    def fetch_json(
-        self,
-        url: str,
-        *,
-        url_policy: Callable[[str], bool] = is_safe_public_https_url,
-        headers: dict[str, str] | None = None,
-        timeout: int = 30,
-    ) -> Any:
-        """GET a JSON endpoint with cookie auth. Returns the parsed object.
-
-        Raises :class:`FetchError` on non-2xx, policy rejection, or a non-JSON body.
-        The ``http_status`` attribute on :class:`FetchError` carries the HTTP
-        response code so callers can distinguish 404 (resource absent) from
-        401 (cookie expired) from 500 (server).
-        """
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
-            raise FetchError("URL rejected by HTTPS origin policy")
-        merged = {"Accept": "application/json", "Accept-Encoding": "gzip"}
-        if headers:
-            merged.update(headers)
-        request = self._build_request(url, headers=merged)
-        response = self._open(request, timeout=timeout, url_policy=url_policy)
+    def _read_json_response(self, response: Any) -> Any:
         http_status = response.status
         limit = min(self.max_bytes, 32 * 1024 * 1024)
         try:
@@ -688,3 +674,55 @@ class HttpFetcher:
             return json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FetchError(f"non-JSON response: {exc}", http_status=http_status) from exc
+
+    def fetch_json(
+        self,
+        url: str,
+        *,
+        url_policy: Callable[[str], bool] = is_safe_public_https_url,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> Any:
+        """GET a JSON endpoint with cookie auth. Returns the parsed object.
+
+        Raises :class:`FetchError` on non-2xx, policy rejection, or a non-JSON body.
+        The ``http_status`` attribute on :class:`FetchError` carries the HTTP
+        response code so callers can distinguish 404 (resource absent) from
+        401 (cookie expired) from 500 (server).
+        """
+        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+            raise FetchError("URL rejected by HTTPS origin policy")
+        merged = {"Accept": "application/json", "Accept-Encoding": "gzip"}
+        if headers:
+            merged.update(headers)
+        request = self._build_request(url, headers=merged)
+        response = self._open(request, timeout=timeout, url_policy=url_policy)
+        return self._read_json_response(response)
+
+    def post_form_json(
+        self,
+        url: str,
+        body: str | bytes,
+        *,
+        url_policy: Callable[[str], bool] = is_safe_public_https_url,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> Any:
+        """POST a form-encoded body with cookie auth and return parsed JSON.
+
+        Enforces *url_policy* on the initial target and every redirect hop,
+        attaches origin-scoped cookies from ``cookie_store``, and applies the
+        same 32 MiB JSON response limit as :meth:`fetch_json`.
+        """
+        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+            raise FetchError("URL rejected by HTTPS origin policy")
+        payload = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+        merged = {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        }
+        if headers:
+            merged.update(headers)
+        request = self._build_request(url, method="POST", headers=merged, data=payload)
+        response = self._open(request, timeout=timeout, url_policy=url_policy)
+        return self._read_json_response(response)

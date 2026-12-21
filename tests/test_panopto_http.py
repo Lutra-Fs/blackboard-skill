@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import http.server
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from blackboard import course_service as svc
+from blackboard import panopto_transcripts as pan
+from blackboard import providers
+from blackboard.cli_requests import FetchRequest
+from blackboard.cookie_store import CookieStore
+from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.site_config import SiteConfig
+from blackboard.sync_models import Page
+from site_fixture import EXAMPLE_SITE
+
+
+def _fetch_request(**overrides) -> FetchRequest:
+    fields = {
+        "dry_run": False,
+        "kinds": ("panopto",),
+        "assets": None,
+        "url": None,
+        "out": None,
+        "refresh": False,
+        **overrides,
+    }
+    return FetchRequest(**fields)
+
+
+def _sample_delivery(video_id: str, languages: tuple[str, ...] = ("en-AU", "zh-CN")) -> dict:
+    return {
+        "Delivery": {
+            "SessionName": f"Lecture {video_id}",
+            "Duration": 120.5,
+            "SessionStartTime": "2026-03-01T10:00:00Z",
+            "AvailableCaptions": [{"Language": lang} for lang in languages],
+        }
+    }
+
+
+def _sample_captions(video_id: str, language: str) -> list[dict]:
+    return [
+        {"Caption": f"Hello {video_id} ({language})", "Time": 0.0, "CaptionDuration": 2.5},
+        {"Caption": f"Topic {video_id} ({language})", "Time": 2.5, "CaptionDuration": 3.0},
+    ]
+
+
+class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
+    def test_delivery_form_body_matches_delivery_script_for_id_and_tid(self) -> None:
+        # Delivery metadata bodies
+        self.assertEqual(
+            pan.delivery_form_body("abc-123/45", is_tid=False),
+            "deliveryId=abc-123%2F45&isEmbed=true&responseType=json",
+        )
+        self.assertEqual(
+            pan.delivery_form_body("tid-123/45", is_tid=True),
+            "&tid=tid-123%2F45&isLiveNotes=false&refreshAuthCookie=true"
+            "&isActiveBroadcast=false&isEditing=false&isKollectiveAgentInstalled=false"
+            "&isEmbed=false&responseType=json",
+        )
+        # Caption bodies
+        self.assertEqual(
+            pan.delivery_form_body("abc-123", is_tid=False, language="en-AU"),
+            "deliveryId=abc-123&getCaptions=true&language=en-AU&responseType=json",
+        )
+        self.assertEqual(
+            pan.delivery_form_body("tid-123", is_tid=True, language="English (UK)"),
+            "tid=tid-123&getCaptions=true&language=English%20(UK)&responseType=json",
+        )
+
+    def test_fetch_delivery_info_produces_byte_identical_save_transcripts_artifacts(self) -> None:
+        fixed_now = "2026-04-01T00:00:00+00:00"
+        for case_name, languages in (("multi-language", ("en-AU", "es-ES")), ("captionless", ())):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                root_a = Path(tmp) / "a"
+                root_b = Path(tmp) / "b"
+                url = "https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=rec-42"
+                link_a = pan.PanoptoLink(url, course_root=root_a, link_title="Week 1")
+                link_b = pan.PanoptoLink(url, course_root=root_b, link_title="Week 1")
+
+                delivery = _sample_delivery("rec-42", languages=languages)
+                legacy_payload = {
+                    "ok": True,
+                    "delivery": delivery,
+                    "captions": [
+                        {"language": lang, "content": _sample_captions("rec-42", lang)}
+                        for lang in languages
+                    ],
+                }
+
+                def fake_post(endpoint: str, body: str, **kwargs):
+                    self.assertEqual(
+                        endpoint,
+                        "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx",
+                    )
+                    qs = parse_qs(body)
+                    if qs.get("getCaptions") == ["true"]:
+                        return _sample_captions("rec-42", qs["language"][0])
+                    return delivery
+
+                fetcher = SimpleNamespace(post_form_json=fake_post)
+                http_payload = pan.fetch_delivery_info(fetcher, link_b, site_config=EXAMPLE_SITE)
+                self.assertEqual(http_payload, legacy_payload)
+
+                with patch.object(pan, "utc_now_iso", return_value=fixed_now), \
+                     patch("blackboard.archive_io.utc_now_iso", return_value=fixed_now):
+                    res_a = pan.save_transcripts(link_a, legacy_payload, site_config=EXAMPLE_SITE)
+                    res_b = pan.save_transcripts(link_b, http_payload, site_config=EXAMPLE_SITE)
+
+                self.assertEqual(res_a["status"], "downloaded" if languages else "no-captions")
+                self.assertEqual(res_b["status"], res_a["status"])
+
+                files_a = sorted(p.relative_to(root_a) for p in root_a.rglob("*") if p.is_file())
+                files_b = sorted(p.relative_to(root_b) for p in root_b.rglob("*") if p.is_file())
+                self.assertEqual(files_a, files_b)
+                for rel in files_a:
+                    bytes_a = (root_a / rel).read_bytes().replace(str(root_a).encode(), b"<ROOT>")
+                    bytes_b = (root_b / rel).read_bytes().replace(str(root_b).encode(), b"<ROOT>")
+                    self.assertEqual(bytes_a, bytes_b, f"Mismatch in {rel}")
+
+
+class PanoptoBatchAndBootstrapTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _capture_course(
+        self,
+        site: SiteConfig,
+        links: list[str],
+        *,
+        include_lti_tool: bool = False,
+        cache_discovery: bool = False,
+    ) -> None:
+        ext_links = [{"href": u, "text": f"Recording {i}"} for i, u in enumerate(links, 1)]
+        if include_lti_tool:
+            ext_links.append({
+                "text": "Panopto",
+                "href": f"{site.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1",
+                "kind": "lti_launch",
+                "handle": "panopto",
+                "placement_id": "_1173_1",
+            })
+        page = Page(
+            "_1_1",
+            "Lectures",
+            None,
+            None,
+            0,
+            ["Lectures"],
+            f"{site.origin}/ultra/courses/_1_1/outline",
+            "Course lectures",
+            [],
+            [],
+            ext_links,
+            [],
+        )
+        captured = svc.capture(
+            self.root,
+            "_1_1",
+            None,
+            pages=[page],
+            source_status={"rest": {"errors": []}},
+            site_config=site,
+        )
+        if cache_discovery:
+            from blackboard.resource_store import Store
+            from blackboard.ultra_content import canonical_ultra_course_url
+
+            with Store(self.root, create=True) as db:
+                dkey = db.asset("panopto-discovery", canonical_ultra_course_url("_1_1", site_config=site))
+                attempt = db.start(dkey, captured["snapshot"])
+                db.finish(attempt, "complete", {"links": []})
+
+    def _start_panopto_server(self, *, auth_mode: str = "valid"):
+        """Start a local HTTP/1.1 Keep-Alive server mimicking DeliveryInfo.aspx."""
+        state = {
+            "auth_mode": auth_mode,
+            "requests": 0,
+            "cookies_seen": [],
+            "lock": threading.Lock(),
+        }
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8")
+                cookie = self.headers.get("Cookie") or ""
+                with state["lock"]:
+                    state["requests"] += 1
+                    state["cookies_seen"].append(cookie)
+                    mode = state["auth_mode"]
+
+                if mode == "401" and "fresh-panopto" not in cookie:
+                    body = b"Unauthorized"
+                    self.send_response(401)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode == "redirect" and "fresh-panopto" not in cookie:
+                    self.send_response(302)
+                    self.send_header("Location", "https://sso.example.edu/login")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if mode == "html-login" and "fresh-panopto" not in cookie:
+                    body = b"<!doctype html><html><body>Sign in</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode == "error-code" and "fresh-panopto" not in cookie:
+                    body = json.dumps({"ErrorCode": 2, "ErrorMessage": "User is not logged in"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                qs = parse_qs(raw)
+                vid = (qs.get("deliveryId") or qs.get("tid") or [""])[0]
+                if vid == "http-403-rec":
+                    body = b"Forbidden"
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if vid == "missing-rec":
+                    payload = {"ErrorCode": 1, "ErrorMessage": "Delivery not found"}
+                elif vid == "forbidden-msg-rec":
+                    payload = {"ErrorCode": 403, "ErrorMessage": "Forbidden: viewer permission required"}
+                elif vid == "access-denied-rec":
+                    payload = {"ErrorCode": 2, "ErrorMessage": "Access denied for this recording"}
+                elif vid == "no-access-rec":
+                    payload = {"ErrorCode": 2, "ErrorMessage": "You do not have access to this video"}
+                elif qs.get("getCaptions") == ["true"]:
+                    payload = _sample_captions(vid, qs["language"][0])
+                else:
+                    payload = _sample_delivery(vid, languages=("en-AU", "zh-CN"))
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port, state
+
+    def test_warm_cookies_12_recordings_zero_browser_calls_and_zero_sleep(self) -> None:
+        """Regression test: 12 recordings with warm cookies make 0 browser/sleep calls."""
+        server, port, state = self._start_panopto_server(auth_mode="valid")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
+                for i in range(1, 13)
+            ]
+            self._capture_course(site, links)
+
+            browser = MagicMock()
+            browser.open.side_effect = AssertionError("browser.open must not be called on warm cookies")
+            browser.eval_json.side_effect = AssertionError("browser.eval_json must not be called")
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            session = SimpleNamespace(
+                transport=lambda: (browser, fetcher),
+                refresh_credentials=MagicMock(),
+            )
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep", side_effect=AssertionError("time.sleep must not be called")):
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertTrue(result["complete"], result)
+            self.assertEqual(len(result["results"]), 12)
+            self.assertTrue(all(r["status"] == "downloaded" for r in result["results"]))
+            # 12 metadata POSTs + 24 caption POSTs = 36 HTTP POSTs over Keep-Alive.
+            self.assertEqual(state["requests"], 36)
+            browser.open.assert_not_called()
+            browser.eval_json.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_expand_refreshes_credentials_after_live_discovery(self) -> None:
+        site = EXAMPLE_SITE
+        self._capture_course(site, [])
+        discovered = [
+            pan.PanoptoLink(
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=live-1",
+                course_root=self.root,
+                link_title="Live Lecture",
+            )
+        ]
+        events: list[str] = []
+        browser = MagicMock()
+        fetcher = SimpleNamespace(
+            cookie_store=None,
+            post_form_json=MagicMock(side_effect=[
+                _sample_delivery("live-1", languages=("en-AU",)),
+                _sample_captions("live-1", "en-AU"),
+            ]),
+        )
+
+        def discover(*args, **kwargs):
+            events.append("discover")
+            return discovered
+
+        def refresh():
+            events.append("refresh")
+
+        session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh)
+        with patch.object(pan, "discover_course_menu_panopto_links", side_effect=discover):
+            result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(events, ["discover", "refresh"])
+
+    def test_missing_cookies_bootstraps_once_across_12_recordings(self) -> None:
+        server, port, state = self._start_panopto_server(auth_mode="401")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
+                for i in range(1, 13)
+            ]
+            self._capture_course(site, links, cache_discovery=True)
+
+            cookie_jar = {"items": []}  # No Panopto cookies initially.
+            browser = MagicMock()
+            browser.cookies.side_effect = lambda urls: list(cookie_jar["items"])
+
+            def fake_open(url: str):
+                cookie_jar["items"] = [
+                    {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+                ]
+
+            browser.open.side_effect = fake_open
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            refresh_calls = 0
+
+            def refresh():
+                nonlocal refresh_calls
+                refresh_calls += 1
+                cookies.refresh()
+
+            session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh)
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep") as sleep_mock:
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertTrue(result["complete"], result)
+            self.assertEqual(len(result["results"]), 12)
+            self.assertEqual(browser.open.call_count, 1)
+            self.assertEqual(refresh_calls, 1)
+            self.assertEqual(sleep_mock.call_count, 1)
+            self.assertEqual(state["requests"], 36)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_expired_cookies_bootstrap_once_for_all_auth_failure_modes(self) -> None:
+        for mode in ("401", "redirect", "html-login", "error-code"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp)
+                server, port, state = self._start_panopto_server(auth_mode=mode)
+                try:
+                    site = SiteConfig(
+                        origin="https://learn.example.edu",
+                        panopto_origin=f"http://127.0.0.1:{port}",
+                    )
+                    links = [
+                        f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
+                        for i in range(1, 13)
+                    ]
+                    self._capture_course(site, links, include_lti_tool=True, cache_discovery=True)
+
+                    # Start with stale/expired Panopto cookies.
+                    cookie_jar = {
+                        "items": [
+                            {"name": ".ASPXAUTH", "value": "stale-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+                        ]
+                    }
+                    browser = MagicMock()
+                    browser.cookies.side_effect = lambda urls: list(cookie_jar["items"])
+
+                    def fake_open(url: str):
+                        cookie_jar["items"] = [
+                            {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+                        ]
+
+                    browser.open.side_effect = fake_open
+                    cookies = CookieStore(browser, domains=site.cookie_origins())
+                    fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+                    refresh_mock = MagicMock(side_effect=cookies.refresh)
+                    session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh_mock)
+                    try:
+                        with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                             patch.object(providers.time, "sleep"):
+                            result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+                    finally:
+                        fetcher.close()
+
+                    self.assertTrue(result["complete"], result)
+                    self.assertEqual(len(result["results"]), 12)
+                    self.assertEqual(browser.open.call_count, 1)
+                    self.assertEqual(refresh_mock.call_count, 1)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+    def test_unrecoverable_session_expiry_raises_session_required_and_halts_batch(self) -> None:
+        server, port, state = self._start_panopto_server(auth_mode="401")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
+                for i in range(1, 5)
+            ]
+            self._capture_course(site, links)
+
+            browser = MagicMock()
+            # Bootstrap never mints a valid cookie.
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "still-expired", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            session = SimpleNamespace(
+                transport=lambda: (browser, fetcher),
+                refresh_credentials=cookies.refresh,
+            )
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep"):
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["outcome"], "needs-action")
+            self.assertEqual(len(result["results"]), 1)
+            self.assertTrue(result["results"][0]["needs_action"])
+            self.assertEqual(browser.open.call_count, 1)
+            # Only 2 HTTP requests (initial attempt + post-bootstrap retry) for rec-01; none for rec-02..04.
+            self.assertEqual(state["requests"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_recording_level_delivery_error_reports_reason_without_needs_action(self) -> None:
+        server, port, _ = self._start_panopto_server(auth_mode="valid")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=missing-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=good-rec",
+            ]
+            self._capture_course(site, links)
+
+            browser = MagicMock()
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            session = SimpleNamespace(
+                transport=lambda: (browser, fetcher),
+                refresh_credentials=cookies.refresh,
+            )
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep"):
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(len(result["results"]), 2)
+            self.assertEqual(result["results"][0]["status"], "failed")
+            self.assertFalse(result["results"][0].get("needs_action", False))
+            self.assertEqual(result["results"][0]["result"]["reason"], "Delivery not found")
+            self.assertEqual(result["results"][1]["status"], "downloaded")
+            browser.open.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_permission_denied_403_and_messages_do_not_halt_batch(self) -> None:
+        server, port, _ = self._start_panopto_server(auth_mode="valid")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=http-403-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=forbidden-msg-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=access-denied-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=no-access-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=good-rec",
+            ]
+            self._capture_course(site, links, cache_discovery=True)
+
+            browser = MagicMock()
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            session = SimpleNamespace(
+                transport=lambda: (browser, fetcher),
+                refresh_credentials=cookies.refresh,
+            )
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep"):
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(len(result["results"]), 5)
+            expected_reasons = (
+                "Forbidden",
+                "Forbidden: viewer permission required",
+                "Access denied for this recording",
+                "You do not have access to this video",
+            )
+            for idx, expected_reason in enumerate(expected_reasons):
+                row = result["results"][idx]
+                self.assertEqual(row["status"], "failed", row)
+                self.assertFalse(row.get("needs_action", False), row)
+                self.assertIn(expected_reason, row["result"]["reason"])
+            self.assertEqual(result["results"][4]["status"], "downloaded")
+            browser.open.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_auth_error_classification_distinguishes_401_from_403_and_permission_denials(self) -> None:
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("Unauthorized", http_status=401)))
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("Redirect target rejected by site policy")))
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("non-JSON response from Panopto")))
+        self.assertFalse(pan._is_auth_fetch_error(FetchError("Forbidden", http_status=403)))
+
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 401, "ErrorMessage": "Unauthorized"}))
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Session expired, please sign in"}))
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Authentication required"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 403, "ErrorMessage": "Forbidden"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Access denied"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "You do not have access"}))
+
+
+if __name__ == "__main__":
+    unittest.main()
