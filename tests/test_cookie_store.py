@@ -148,6 +148,97 @@ class CookieStoreTests(unittest.TestCase):
         self.assertNotIn("BbRouter=", leg_header)
         self.assertNotIn("shared=", leg_header)
 
+    def test_cookie_header_enforces_rfc6265_path_boundaries(self) -> None:
+        store = CookieStore(FakeBrowser([
+            {"name": "trailing_slash", "value": "1", "domain": "learn.example.edu", "path": "/learn/"},
+            {"name": "no_slash", "value": "2", "domain": "learn.example.edu", "path": "/learn"},
+            {"name": "root_scoped", "value": "3", "domain": "learn.example.edu", "path": "/"},
+        ]), domains=EXAMPLE_DOMAINS)
+
+        def pairs(url: str) -> set[str]:
+            header = store.cookie_header(url)
+            return set(header.split("; ")) if header else set()
+
+        self.assertEqual(
+            pairs("https://learn.example.edu/learn/api/status"),
+            {"trailing_slash=1", "no_slash=2", "root_scoped=3"},
+        )
+        self.assertEqual(
+            pairs("https://learn.example.edu/learn/"),
+            {"trailing_slash=1", "no_slash=2", "root_scoped=3"},
+        )
+        self.assertEqual(
+            pairs("https://learn.example.edu/learn"),
+            {"no_slash=2", "root_scoped=3"},
+        )
+        self.assertEqual(
+            pairs("https://learn.example.edu/learning/public"),
+            {"root_scoped=3"},
+        )
+        self.assertEqual(
+            pairs("https://learn.example.edu"),
+            {"root_scoped=3"},
+        )
+
+    def test_cookie_header_fails_closed_on_hostless_urls(self) -> None:
+        store = CookieStore(FakeBrowser([
+            {"name": "BbRouter", "value": "secret", "domain": "learn.example.edu", "path": "/"},
+            {"name": "other", "value": "x", "domain": "other.example.com", "path": "/"},
+        ]), domains=EXAMPLE_DOMAINS)
+
+        self.assertEqual(store.cookie_header("/relative/path"), "")
+        self.assertEqual(store.cookie_header("relative/path"), "")
+        self.assertEqual(store.cookie_header("https://./learn"), "")
+        # Empty string preserves backwards-compatible all-cookies behavior.
+        all_header = store.cookie_header("")
+        self.assertIn("BbRouter=secret", all_header)
+        self.assertIn("other=x", all_header)
+
+    def test_cookie_header_normalizes_trailing_dot_hostnames(self) -> None:
+        store = CookieStore(FakeBrowser([
+            {"name": "host_plain", "value": "1", "domain": "learn.example.edu", "hostOnly": True},
+            {"name": "host_dot", "value": "2", "domain": "learn.example.edu.", "hostOnly": True},
+            {"name": "domain_plain", "value": "3", "domain": ".example.edu"},
+            {"name": "domain_dot", "value": "4", "domain": ".example.edu."},
+            {"name": "other", "value": "5", "domain": "other.example.com"},
+        ]), domains=EXAMPLE_DOMAINS)
+
+        header = store.cookie_header("https://learn.example.edu./learn/api")
+        self.assertIn("host_plain=1", header)
+        self.assertIn("host_dot=2", header)
+        self.assertIn("domain_plain=3", header)
+        self.assertIn("domain_dot=4", header)
+        self.assertNotIn("other=", header)
+
+    def test_cookie_header_skips_expired_and_keeps_session_cookies(self) -> None:
+        now = 1_700_000_000.0
+        store = CookieStore(FakeBrowser([
+            {"name": "expired_old", "value": "1", "domain": "learn.example.edu", "expires": 1},
+            {"name": "expired_now", "value": "2", "domain": "learn.example.edu", "expires": now},
+            {"name": "valid_future", "value": "3", "domain": "learn.example.edu", "expires": now + 60},
+            {"name": "session_minus_one", "value": "4", "domain": "learn.example.edu", "expires": -1},
+            {"name": "session_zero", "value": "5", "domain": "learn.example.edu", "expires": 0},
+            {"name": "session_none", "value": "6", "domain": "learn.example.edu", "expires": None},
+            {"name": "session_absent", "value": "7", "domain": "learn.example.edu"},
+            {"name": "malformed_str", "value": "8", "domain": "learn.example.edu", "expires": "not-a-timestamp"},
+            {"name": "malformed_bool", "value": "9", "domain": "learn.example.edu", "expires": True},
+            {"name": "malformed_nan", "value": "10", "domain": "learn.example.edu", "expires": float("nan")},
+        ]), domains=EXAMPLE_DOMAINS)
+
+        with patch("blackboard.cookie_store.time.time", return_value=now):
+            header = store.cookie_header("https://learn.example.edu/learn/api")
+
+        self.assertNotIn("expired_old=", header)
+        self.assertNotIn("expired_now=", header)
+        self.assertIn("valid_future=3", header)
+        self.assertIn("session_minus_one=4", header)
+        self.assertIn("session_zero=5", header)
+        self.assertIn("session_none=6", header)
+        self.assertIn("session_absent=7", header)
+        self.assertIn("malformed_str=8", header)
+        self.assertIn("malformed_bool=9", header)
+        self.assertIn("malformed_nan=10", header)
+
     def test_concurrent_cookie_header_fetches_once(self) -> None:
         """Six concurrent cold callers must share a single browser.cookies() call."""
         browser = FakeBrowser(

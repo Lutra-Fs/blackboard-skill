@@ -27,6 +27,17 @@ from urllib.parse import urlparse
 from .browser_backend import BrowserSession, BrowserUnavailable
 
 
+def _is_expired(cookie: dict[str, Any], now: float) -> bool:
+    raw_expires = cookie.get("expires")
+    if raw_expires is None or isinstance(raw_expires, bool):
+        return False
+    try:
+        expires = float(raw_expires)
+    except (TypeError, ValueError):
+        return False
+    return expires > 0 and expires <= now
+
+
 class CookieStore:
     """Cached cookie set from the session's browser backend, filtered per-request by origin.
 
@@ -62,7 +73,7 @@ class CookieStore:
                     self._cache_at = now
         if not url:
             return self._all_cookies_header(cached)
-        return self._filtered_header(url, cached)
+        return self._filtered_header(url, cached, now=now)
 
     def refresh(self) -> str:
         """Force a re-fetch on the next :meth:`cookie_header` call."""
@@ -78,36 +89,50 @@ class CookieStore:
         pairs = [f"{c['name']}={c['value']}" for c in (cookie_list or []) if c.get("name") and c.get("value")]
         return "; ".join(pairs)
 
-    def _filtered_header(self, url: str, cookies: list[dict[str, Any]] | None = None) -> str:
+    def _filtered_header(
+        self,
+        url: str,
+        cookies: list[dict[str, Any]] | None = None,
+        *,
+        now: float | None = None,
+    ) -> str:
         cookie_list = self._cached if cookies is None else cookies
         parsed_url = urlparse(url)
-        request_host = (parsed_url.hostname or "").lower()
+        request_host = (parsed_url.hostname or "").lower().rstrip(".")
         if not request_host:
-            return self._all_cookies_header(cookie_list)
+            return ""
         request_path = parsed_url.path or "/"
+        current_time = time.time() if now is None else now
         pairs: list[str] = []
         for cookie in cookie_list or []:
             name = str(cookie.get("name") or "")
             value = str(cookie.get("value") or "")
             if not name or not value:
                 continue
-            cookie_domain = str(cookie.get("domain") or "").lower().lstrip(".")
+            if _is_expired(cookie, current_time):
+                continue
+            raw_domain = str(cookie.get("domain") or "")
+            cookie_domain = raw_domain.lower().strip(".")
             if not cookie_domain:
                 continue
             # RFC 6265 host-only cookies match exactly; domain cookies match
             # the domain itself or a subdomain. CDP may omit hostOnly for
             # older sessions, where a leading dot is the useful signal.
             host_only = cookie.get("hostOnly")
-            if host_only is True or (host_only is None and not str(cookie.get("domain") or "").startswith(".")):
+            if host_only is True or (host_only is None and not raw_domain.startswith(".")):
                 host_match = request_host == cookie_domain
             else:
                 host_match = request_host == cookie_domain or request_host.endswith("." + cookie_domain)
             cookie_path = str(cookie.get("path") or "/")
             if not cookie_path.startswith("/"):
                 cookie_path = "/"
-            path_match = request_path == cookie_path or (
-                request_path.startswith(cookie_path.rstrip("/"))
-                and (cookie_path.endswith("/") or len(request_path) > len(cookie_path) and request_path[len(cookie_path)] == "/")
+            path_match = (
+                request_path == cookie_path
+                or (cookie_path.endswith("/") and request_path.startswith(cookie_path))
+                or (
+                    request_path.startswith(cookie_path)
+                    and request_path[len(cookie_path)] == "/"
+                )
             )
             secure_match = not cookie.get("secure") or parsed_url.scheme.lower() == "https"
             if host_match and path_match and secure_match:
