@@ -1033,7 +1033,45 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         self.assertLess(elapsed, 2.0)
         self.assertEqual(code, 3)
         self.assertFalse(payload['ok'])
-        self.assertTrue(any('bomb.zip' in issue for issue in payload['data']['issues']))
+        self.assertTrue(any('bomb.zip' in issue and 'ratio' in issue.lower() for issue in payload['data']['issues']))
+
+    def test_validate_zip_container_accepts_large_low_ratio_archive_over_1gib(self):
+        one_mib = 1024 * 1024
+        chunk_count = 1536  # 1.5 GiB uncompressed
+        uncompressed_size = chunk_count * one_mib
+        archive_size = uncompressed_size  # 1:1 stored ratio (e.g. course videos or dataset)
+        shared_chunk = b'\x00' * one_mib
+
+        class _FakeMember:
+            def __init__(self, remaining: int):
+                self._remaining = remaining
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                if self._remaining <= 0:
+                    return b''
+                n = self._remaining if size < 0 else min(size, self._remaining)
+                self._remaining -= n
+                return shared_chunk if n == one_mib else shared_chunk[:n]
+
+        fake_info = SimpleNamespace(filename='lecture_videos.mp4', file_size=uncompressed_size)
+        fake_zip = SimpleNamespace(
+            infolist=lambda: [fake_info],
+            open=lambda info, mode='r': _FakeMember(uncompressed_size),
+        )
+
+        # Legitimate >1 GiB low-ratio archive passes validation.
+        resource_store._validate_zip_container(fake_zip, archive_size=archive_size)
+
+        # The same >1 GiB payload packed into a tiny archive still trips the compression ratio limit.
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            resource_store._validate_zip_container(fake_zip, archive_size=1_500_000)
+        self.assertIn('ratio', str(ctx.exception).lower())
 
     def test_file_evidence_rejects_zip_exceeding_entry_count_limit(self):
         import zipfile

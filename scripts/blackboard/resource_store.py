@@ -29,7 +29,6 @@ FileStatKey = tuple[int, int, int, int]
 VERIFIED_EVIDENCE_KEY = '_verified_evidence'
 
 MAX_ZIP_ENTRIES = 10_000
-MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB
 MAX_ZIP_COMPRESSION_RATIO = 100
 ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
 _ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
@@ -109,14 +108,12 @@ def _validate_zip_container(
     prefix: str | None = None,
     *,
     max_entries: int | None = None,
-    max_uncompressed_bytes: int | None = None,
     max_compression_ratio: int | None = None,
     ratio_min_uncompressed_bytes: int | None = None,
     chunk_size: int | None = None,
 ) -> None:
     """Validate ZIP/Office structure and stream-decompress members within strict bounds."""
     entry_limit = MAX_ZIP_ENTRIES if max_entries is None else max_entries
-    byte_limit = MAX_ZIP_UNCOMPRESSED_BYTES if max_uncompressed_bytes is None else max_uncompressed_bytes
     ratio_limit = MAX_ZIP_COMPRESSION_RATIO if max_compression_ratio is None else max_compression_ratio
     ratio_floor = ZIP_RATIO_MIN_UNCOMPRESSED_BYTES if ratio_min_uncompressed_bytes is None else ratio_min_uncompressed_bytes
     read_chunk = _ZIP_READ_CHUNK_BYTES if chunk_size is None else chunk_size
@@ -138,22 +135,17 @@ def _validate_zip_container(
         if not (has_content_types and has_prefix):
             raise ArchiveIntegrityError('Invalid Office/ZIP container')
 
-    ratio_byte_limit = max(ratio_floor, archive_size * ratio_limit)
-    effective_limit = min(byte_limit, ratio_byte_limit)
+    effective_limit = max(ratio_floor, archive_size * ratio_limit)
 
     declared_total = 0
     for info in infos:
         if info.file_size < 0:
             raise ArchiveIntegrityError('Invalid ZIP member size')
         declared_total += info.file_size
-        if declared_total > byte_limit:
+        if declared_total > effective_limit:
             raise ArchiveIntegrityError(
-                f'ZIP uncompressed size exceeds limit ({byte_limit} bytes)'
+                f'ZIP compression ratio exceeds limit ({ratio_limit}:1)'
             )
-    if declared_total > ratio_byte_limit:
-        raise ArchiveIntegrityError(
-            f'ZIP compression ratio exceeds limit ({ratio_limit}:1)'
-        )
 
     total_read = 0
     for info in infos:
@@ -165,10 +157,6 @@ def _validate_zip_container(
                     break
                 total_read += len(chunk)
                 if total_read > effective_limit:
-                    if total_read > byte_limit:
-                        raise ArchiveIntegrityError(
-                            f'ZIP uncompressed size exceeds limit ({byte_limit} bytes)'
-                        )
                     raise ArchiveIntegrityError(
                         f'ZIP compression ratio exceeds limit ({ratio_limit}:1)'
                     )
