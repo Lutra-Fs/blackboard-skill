@@ -96,7 +96,7 @@ _RELATIVE_URL_QUERY_IN_TEXT = re.compile(
     r"(?P<path>(?<![:/\w])/(?!/)[^\s?#]*)\?[^\s#]+"
 )
 _QUERY_ASSIGNMENT_IN_TEXT = re.compile(
-    r"(?P<key>[\w%.\-\[\]]+(?:[\s_-]+[\w%.\-\[\]]+){0,2})\s*="
+    r"(?<![\w%.\-\[\]])(?P<key>[\w%.\-\[\]]++(?:[ \t]++[\w%.\-\[\]]++){0,2}+)[ \t]*+="
     r"(?P<value>[^&\s#]+)",
     re.UNICODE,
 )
@@ -104,6 +104,8 @@ _QUERY_ASSIGNMENT_IN_TEXT = re.compile(
 
 def _value_contains_secret_assignment(value: str) -> bool:
     decoded = _bounded_decode(value)
+    if "=" not in decoded:
+        return False
     for match in _QUERY_ASSIGNMENT_IN_TEXT.finditer(decoded):
         if is_secret_key(match.group("key")):
             return True
@@ -168,6 +170,9 @@ def redact_urls_for_error(text: str) -> str:
         lambda match: match.group("path"),
         redacted_urls,
     )
+
+    if "=" not in redacted_urls:
+        return redacted_urls
 
     def redact_assignment(match: re.Match[str]) -> str:
         if (
