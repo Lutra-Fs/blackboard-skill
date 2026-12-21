@@ -219,13 +219,6 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if mode == "403" and "fresh-panopto" not in cookie:
-                    body = b"Forbidden"
-                    self.send_response(403)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
                 if mode == "redirect" and "fresh-panopto" not in cookie:
                     self.send_response(302)
                     self.send_header("Location", "https://sso.example.edu/login")
@@ -251,8 +244,21 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
 
                 qs = parse_qs(raw)
                 vid = (qs.get("deliveryId") or qs.get("tid") or [""])[0]
+                if vid == "http-403-rec":
+                    body = b"Forbidden"
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if vid == "missing-rec":
                     payload = {"ErrorCode": 1, "ErrorMessage": "Delivery not found"}
+                elif vid == "forbidden-msg-rec":
+                    payload = {"ErrorCode": 403, "ErrorMessage": "Forbidden: viewer permission required"}
+                elif vid == "access-denied-rec":
+                    payload = {"ErrorCode": 2, "ErrorMessage": "Access denied for this recording"}
+                elif vid == "no-access-rec":
+                    payload = {"ErrorCode": 2, "ErrorMessage": "You do not have access to this video"}
                 elif qs.get("getCaptions") == ["true"]:
                     payload = _sample_captions(vid, qs["language"][0])
                 else:
@@ -398,7 +404,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             server.server_close()
 
     def test_expired_cookies_bootstrap_once_for_all_auth_failure_modes(self) -> None:
-        for mode in ("401", "403", "redirect", "html-login", "error-code"):
+        for mode in ("401", "redirect", "html-login", "error-code"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 self.root = Path(tmp)
                 server, port, state = self._start_panopto_server(auth_mode=mode)
@@ -530,6 +536,72 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_permission_denied_403_and_messages_do_not_halt_batch(self) -> None:
+        server, port, _ = self._start_panopto_server(auth_mode="valid")
+        try:
+            site = SiteConfig(
+                origin="https://learn.example.edu",
+                panopto_origin=f"http://127.0.0.1:{port}",
+            )
+            links = [
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=http-403-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=forbidden-msg-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=access-denied-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=no-access-rec",
+                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=good-rec",
+            ]
+            self._capture_course(site, links, cache_discovery=True)
+
+            browser = MagicMock()
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+            cookies = CookieStore(browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+            session = SimpleNamespace(
+                transport=lambda: (browser, fetcher),
+                refresh_credentials=cookies.refresh,
+            )
+            try:
+                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                     patch.object(providers.time, "sleep"):
+                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
+            finally:
+                fetcher.close()
+
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(len(result["results"]), 5)
+            expected_reasons = (
+                "Forbidden",
+                "Forbidden: viewer permission required",
+                "Access denied for this recording",
+                "You do not have access to this video",
+            )
+            for idx, expected_reason in enumerate(expected_reasons):
+                row = result["results"][idx]
+                self.assertEqual(row["status"], "failed", row)
+                self.assertFalse(row.get("needs_action", False), row)
+                self.assertIn(expected_reason, row["result"]["reason"])
+            self.assertEqual(result["results"][4]["status"], "downloaded")
+            browser.open.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_auth_error_classification_distinguishes_401_from_403_and_permission_denials(self) -> None:
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("Unauthorized", http_status=401)))
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("Redirect target rejected by site policy")))
+        self.assertTrue(pan._is_auth_fetch_error(FetchError("non-JSON response from Panopto")))
+        self.assertFalse(pan._is_auth_fetch_error(FetchError("Forbidden", http_status=403)))
+
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 401, "ErrorMessage": "Unauthorized"}))
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Session expired, please sign in"}))
+        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Authentication required"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 403, "ErrorMessage": "Forbidden"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Access denied"}))
+        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "You do not have access"}))
 
 
 if __name__ == "__main__":

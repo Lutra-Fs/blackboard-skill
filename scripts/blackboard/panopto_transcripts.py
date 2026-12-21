@@ -349,9 +349,6 @@ _AUTH_ERROR_PHRASES = (
     "not logged in",
     "session expired",
     "authentication",
-    "access denied",
-    "do not have access",
-    "forbidden",
 )
 
 
@@ -403,7 +400,7 @@ def has_panopto_cookies(fetcher: Any, *, site_config: SiteConfig) -> bool:
 
 
 def _is_auth_fetch_error(exc: FetchError) -> bool:
-    if exc.http_status in (401, 403):
+    if exc.http_status == 401:
         return True
     message = str(exc)
     if "Redirect target rejected" in message or "non-JSON response" in message:
@@ -417,7 +414,7 @@ def _is_auth_delivery_error(delivery: Any) -> bool:
     error_code = delivery.get("ErrorCode")
     if not error_code:
         return False
-    if error_code in (401, 403):
+    if error_code == 401:
         return True
     message = str(delivery.get("ErrorMessage") or "").lower()
     return any(phrase in message for phrase in _AUTH_ERROR_PHRASES)
