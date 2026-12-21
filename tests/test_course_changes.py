@@ -396,6 +396,53 @@ class ChangeTests(unittest.TestCase):
         self.assertTrue(payload['data']['dry_run'])
         self.assertEqual(self.state_bytes(), before)
 
+    def test_apply_plan_remove_old_hashes_once_per_file_and_single_testzip(self):
+        import zipfile
+        from blackboard import course_changes, resource_store
+
+        def make_pptx(label: str) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as z:
+                z.writestr('[Content_Types].xml', '<Types/>')
+                z.writestr('ppt/presentation.xml', f'<presentation>{label}</presentation>')
+            return buf.getvalue()
+
+        old = self.register('old.pptx', make_pptx('v1'))
+        new = self.register('new.pptx', make_pptx('v2'))
+        plan = self.plan(files=[{
+            'old': old,
+            'new': new,
+            'action': 'remove_old',
+            'reason': 'Updated slides supersede old deck',
+        }])
+
+        sha_calls = 0
+        testzip_calls = 0
+        orig_testzip = zipfile.ZipFile.testzip
+
+        def counted_sha256(path):
+            nonlocal sha_calls
+            sha_calls += 1
+            return sha256_file(path)
+
+        def counted_testzip(zf):
+            nonlocal testzip_calls
+            testzip_calls += 1
+            return orig_testzip(zf)
+
+        with (
+            patch.object(course_changes, 'sha256_file', side_effect=counted_sha256),
+            patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
+            patch.object(zipfile.ZipFile, 'testzip', counted_testzip),
+        ):
+            result = apply_plan(self.root, plan)
+
+        self.assertEqual(len(result['completed']), 1)
+        self.assertFalse((self.root / 'old.pptx').exists())
+        self.assertTrue((self.root / 'new.pptx').exists())
+        self.assertEqual(sha_calls, 2)
+        self.assertEqual(testzip_calls, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

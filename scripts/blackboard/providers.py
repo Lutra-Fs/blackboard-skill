@@ -24,7 +24,15 @@ from .content_rules import embedded_html_linked_download, is_unsafe_html_attachm
 from . import external_documents as ext
 from . import panopto_transcripts as pan
 from . import reading_lists as rl
-from .resource_store import Store, asset_id, file_evidence, stable_url, _needs_action
+from .resource_store import (
+    Store,
+    VERIFIED_EVIDENCE_KEY,
+    asset_id,
+    file_evidence,
+    file_stat_key,
+    stable_url,
+    _needs_action,
+)
 from .redaction import clean
 from .site_config import SiteConfig
 from .sync_models import Page
@@ -122,9 +130,13 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
         real = filename_from_content_disposition(outcome.content_disposition)
         if real:
             target = target.with_name(safe_filename(real, attachment.href))
-    file_evidence(temp, target.name)
+    evidence = file_evidence(temp, target.name)
     temp.replace(target)  # Only inside an empty per-attempt staging directory.
-    return {'status': 'downloaded', 'cdn_path': cdn_path_key(outcome.effective_url)}
+    result: dict[str, Any] = {'status': 'downloaded', 'cdn_path': cdn_path_key(outcome.effective_url)}
+    stat_key = file_stat_key(target)
+    if stat_key is not None:
+        result[VERIFIED_EVIDENCE_KEY] = {target.resolve(): (stat_key, evidence)}
+    return result
 
 
 class AttachmentsProvider(Provider):
