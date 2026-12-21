@@ -450,10 +450,10 @@ class IntegrationOutcomeTests(unittest.TestCase):
                 self._port = port
                 self._resp = None
 
-            def request(self, method: str, target: str, headers=None) -> None:
+            def request(self, method: str, target: str, body=None, headers=None) -> None:
                 dispatched.append((self._scheme, self._host, self._port, target))
-                status, resp_headers, body = routes[(self._host, self._port, target)]
-                self._resp = _FakeResponse(status, resp_headers, body)
+                status, resp_headers, resp_body = routes[(self._host, self._port, target)]
+                self._resp = _FakeResponse(status, resp_headers, resp_body)
 
             def getresponse(self):
                 assert self._resp is not None
