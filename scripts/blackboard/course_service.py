@@ -380,7 +380,6 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     if not str(path).startswith('/'):
         path = '/' + str(path)
     url = site.origin.rstrip('/') + path
-    origin = site.origin.rstrip('/')
     # One short-lived resolved session per call: cookies come from the same
     # chain BrowserSession resolves (pinned/env-aware, never re-implemented
     # here). This command cleans up its own task group afterward; cookies
@@ -391,7 +390,7 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
         cookies = _lazy('CookieStore')(browser, domains=site.cookie_origins())
         fetcher = _lazy('HttpFetcher')(cookie_store=cookies, auth_origin=site.origin,
                                        site_config=site)
-        result = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
+        result = fetcher.fetch_json(url, url_policy=site.matches_origin)
     finally:
         if fetcher is not None and hasattr(fetcher, 'close'):
             fetcher.close()
