@@ -417,23 +417,23 @@ class ChangeTests(unittest.TestCase):
         }])
 
         sha_calls = 0
-        testzip_calls = 0
-        orig_testzip = zipfile.ZipFile.testzip
+        zip_validate_calls = 0
+        orig_validate_zip = resource_store._validate_zip_container
 
         def counted_sha256(path):
             nonlocal sha_calls
             sha_calls += 1
             return sha256_file(path)
 
-        def counted_testzip(zf):
-            nonlocal testzip_calls
-            testzip_calls += 1
-            return orig_testzip(zf)
+        def counted_validate_zip(*args, **kwargs):
+            nonlocal zip_validate_calls
+            zip_validate_calls += 1
+            return orig_validate_zip(*args, **kwargs)
 
         with (
             patch.object(course_changes, 'sha256_file', side_effect=counted_sha256),
             patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
-            patch.object(zipfile.ZipFile, 'testzip', counted_testzip),
+            patch.object(resource_store, '_validate_zip_container', side_effect=counted_validate_zip),
         ):
             result = apply_plan(self.root, plan)
 
@@ -441,7 +441,7 @@ class ChangeTests(unittest.TestCase):
         self.assertFalse((self.root / 'old.pptx').exists())
         self.assertTrue((self.root / 'new.pptx').exists())
         self.assertEqual(sha_calls, 2)
-        self.assertEqual(testzip_calls, 1)
+        self.assertEqual(zip_validate_calls, 1)
 
 
 if __name__ == '__main__':

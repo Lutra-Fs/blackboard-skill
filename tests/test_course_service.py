@@ -877,18 +877,18 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         pptx_bytes = buf.getvalue()
 
         sha_calls = 0
-        testzip_calls = 0
-        orig_testzip = zipfile.ZipFile.testzip
+        zip_validate_calls = 0
+        orig_validate_zip = resource_store._validate_zip_container
 
         def counted_sha256(path):
             nonlocal sha_calls
             sha_calls += 1
             return real_sha256_file(path)
 
-        def counted_testzip(zf):
-            nonlocal testzip_calls
-            testzip_calls += 1
-            return orig_testzip(zf)
+        def counted_validate_zip(*args, **kwargs):
+            nonlocal zip_validate_calls
+            zip_validate_calls += 1
+            return orig_validate_zip(*args, **kwargs)
 
         def fake_download(href, temp_path, *, url_policy=None):
             Path(temp_path).parent.mkdir(parents=True, exist_ok=True)
@@ -900,7 +900,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
         with (
             patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
-            patch.object(zipfile.ZipFile, 'testzip', counted_testzip),
+            patch.object(resource_store, '_validate_zip_container', side_effect=counted_validate_zip),
         ):
             with Store(self.root, create=True) as db:
                 key = db.asset('attachments', URL)
@@ -912,7 +912,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 self.assertEqual(db._prepared_source_hashes, {})
 
         self.assertEqual(sha_calls, 1)
-        self.assertEqual(testzip_calls, 1)
+        self.assertEqual(zip_validate_calls, 1)
         state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
         self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
         self.assertTrue((self.root / 'Week_1/slides.pptx').is_file())
@@ -965,6 +965,173 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             registered_sha = db.files(key=key)[0]['sha256']
             self.assertEqual(registered_sha, real_sha256_file(published_path))
             self.assertIn(str(self.root), published_path.read_text(encoding='utf-8'))
+
+    def test_file_evidence_accepts_valid_zip_and_office_containers(self):
+        import zipfile
+
+        containers = {
+            'archive.zip': [('notes.txt', 'hello world')],
+            'sheet.xlsx': [('[Content_Types].xml', '<Types/>'), ('xl/workbook.xml', '<workbook>' + (' ' * 500_000) + '</workbook>')],
+            'doc.docx': [('[Content_Types].xml', '<Types/>'), ('word/document.xml', '<document/>')],
+            'slides.pptx': [('[Content_Types].xml', '<Types/>'), ('ppt/presentation.xml', '<presentation/>')],
+        }
+        for filename, entries in containers.items():
+            with self.subTest(filename=filename):
+                path = self.root / filename
+                with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for member_name, payload in entries:
+                        zf.writestr(member_name, payload)
+                ev = file_evidence(path)
+                self.assertEqual(ev['size'], path.stat().st_size)
+                self.assertEqual(ev['validation'], 'signature-container')
+
+        missing_prefix = self.root / 'invalid.xlsx'
+        with zipfile.ZipFile(missing_prefix, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', '<Types/>')
+            zf.writestr('other/file.xml', '<other/>')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(missing_prefix)
+
+    def test_file_evidence_and_validate_reject_high_ratio_zip_bomb(self):
+        import time
+        import zipfile
+
+        bomb_path = self.root / 'bomb.zip'
+        chunk = b'\x00' * (1024 * 1024)
+        with (
+            zipfile.ZipFile(bomb_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf,
+            zf.open('zeros.bin', 'w') as member,
+        ):
+            for _ in range(20):
+                member.write(chunk)
+
+        start = time.monotonic()
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            file_evidence(bomb_path)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0)
+        self.assertIn('ratio', str(ctx.exception).lower())
+
+        # Register bomb.zip in a course archive and verify CLI validate rejects it cleanly.
+        self.capture([page(attachments=False)])
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            attempt = db.start(key, 'snapshot')
+            valid_zip = self.root / 'staged.zip'
+            with zipfile.ZipFile(valid_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr('ok.txt', 'ok')
+            db.prepare(attempt, [(valid_zip, Path('Week_1/bomb.zip'))])
+            db.publish(attempt)
+        (self.root / 'Week_1/bomb.zip').write_bytes(bomb_path.read_bytes())
+
+        out = io.StringIO()
+        start = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            code = main(['validate', '--root', str(self.root)])
+        elapsed = time.monotonic() - start
+        payload = json.loads(out.getvalue())
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(code, 3)
+        self.assertFalse(payload['ok'])
+        self.assertTrue(any('bomb.zip' in issue and 'ratio' in issue.lower() for issue in payload['data']['issues']))
+
+    def test_validate_zip_container_accepts_large_low_ratio_archive_over_1gib(self):
+        one_mib = 1024 * 1024
+        chunk_count = 1536  # 1.5 GiB uncompressed
+        uncompressed_size = chunk_count * one_mib
+        archive_size = uncompressed_size  # 1:1 stored ratio (e.g. course videos or dataset)
+        shared_chunk = b'\x00' * one_mib
+
+        class _FakeMember:
+            def __init__(self, remaining: int):
+                self._remaining = remaining
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                if self._remaining <= 0:
+                    return b''
+                n = self._remaining if size < 0 else min(size, self._remaining)
+                self._remaining -= n
+                return shared_chunk if n == one_mib else shared_chunk[:n]
+
+        fake_info = SimpleNamespace(filename='lecture_videos.mp4', file_size=uncompressed_size)
+        fake_zip = SimpleNamespace(
+            infolist=lambda: [fake_info],
+            open=lambda info, mode='r': _FakeMember(uncompressed_size),
+        )
+
+        # Legitimate >1 GiB low-ratio archive passes validation.
+        resource_store._validate_zip_container(fake_zip, archive_size=archive_size)
+
+        # The same >1 GiB payload packed into a tiny archive still trips the compression ratio limit.
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            resource_store._validate_zip_container(fake_zip, archive_size=1_500_000)
+        self.assertIn('ratio', str(ctx.exception).lower())
+
+    def test_file_evidence_rejects_zip_exceeding_entry_count_limit(self):
+        import zipfile
+
+        path = self.root / 'many.zip'
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx in range(6):
+                zf.writestr(f'file_{idx}.txt', 'x')
+
+        with patch.object(resource_store, 'MAX_ZIP_ENTRIES', 5), self.assertRaises(ArchiveIntegrityError) as ctx:
+            file_evidence(path)
+        self.assertIn('entry count', str(ctx.exception).lower())
+
+    def test_file_evidence_rejects_forged_zip_size_header_during_streaming(self):
+        import struct
+        import zipfile
+
+        bomb_path = self.root / 'forged.zip'
+        uncompressed_size = 12 * 1024 * 1024
+        with zipfile.ZipFile(bomb_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr('zeros.bin', b'\x00' * uncompressed_size)
+
+        # Spoof the declared uncompressed file_size in both local and central headers to 10 bytes.
+        raw = bytearray(bomb_path.read_bytes())
+        orig_bytes = struct.pack('<I', uncompressed_size)
+        spoofed_bytes = struct.pack('<I', 10)
+        self.assertGreaterEqual(raw.count(orig_bytes), 2)
+        raw = raw.replace(orig_bytes, spoofed_bytes)
+        bomb_path.write_bytes(bytes(raw))
+
+        with zipfile.ZipFile(bomb_path) as zf:
+            self.assertEqual(zf.infolist()[0].file_size, 10)
+
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(bomb_path)
+
+        # Also verify the streaming byte/ratio guard directly when a member yields more bytes than declared.
+        fake_info = SimpleNamespace(filename='zeros.bin', file_size=10)
+        fake_zip = SimpleNamespace(
+            infolist=lambda: [fake_info],
+            open=lambda info, mode='r': io.BytesIO(b'\x00' * (12 * 1024 * 1024)),
+        )
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            resource_store._validate_zip_container(fake_zip, archive_size=12_000)
+        self.assertIn('ratio', str(ctx.exception).lower())
+
+    def test_file_evidence_rejects_corrupted_zip_member_crc(self):
+        import zipfile
+
+        path = self.root / 'corrupt.zip'
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('hello.txt', b'hello world')
+
+        raw = bytearray(path.read_bytes())
+        idx = raw.index(b'hello world')
+        raw[idx] ^= 0xFF
+        path.write_bytes(bytes(raw))
+
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(path)
 
 
 if __name__=='__main__': unittest.main()
