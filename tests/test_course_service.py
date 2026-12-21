@@ -302,8 +302,12 @@ class IntegrationOutcomeTests(unittest.TestCase):
                   'kind':'panopto','url':pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE),'metadata':{}}]
         static=[{'asset_id':planned[0]['asset_id'],'kind':'panopto',
                  'url':planned[0]['url'],'metadata':{},'source':link}]
-        browser=SimpleNamespace(open=lambda url:'tab',eval_json=lambda script:{})
-        fetcher=SimpleNamespace()
+        browser=SimpleNamespace(open=MagicMock(side_effect=AssertionError('should not open browser')),
+                                eval_json=MagicMock(side_effect=AssertionError('should not eval_json')))
+        fetcher=SimpleNamespace(
+            cookie_store=None,
+            post_form_json=MagicMock(return_value={'Delivery':{'SessionName':'Lecture','AvailableCaptions':[]}}),
+        )
         session=SimpleNamespace(login=lambda:browser,fetcher=fetcher,runner=MagicMock(),transport=lambda:(browser,fetcher))
         def save(link_arg,data,**kwargs):
             target=link_arg.course_root/'_blackboard/panopto/Lecture recording-1/transcript.json'
@@ -313,11 +317,11 @@ class IntegrationOutcomeTests(unittest.TestCase):
         with patch.object(providers,'plan_resources',return_value=static), \
              patch.object(providers,'plan_catalog',return_value=planned), \
              patch.object(pan,'discover_course_menu_panopto_links',return_value=[]), \
-             patch.object(pan,'delivery_script',return_value='delivery-script'), \
              patch.object(pan,'save_transcripts',side_effect=save) as save_transcripts:
             result=svc.fetch(self.root,args(kind=['panopto']),session)
         self.assertTrue(result['complete'],result)
         save_transcripts.assert_called_once()
+        fetcher.post_form_json.assert_called_once()
         self.assertIn('_blackboard/staging',str(save_transcripts.call_args.args[0].course_root))
 
     def test_youtube_uses_public_metadata_and_explicit_cookie_fallback_config(self):
