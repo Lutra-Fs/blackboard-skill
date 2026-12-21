@@ -326,7 +326,7 @@ class ICloudDatalessTests(unittest.TestCase):
             patch.object(Path, "open", forbid_dataless_open),
             patch.object(resource_store, "sha256_file", side_effect=forbid_call),
             patch.object(course_changes, "sha256_file", side_effect=forbid_call),
-            patch.object(course_changes, "file_evidence", side_effect=forbid_call),
+            patch.object(course_changes, "validate_file_signature", side_effect=forbid_call),
         ):
             keep_result = course_changes.apply_plan(self.root, plan)
             self.assertEqual(len(keep_result["files"]), 1)
@@ -519,7 +519,7 @@ class ICloudDatalessTests(unittest.TestCase):
         self.assertFalse(old_pdf.exists())
         self.assertTrue(new_pdf.exists())
 
-    def test_change_apply_still_runs_file_evidence_for_non_dataless_replacement(self):
+    def test_change_apply_still_runs_validate_file_signature_for_non_dataless_replacement(self):
         captured = self._capture()
         old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
         new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
@@ -535,9 +535,11 @@ class ICloudDatalessTests(unittest.TestCase):
                 }
             ],
         }
-        with patch.object(course_changes, "file_evidence", wraps=course_changes.file_evidence) as evidence_spy:
+        with patch.object(
+            course_changes, "validate_file_signature", wraps=course_changes.validate_file_signature
+        ) as sig_spy:
             course_changes.apply_plan(self.root, plan)
-        self.assertEqual(evidence_spy.call_count, 1)
+        self.assertEqual(sig_spy.call_count, 1)
         self.assertFalse(old_pdf.exists())
         self.assertTrue(new_pdf.exists())
 

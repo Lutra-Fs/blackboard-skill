@@ -780,9 +780,106 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         discover.assert_not_called()
         session.login.assert_not_called()
 
+    def test_acquisition_reuses_verified_evidence_single_hash_and_testzip(self):
+        import zipfile
+        from blackboard.content_rules import sha256_file as real_sha256_file
 
+        self.capture()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr('[Content_Types].xml', '<Types/>')
+            z.writestr('ppt/presentation.xml', '<presentation/>')
+        pptx_bytes = buf.getvalue()
 
+        sha_calls = 0
+        testzip_calls = 0
+        orig_testzip = zipfile.ZipFile.testzip
 
+        def counted_sha256(path):
+            nonlocal sha_calls
+            sha_calls += 1
+            return real_sha256_file(path)
+
+        def counted_testzip(zf):
+            nonlocal testzip_calls
+            testzip_calls += 1
+            return orig_testzip(zf)
+
+        def fake_download(href, temp_path, *, url_policy=None):
+            Path(temp_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(temp_path).write_bytes(pptx_bytes)
+            return SimpleNamespace(effective_url=href, content_disposition=None)
+
+        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        attachment = Attachment('slides.pptx', URL, original_filename='slides.pptx')
+
+        with (
+            patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
+            patch.object(zipfile.ZipFile, 'testzip', counted_testzip),
+        ):
+            with Store(self.root, create=True) as db:
+                key = db.asset('attachments', URL)
+                with db.acquisition(key, 'snapshot') as acq:
+                    acq.result = providers.attachment_download(
+                        session, attachment, Path('Week_1/slides.pptx'), acq.stage, site_config=EXAMPLE_SITE
+                    )
+                self.assertEqual(acq.outcome['status'], 'downloaded')
+                self.assertEqual(db._prepared_source_hashes, {})
+
+        self.assertEqual(sha_calls, 1)
+        self.assertEqual(testzip_calls, 1)
+        state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
+        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+        self.assertTrue((self.root / 'Week_1/slides.pptx').is_file())
+
+    def test_publish_detects_staged_file_modified_or_symlinked_after_prepare(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            attempt = db.start(key, 'snapshot')
+            staged = self.root / 'staged-a.pdf'
+            staged.write_bytes(PDF)
+            db.prepare(attempt, [(staged, Path('Week_1/a.pdf'))])
+            self.assertIn(attempt, db._prepared_source_hashes)
+            staged.write_bytes(PDF + b'tampered')
+            with self.assertRaises(ArchiveIntegrityError):
+                db.publish(attempt)
+            self.assertNotIn(attempt, db._prepared_source_hashes)
+
+            # Also verify symlink swap is rejected even if target has identical bytes.
+            db.finish(attempt, 'failed', {'error': 'cleanup'})
+            attempt2 = db.start(key, 'snapshot')
+            staged2 = self.root / 'staged-b.pdf'
+            staged2.write_bytes(PDF)
+            copy_file = self.root / 'copy-b.pdf'
+            copy_file.write_bytes(PDF)
+            db.prepare(attempt2, [(staged2, Path('Week_1/b.pdf'))])
+            staged2.unlink()
+            staged2.symlink_to(copy_file)
+            with self.assertRaises(ArchiveIntegrityError):
+                db.publish(attempt2)
+            self.assertNotIn(attempt2, db._prepared_source_hashes)
+
+    def test_acquisition_invalidates_verified_evidence_for_rewritten_json(self):
+        from blackboard.content_rules import sha256_file as real_sha256_file
+
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            with db.acquisition(key, 'snapshot') as acq:
+                target = acq.stage / 'meta.json'
+                target.write_text(json.dumps({'path': str(acq.stage / 'item.pdf')}), encoding='utf-8')
+                ev = file_evidence(target)
+                stat_key = resource_store.file_stat_key(target)
+                acq.result = {
+                    'status': 'downloaded',
+                    resource_store.VERIFIED_EVIDENCE_KEY: {target.resolve(): (stat_key, ev)},
+                }
+            self.assertEqual(acq.outcome['status'], 'downloaded')
+            published_path = self.root / 'meta.json'
+            registered_sha = db.files(key=key)[0]['sha256']
+            self.assertEqual(registered_sha, real_sha256_file(published_path))
+            self.assertIn(str(self.root), published_path.read_text(encoding='utf-8'))
 
 
 if __name__=='__main__': unittest.main()

@@ -12,7 +12,14 @@ from .archive_repository import ArchiveState
 from .cli_requests import CLI_PATH, UsageError
 from .content_rules import sha256_file
 from .crawl_policy import tree_diff
-from .resource_store import Store, clean, file_evidence, matches_registered_file
+from .resource_store import (
+    FileStatKey,
+    Store,
+    clean,
+    file_stat_key,
+    matches_registered_file,
+    validate_file_signature,
+)
 
 
 class ChangeStale(ArchiveIntegrityError):
@@ -73,7 +80,14 @@ def _reason(entry):
     return clean(value.strip())
 
 
-def _file_ref(root, ref, registered, *, removal_saved=False):
+def _file_ref(
+    root,
+    ref,
+    registered,
+    *,
+    removal_saved=False,
+    verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None,
+):
     if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):
         raise UsageError('File references require a course-relative path and sha256')
     if not isinstance(ref.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', ref['sha256']):
@@ -84,10 +98,14 @@ def _file_ref(root, ref, registered, *, removal_saved=False):
     path = safe_archive_path(root, relative)
     if str(relative) not in registered and not (removal_saved and not path.exists()):
         raise UsageError('File is not registered: ' + str(relative))
-    if not (removal_saved and not path.exists()) and not matches_registered_file(
-        path, ref['sha256'], registered.get(str(relative), [])
-    ):
-        raise ChangeStale('Reviewed file missing or changed: ' + str(relative), root)
+    if not (removal_saved and not path.exists()):
+        stat_key = file_stat_key(path) if verified_hashes is not None and not is_dataless(path) else None
+        if not matches_registered_file(
+            path, ref['sha256'], registered.get(str(relative), []), verified_hashes=verified_hashes
+        ):
+            raise ChangeStale('Reviewed file missing or changed: ' + str(relative), root)
+        if verified_hashes is not None and stat_key is not None and file_stat_key(path) == stat_key:
+            verified_hashes[path.resolve()] = (stat_key, ref['sha256'])
     return {'path': str(relative), 'sha256': ref['sha256']}
 
 
@@ -139,6 +157,7 @@ def apply_plan(root, plan, *, dry_run=False):
             resources.append({'asset_id': key, 'decision': decision, 'reason': _reason(entry)})
         decisions = {row['asset_id']: row['decision'] for row in resources}
         seen_paths = set()
+        verified_hashes: dict[Path, tuple[FileStatKey, str]] = {}
         for entry in file_changes:
             if not isinstance(entry, dict) or entry.get('action') not in ('keep_both', 'remove_old'):
                 raise UsageError('File action must be keep_both or remove_old')
@@ -146,8 +165,8 @@ def apply_plan(root, plan, *, dry_run=False):
             reviewed = clean({'old': entry.get('old'), 'new': entry.get('new'),
                               'action': entry['action'], 'reason': reason})
             removal_saved = reviewed in saved_removals and entry['action'] == 'remove_old'
-            old = _file_ref(root, entry.get('old'), registered, removal_saved=removal_saved)
-            new = _file_ref(root, entry.get('new'), registered)
+            old = _file_ref(root, entry.get('old'), registered, removal_saved=removal_saved, verified_hashes=verified_hashes)
+            new = _file_ref(root, entry.get('new'), registered, verified_hashes=verified_hashes)
             if old['path'] == new['path'] or old['path'] in seen_paths:
                 raise UsageError('Old/new files must differ and each old file must occur once')
             seen_paths.add(old['path'])
@@ -159,7 +178,7 @@ def apply_plan(root, plan, *, dry_run=False):
                     ):
                         raise ArchiveIntegrityError('Missing, empty or symlink file')
                 else:
-                    file_evidence(new_path)
+                    validate_file_signature(new_path)
                 new_assets = {row['asset_id'] for row in registered[new['path']]}
                 for row in registered.get(old['path'], []):
                     key = row['asset_id']
@@ -186,7 +205,7 @@ def apply_plan(root, plan, *, dry_run=False):
         db.begin_cleanup(remaining)
         try:
             db.run('change apply', {'snapshot': snapshot, 'changes': {'resources': resources, 'files': dispositions}})
-            result['completed'].extend(db.recover_cleanup())
+            result['completed'].extend(db.recover_cleanup(verified_hashes=verified_hashes))
         except (Exception, KeyboardInterrupt) as exc:
             result['pending'] = Store(root).cleanup_pending()
             result['completed'] = [row for row in removals if row not in result['pending']]
