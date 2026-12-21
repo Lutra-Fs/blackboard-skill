@@ -12,7 +12,7 @@ from .archive_repository import ArchiveState
 from .cli_requests import CLI_PATH, UsageError
 from .content_rules import sha256_file
 from .crawl_policy import tree_diff
-from .resource_store import Store, clean, file_evidence
+from .resource_store import Store, clean, file_evidence, matches_registered_file
 
 
 class ChangeStale(ArchiveIntegrityError):
@@ -84,7 +84,9 @@ def _file_ref(root, ref, registered, *, removal_saved=False):
     path = safe_archive_path(root, relative)
     if str(relative) not in registered and not (removal_saved and not path.exists()):
         raise UsageError('File is not registered: ' + str(relative))
-    if not (removal_saved and not path.exists()) and (not path.is_file() or sha256_file(path) != ref['sha256']):
+    if not (removal_saved and not path.exists()) and not matches_registered_file(
+        path, ref['sha256'], registered.get(str(relative), [])
+    ):
         raise ChangeStale('Reviewed file missing or changed: ' + str(relative), root)
     return {'path': str(relative), 'sha256': ref['sha256']}
 
@@ -150,7 +152,14 @@ def apply_plan(root, plan, *, dry_run=False):
                 raise UsageError('Old/new files must differ and each old file must occur once')
             seen_paths.add(old['path'])
             if entry['action'] == 'remove_old':
-                file_evidence(safe_archive_path(root, new['path']))
+                new_path = safe_archive_path(root, new['path'])
+                if is_dataless(new_path):
+                    if not matches_registered_file(
+                        new_path, new['sha256'], registered.get(new['path'], []), require_nonempty=True
+                    ):
+                        raise ArchiveIntegrityError('Missing, empty or symlink file')
+                else:
+                    file_evidence(new_path)
                 new_assets = {row['asset_id'] for row in registered[new['path']]}
                 for row in registered.get(old['path'], []):
                     key = row['asset_id']

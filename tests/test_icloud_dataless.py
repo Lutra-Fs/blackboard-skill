@@ -11,9 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from blackboard import cli, course_changes, course_service as service
-from blackboard.archive_io import SF_DATALESS, is_dataless
-from blackboard.resource_store import Store
+from blackboard import cli, course_changes, course_service as service, resource_store
+from blackboard.archive_io import ArchiveIntegrityError, SF_DATALESS, is_dataless
+from blackboard.cli_requests import UsageError
+from blackboard.content_rules import sha256_file
+from blackboard.course_changes import ChangeStale
+from blackboard.resource_store import Store, matches_registered_file
 from blackboard.sync_models import Attachment, Page
 from site_fixture import EXAMPLE_SITE as SITE
 
@@ -278,6 +281,265 @@ class ICloudDatalessTests(unittest.TestCase):
 
         self.assertEqual(prepared[0]["path"], "11_Week_01/Slides.pdf")
         self.assertEqual(published[0]["path"], "11_Week_01/Slides.pdf")
+
+    def test_change_apply_avoids_hydrating_dataless_old_and_new_files(self):
+        captured = self._capture()
+        old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
+        new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
+        old_sha = sha256_file(old_pdf)
+        new_sha = sha256_file(new_pdf)
+        old_stat = os.lstat(old_pdf)
+        new_stat = os.lstat(new_pdf)
+        original_lstat = os.lstat
+        original_open = Path.open
+        dataless_paths = {str(old_pdf): old_stat, str(new_pdf): new_stat}
+
+        def fake_lstat(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm in dataless_paths:
+                return _fake_stat(dataless_paths[norm], dataless=True)
+            return original_lstat(path, *args, **kwargs)
+
+        def forbid_dataless_open(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm in dataless_paths:
+                raise TimeoutError(f"iCloud download triggered during change apply: {path}")
+            return original_open(path, *args, **kwargs)
+
+        def forbid_call(*args, **kwargs):
+            raise AssertionError(f"Unexpected content read/hash on dataless file: {args}")
+
+        plan = {
+            "version": 1,
+            "base_snapshot": captured["snapshot"],
+            "files": [
+                {
+                    "old": {"path": "11_Week_01/Old.pdf", "sha256": old_sha},
+                    "new": {"path": "11_Week_01/New.pdf", "sha256": new_sha},
+                    "action": "keep_both",
+                    "reason": "Keep both cloud-only versions",
+                }
+            ],
+        }
+        with (
+            patch("os.lstat", side_effect=fake_lstat),
+            patch.object(Path, "open", forbid_dataless_open),
+            patch.object(resource_store, "sha256_file", side_effect=forbid_call),
+            patch.object(course_changes, "sha256_file", side_effect=forbid_call),
+            patch.object(course_changes, "file_evidence", side_effect=forbid_call),
+        ):
+            keep_result = course_changes.apply_plan(self.root, plan)
+            self.assertEqual(len(keep_result["files"]), 1)
+
+            plan["files"][0]["action"] = "remove_old"
+            plan["files"][0]["reason"] = "Supersedes old cloud-only file"
+            dry_result = course_changes.apply_plan(self.root, plan, dry_run=True)
+            self.assertTrue(dry_result["dry_run"])
+            self.assertTrue(old_pdf.exists())
+
+            plan_path = self.root / "plan.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            code, payload = self.invoke("change", "apply", str(plan_path))
+
+        self.assertEqual(code, 0, payload)
+        self.assertFalse(old_pdf.exists())
+        self.assertTrue(new_pdf.exists())
+        self.assertEqual(len(payload["data"]["completed"]), 1)
+        with Store(self.root) as db:
+            self.assertEqual([f["path"] for f in db.files()], ["11_Week_01/New.pdf"])
+            self.assertEqual(db.cleanup_pending(), [])
+
+    def test_change_apply_rejects_dataless_mismatches_unregistered_and_symlinks(self):
+        captured = self._capture()
+        old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
+        new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
+        old_sha = sha256_file(old_pdf)
+        new_sha = sha256_file(new_pdf)
+        old_stat = os.lstat(old_pdf)
+        new_stat = os.lstat(new_pdf)
+        original_lstat = os.lstat
+        original_open = Path.open
+        protected = {str(old_pdf), str(new_pdf)}
+
+        def forbid_open(path, *args, **kwargs):
+            if os.path.normpath(os.fspath(path)) in protected:
+                raise TimeoutError(f"iCloud download triggered: {path}")
+            return original_open(path, *args, **kwargs)
+
+        def forbid_hash(*args, **kwargs):
+            raise AssertionError(f"Unexpected sha256_file call on dataless file: {args}")
+
+        def make_plan(*, old_path="11_Week_01/Old.pdf", old_hash=old_sha, new_path="11_Week_01/New.pdf", new_hash=new_sha):
+            return {
+                "version": 1,
+                "base_snapshot": captured["snapshot"],
+                "files": [
+                    {
+                        "old": {"path": old_path, "sha256": old_hash},
+                        "new": {"path": new_path, "sha256": new_hash},
+                        "action": "remove_old",
+                        "reason": "Reviewed replacement",
+                    }
+                ],
+            }
+
+        # Size mismatch on dataless old or new file -> ChangeStale without hydration.
+        for bad_target in (str(old_pdf), str(new_pdf)):
+            def fake_lstat_bad_size(path, *args, _bad=bad_target, **kwargs):
+                norm = os.path.normpath(os.fspath(path))
+                if norm == str(old_pdf):
+                    return _fake_stat(old_stat, dataless=True, size=old_stat.st_size + (7 if norm == _bad else 0))
+                if norm == str(new_pdf):
+                    return _fake_stat(new_stat, dataless=True, size=new_stat.st_size + (7 if norm == _bad else 0))
+                return original_lstat(path, *args, **kwargs)
+
+            with (
+                patch("os.lstat", side_effect=fake_lstat_bad_size),
+                patch.object(Path, "open", forbid_open),
+                patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+                self.assertRaises(ChangeStale),
+            ):
+                course_changes.apply_plan(self.root, make_plan())
+            self.assertTrue(old_pdf.exists())
+
+        # Registered sha256 mismatch on dataless file -> ChangeStale without hydration.
+        def fake_lstat_both(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm == str(old_pdf):
+                return _fake_stat(old_stat, dataless=True)
+            if norm == str(new_pdf):
+                return _fake_stat(new_stat, dataless=True)
+            return original_lstat(path, *args, **kwargs)
+
+        with (
+            patch("os.lstat", side_effect=fake_lstat_both),
+            patch.object(Path, "open", forbid_open),
+            patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+            self.assertRaises(ChangeStale),
+        ):
+            course_changes.apply_plan(self.root, make_plan(new_hash="0" * 64))
+        self.assertTrue(old_pdf.exists())
+
+        # Unregistered dataless file -> UsageError in apply_plan and False in matches_registered_file.
+        unregistered = self.root / "11_Week_01/Unregistered.pdf"
+        unregistered.write_bytes(b"%PDF-1.4\nextra\n%%EOF\n")
+        unreg_stat = os.lstat(unregistered)
+        protected.add(str(unregistered))
+
+        def fake_lstat_unreg(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm == str(unregistered):
+                return _fake_stat(unreg_stat, dataless=True)
+            return fake_lstat_both(path, *args, **kwargs)
+
+        with (
+            patch("os.lstat", side_effect=fake_lstat_unreg),
+            patch.object(Path, "open", forbid_open),
+            patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+        ):
+            self.assertFalse(matches_registered_file(unregistered, new_sha, []))
+            with self.assertRaises(UsageError):
+                course_changes.apply_plan(self.root, make_plan(new_path="11_Week_01/Unregistered.pdf"))
+
+        # Symlink to dataless file -> rejected by matches_registered_file and apply_plan.
+        link_path = self.root / "11_Week_01/Link.pdf"
+        link_path.symlink_to(new_pdf)
+        with patch("os.lstat", side_effect=fake_lstat_both):
+            self.assertFalse(matches_registered_file(link_path, new_sha, [{"sha256": new_sha, "size": new_stat.st_size}]))
+            with self.assertRaises(ArchiveIntegrityError):
+                course_changes.apply_plan(self.root, make_plan(new_path="11_Week_01/Link.pdf"))
+
+    def test_recover_cleanup_avoids_hydrating_dataless_files_and_rejects_mismatches(self):
+        self._capture()
+        old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
+        new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
+        old_sha = sha256_file(old_pdf)
+        new_sha = sha256_file(new_pdf)
+        old_stat = os.lstat(old_pdf)
+        new_stat = os.lstat(new_pdf)
+        original_lstat = os.lstat
+        original_open = Path.open
+        entry = {
+            "old": {"path": "11_Week_01/Old.pdf", "sha256": old_sha},
+            "new": {"path": "11_Week_01/New.pdf", "sha256": new_sha},
+            "action": "remove_old",
+            "reason": "Recover pending cleanup",
+        }
+        with Store(self.root, create=True) as db:
+            db.begin_cleanup([entry])
+
+        protected = {str(old_pdf), str(new_pdf)}
+
+        def forbid_open(path, *args, **kwargs):
+            if os.path.normpath(os.fspath(path)) in protected:
+                raise TimeoutError(f"iCloud download triggered during recover_cleanup: {path}")
+            return original_open(path, *args, **kwargs)
+
+        def forbid_hash(*args, **kwargs):
+            raise AssertionError(f"Unexpected sha256_file call during recover_cleanup: {args}")
+
+        # Size mismatch on either dataless replacement or target fails closed without hydration.
+        for bad_target in (str(new_pdf), str(old_pdf)):
+            def fake_lstat_bad(path, *args, _bad=bad_target, **kwargs):
+                norm = os.path.normpath(os.fspath(path))
+                if norm == str(old_pdf):
+                    return _fake_stat(old_stat, dataless=True, size=old_stat.st_size + (9 if norm == _bad else 0))
+                if norm == str(new_pdf):
+                    return _fake_stat(new_stat, dataless=True, size=new_stat.st_size + (9 if norm == _bad else 0))
+                return original_lstat(path, *args, **kwargs)
+
+            with (
+                patch("os.lstat", side_effect=fake_lstat_bad),
+                patch.object(Path, "open", forbid_open),
+                patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+                Store(self.root, create=True) as db,
+                self.assertRaises(ArchiveIntegrityError),
+            ):
+                db.recover_cleanup()
+            self.assertTrue(old_pdf.exists())
+
+        # Matching dataless sizes & registered hashes complete cleanup without hydration.
+        def fake_lstat_ok(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm == str(old_pdf):
+                return _fake_stat(old_stat, dataless=True)
+            if norm == str(new_pdf):
+                return _fake_stat(new_stat, dataless=True)
+            return original_lstat(path, *args, **kwargs)
+
+        with (
+            patch("os.lstat", side_effect=fake_lstat_ok),
+            patch.object(Path, "open", forbid_open),
+            patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+            Store(self.root, create=True) as db,
+        ):
+            completed = db.recover_cleanup()
+            self.assertEqual(completed, [entry])
+            self.assertEqual(db.cleanup_pending(), [])
+        self.assertFalse(old_pdf.exists())
+        self.assertTrue(new_pdf.exists())
+
+    def test_change_apply_still_runs_file_evidence_for_non_dataless_replacement(self):
+        captured = self._capture()
+        old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
+        new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
+        plan = {
+            "version": 1,
+            "base_snapshot": captured["snapshot"],
+            "files": [
+                {
+                    "old": {"path": "11_Week_01/Old.pdf", "sha256": sha256_file(old_pdf)},
+                    "new": {"path": "11_Week_01/New.pdf", "sha256": sha256_file(new_pdf)},
+                    "action": "remove_old",
+                    "reason": "Non-dataless replacement must be signature-validated",
+                }
+            ],
+        }
+        with patch.object(course_changes, "file_evidence", wraps=course_changes.file_evidence) as evidence_spy:
+            course_changes.apply_plan(self.root, plan)
+        self.assertEqual(evidence_spy.call_count, 1)
+        self.assertFalse(old_pdf.exists())
+        self.assertTrue(new_pdf.exists())
 
     def test_publish_generation_auto_prunes_older_generations(self):
         first = self._capture()["snapshot"]

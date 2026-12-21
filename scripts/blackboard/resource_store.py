@@ -32,6 +32,39 @@ def asset_id(kind: str, url: str) -> str:
     return kind + ':' + hashlib.sha256(stable_url(url).encode()).hexdigest()[:24]
 
 
+def matches_registered_file(
+    path: Path,
+    expected_sha256: str,
+    registered: list[dict[str, Any]],
+    *,
+    expected_size: int | None = None,
+    require_nonempty: bool = False,
+) -> bool:
+    """Verify *path* matches *expected_sha256* without hydrating dataless iCloud files."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    if is_dataless(path):
+        try:
+            actual_size = os.lstat(path).st_size
+        except OSError:
+            return False
+        if require_nonempty and actual_size == 0:
+            return False
+        if expected_size is not None and actual_size != expected_size:
+            return False
+        return any(
+            f.get('sha256') == expected_sha256 and type(f.get('size')) is int and f['size'] == actual_size
+            for f in registered
+        )
+    if require_nonempty:
+        try:
+            if os.lstat(path).st_size == 0:
+                return False
+        except OSError:
+            return False
+    return sha256_file(path) == expected_sha256
+
+
 def file_evidence(path: Path, expected_name: str | None = None) -> dict:
     """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
     import zipfile
@@ -355,12 +388,14 @@ class Store:
             old, new = entry['old'], entry['new']
             replacement = safe_archive_path(self.root, new['path'])
             target = safe_archive_path(self.root, old['path'])
-            if not self._files_by_path.get(old['path']) or not self._files_by_path.get(new['path']):
+            old_registered = self._files_by_path.get(old['path'])
+            new_registered = self._files_by_path.get(new['path'])
+            if not old_registered or not new_registered:
                 raise ArchiveIntegrityError('Cleanup references unregistered files')
-            if not replacement.is_file() or sha256_file(replacement) != new['sha256']:
+            if not matches_registered_file(replacement, new['sha256'], new_registered):
                 raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
             if target.exists():
-                if not target.is_file() or sha256_file(target) != old['sha256']:
+                if not matches_registered_file(target, old['sha256'], old_registered):
                     raise ArchiveIntegrityError('Cleanup target changed; existing file preserved')
                 target.unlink()
                 descriptor = os.open(target.parent, os.O_RDONLY)
@@ -452,17 +487,7 @@ class Store:
     def _matches_existing_target(self, target: Path, expected_sha256: str, expected_size: int,
                                  registered: list[dict[str, Any]]) -> bool:
         """Check whether *target* matches *expected_sha256* without downloading dataless iCloud files."""
-        if not target.is_file():
-            return False
-        if is_dataless(target):
-            try:
-                actual_size = os.lstat(target).st_size
-            except OSError:
-                return False
-            return actual_size == expected_size and any(
-                f['sha256'] == expected_sha256 and f['size'] == expected_size for f in registered
-            )
-        return sha256_file(target) == expected_sha256
+        return matches_registered_file(target, expected_sha256, registered, expected_size=expected_size)
 
     def prepare(self, attempt, sources, *, status='complete', result=None):
         """Persist exact publication and completion intent before touching targets."""
