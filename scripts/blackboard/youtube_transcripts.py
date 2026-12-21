@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -161,6 +162,58 @@ def fetch_subtitle_languages(meta: dict[str, Any]) -> tuple[list[str], list[str]
     return manual, automatic
 
 
+def fetch_transcripts(
+    canonical_url: str,
+    languages: Sequence[str],
+    *,
+    cookies_browser: str | None,
+    runner: CommandRunner | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Download one or more language tracks in a single yt-dlp invocation.
+
+    Writes ``<workdir>/transcript.<lang>.vtt`` and returns a mapping of
+    ``language -> ("vtt", body)`` for every non-empty VTT file produced,
+    preserving partial results even when yt-dlp exits non-zero.
+    """
+    from .runtime import CommandRunner
+
+    requested = list(dict.fromkeys(language for language in languages if language))
+    if not requested:
+        return {}
+    runner = runner or CommandRunner()
+    fetched: dict[str, tuple[str, str]] = {}
+    with tempfile.TemporaryDirectory(prefix="youtube-transcript-") as workdir:
+        workdir_path = Path(workdir)
+        out_template = str(workdir_path / "transcript")
+        runner.run(
+            _ytdlp_base(cookies_browser, canonical_url)
+            + [
+                "--skip-download",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs", ",".join(requested),
+                "--sub-format", "vtt",
+                "-o", out_template,
+                canonical_url,
+            ],
+            check=False,
+            timeout=120,
+        )
+        for language in requested:
+            candidate = workdir_path / f"transcript.{language}.vtt"
+            if candidate.is_file():
+                body = candidate.read_text(encoding="utf-8", errors="replace")
+                if body.strip():
+                    fetched[language] = ("vtt", body)
+        if len(requested) == 1 and requested[0] not in fetched:
+            for candidate in sorted(workdir_path.glob("*.vtt")):
+                body = candidate.read_text(encoding="utf-8", errors="replace")
+                if body.strip():
+                    fetched[requested[0]] = ("vtt", body)
+                    break
+    return fetched
+
+
 def fetch_transcript(
     canonical_url: str,
     language: str,
@@ -173,33 +226,13 @@ def fetch_transcript(
     Prefers a manual caption track over auto-generated captions. Returns None
     when yt-dlp cannot produce a VTT body for the requested language.
     """
-    from .runtime import CommandRunner
-
-    runner = runner or CommandRunner()
-    with tempfile.TemporaryDirectory(prefix="youtube-transcript-") as workdir:
-        out_template = str(Path(workdir) / "%(title)s [%(id)s]")
-        result = runner.run(
-            _ytdlp_base(cookies_browser, canonical_url)
-            + [
-                "--skip-download",
-                "--write-subs",
-                "--write-auto-subs",
-                "--sub-langs", language,
-                "--sub-format", "vtt",
-                "-o", out_template,
-                canonical_url,
-            ],
-            check=False,
-            timeout=120,
-        )
-        if result.returncode != 0:
-            return None
-        candidates = sorted(Path(workdir).glob("*.vtt"))
-        for candidate in candidates:
-            body = candidate.read_text(encoding="utf-8", errors="replace")
-            if body.strip():
-                return "vtt", body
-    return None
+    fetched = fetch_transcripts(
+        canonical_url,
+        [language],
+        cookies_browser=cookies_browser,
+        runner=runner,
+    )
+    return fetched.get(language)
 
 
 _VTT_TIMESTAMP = re.compile(r"(\d{2}):(\d{2}):(\d{2})[.,](\d{3})")
@@ -324,6 +357,7 @@ def save_transcripts(
     *,
     languages: list[str],
     cookies_browser: str | None,
+    used_cookies_browser: str | None = None,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
     canonical_url = canonical_viewer_url(link.url)
@@ -351,12 +385,34 @@ def save_transcripts(
     })
     written: list[str] = []
     captured_languages: list[str] = []
-    for language in planned_captions:
-        fetched = fetch_transcript(canonical_url, language, cookies_browser=None, runner=runner)
-        if fetched is None and cookies_browser:
-            fetched = fetch_transcript(
-                canonical_url, language, cookies_browser=cookies_browser, runner=runner
+    fetched_by_language: dict[str, tuple[str, str]] = {}
+    if planned_captions:
+        if used_cookies_browser:
+            fetched_by_language = fetch_transcripts(
+                canonical_url,
+                planned_captions,
+                cookies_browser=used_cookies_browser,
+                runner=runner,
             )
+        else:
+            fetched_by_language = fetch_transcripts(
+                canonical_url,
+                planned_captions,
+                cookies_browser=None,
+                runner=runner,
+            )
+            missing = [language for language in planned_captions if language not in fetched_by_language]
+            if missing and cookies_browser:
+                fetched_by_language.update(
+                    fetch_transcripts(
+                        canonical_url,
+                        missing,
+                        cookies_browser=cookies_browser,
+                        runner=runner,
+                    )
+                )
+    for language in planned_captions:
+        fetched = fetched_by_language.get(language)
         if not fetched:
             continue
         captions = safe_caption_items(vtt_to_captions(fetched[1]))

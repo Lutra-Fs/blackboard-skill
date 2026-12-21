@@ -628,17 +628,59 @@ class HttpFetcher:
         """
         if not _allowed_target(url, url_policy, self.auth_origin, self.site):
             raise FetchError("URL rejected by HTTPS origin policy")
-        merged = {"Accept": "application/json"}
+        merged = {"Accept": "application/json", "Accept-Encoding": "gzip"}
         if headers:
             merged.update(headers)
         request = self._build_request(url, headers=merged)
         response = self._open(request, timeout=timeout, url_policy=url_policy)
         http_status = response.status
+        limit = min(self.max_bytes, 32 * 1024 * 1024)
         try:
-            body = response.read(min(self.max_bytes, 32 * 1024 * 1024) + 1)
-            if len(body) > min(self.max_bytes, 32 * 1024 * 1024):
-                raise FetchError("JSON response exceeds size limit")
-        except (URLError, TimeoutError, OSError) as exc:
+            raw_encoding = response.headers.get("Content-Encoding") if hasattr(response, "headers") else None
+            content_encoding = (raw_encoding if isinstance(raw_encoding, str) else "").strip().lower() or "identity"
+            if content_encoding not in {"identity", "gzip"}:
+                raise FetchError(
+                    f"Unsupported Content-Encoding: {content_encoding}",
+                    http_status=http_status,
+                )
+            if content_encoding == "gzip":
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                chunks: list[bytes] = []
+                wire_bytes = 0
+                decoded_bytes = 0
+                while True:
+                    read_size = min(self._CHUNK, limit - wire_bytes + 1)
+                    chunk = response.read(read_size)
+                    if not chunk:
+                        break
+                    wire_bytes += len(chunk)
+                    if wire_bytes > limit:
+                        raise FetchError("JSON response exceeds size limit", http_status=http_status)
+                    while chunk:
+                        remaining = limit - decoded_bytes + 1
+                        decoded = decompressor.decompress(chunk, remaining)
+                        if len(decoded) > limit - decoded_bytes:
+                            raise FetchError("JSON response exceeds size limit", http_status=http_status)
+                        if decoded:
+                            chunks.append(decoded)
+                            decoded_bytes += len(decoded)
+                        chunk = decompressor.unconsumed_tail
+                if not decompressor.eof:
+                    raise FetchError("Incomplete gzip response", http_status=http_status)
+                tail = decompressor.flush()
+                if tail:
+                    if len(tail) > limit - decoded_bytes:
+                        raise FetchError("JSON response exceeds size limit", http_status=http_status)
+                    chunks.append(tail)
+                    decoded_bytes += len(tail)
+                body = b"".join(chunks)
+            else:
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise FetchError("JSON response exceeds size limit", http_status=http_status)
+        except zlib.error as exc:
+            raise FetchError(f"Invalid gzip response: {exc}", http_status=http_status) from exc
+        except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise FetchError(f"HTTP transfer failed: {exc}", http_status=http_status) from exc
         finally:
             response.close()

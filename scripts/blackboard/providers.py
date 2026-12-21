@@ -223,6 +223,7 @@ class YouTubeProvider(Provider):
         def video(stage):
             canonical = yt.canonical_viewer_url(link.url)
             configured_browser = ctx.request.youtube_cookies_browser or None
+            used_cookies_browser: str | None = None
             runner = ctx.runner
             from .runtime import CommandExecutionError
             try:
@@ -230,9 +231,16 @@ class YouTubeProvider(Provider):
             except CommandExecutionError:
                 if not configured_browser:
                     raise
+                used_cookies_browser = configured_browser
                 meta = yt.fetch_video_metadata(canonical, cookies_browser=configured_browser, runner=runner)
-            return yt.save_transcripts(replace(link, course_root=stage), meta,
-                                       languages=['en'], cookies_browser=configured_browser, runner=runner)
+            return yt.save_transcripts(
+                replace(link, course_root=stage),
+                meta,
+                languages=['en'],
+                cookies_browser=configured_browser,
+                used_cookies_browser=used_cookies_browser,
+                runner=runner,
+            )
         return video
 
 

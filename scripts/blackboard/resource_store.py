@@ -149,6 +149,10 @@ class Store:
         self.writable = create
         self._dirty = False
         self._prepared_source_hashes: dict[str, dict[Path, tuple[FileStatKey, str]]] = {}
+        self._dirty_keys: set[str] = set()
+        self._attempt_index: dict[str, tuple[str, str]] = {}
+        self._files_by_path: dict[str, list[dict[str, Any]]] = {}
+        self._file_keys_by_path: dict[str, set[str]] = {}
         data = load_json_object(self.path)
         if data is None:
             if not create:
@@ -178,6 +182,21 @@ class Store:
             if old_defer:
                 resource['previous_retry_note'] = clean(old_defer.get('reason', ''))
         self.check()
+        self._rebuild_indexes()
+
+    def _rebuild_indexes(self) -> None:
+        self._attempt_index = {}
+        self._files_by_path = {}
+        self._file_keys_by_path = {}
+        for key, resource in self._data['resources'].items():
+            for slot in ('pending', 'success', 'failure'):
+                entry = resource.get(slot)
+                if isinstance(entry, dict) and 'id' in entry:
+                    self._attempt_index[entry['id']] = (key, slot)
+            for item in resource.get('files', []):
+                path = item['path']
+                self._files_by_path.setdefault(path, []).append(item)
+                self._file_keys_by_path.setdefault(path, set()).add(key)
 
     def identity(self) -> dict[str, str] | None:
         """The bound ``(origin, course_id)`` archive identity, if any."""
@@ -202,78 +221,97 @@ class Store:
                       'metadata': resource.get('revision', {})}
                 for key, resource in self._data['resources'].items()}
 
-    def check(self):
-        def require(condition):
-            if not condition:
-                raise ValueError('State invariant failed')
+    @staticmethod
+    def _require(condition: Any) -> None:
+        if not condition:
+            raise ValueError('State invariant failed')
+
+    def _check_envelope(self, verified_dirs: set[str]) -> None:
+        require = self._require
+        require(self._data['schema_version'] == 1)
+        require(isinstance(self._data['resources'], dict) and isinstance(self._data['runs'], list))
+        identity = self._data.get('archive_identity')
+        if identity is not None:
+            require(isinstance(identity, dict))
+            require(isinstance(identity.get('origin'), str) and bool(identity['origin']))
+            require(isinstance(identity.get('course_id'), str) and bool(identity['course_id']))
+        require(isinstance(self._data.get('file_cleanup', []), list))
+        for entry in self._data.get('file_cleanup', []):
+            for side in ('old', 'new'):
+                safe_archive_path(self.root, entry[side]['path'], root_resolved=True, verified_dirs=verified_dirs)
+                require(_SHA256_RE.fullmatch(entry[side]['sha256']))
+        for run in self._data['runs']:
+            require(all(isinstance(run[k], str) for k in ('id', 'command', 'started_at', 'status')))
+
+    def _check_resource(self, key: str, resource: dict[str, Any], verified_dirs: set[str]) -> None:
+        require = self._require
+        require(key == asset_id(resource['kind'], resource['url']))
+        require(resource['url'] == stable_url(resource['url']))
+        require(isinstance(resource['files'], list))
+        paths = set()
+        for item in resource['files']:
+            safe_archive_path(self.root, item['path'], root_resolved=True, verified_dirs=verified_dirs)
+            require(item['path'] not in paths)
+            paths.add(item['path'])
+            require(_SHA256_RE.fullmatch(item['sha256']))
+            require(isinstance(item['size'], int) and item['size'] >= 0)
+            require(all(isinstance(item[k], str) for k in ('validation', 'attempt_id', 'snapshot')))
+        for slot in ('success', 'failure', 'pending'):
+            if slot not in resource:
+                continue
+            item = resource[slot]
+            require(all(isinstance(item[k], str) for k in ('id', 'snapshot', 'status', 'started_at')))
+            if slot == 'success':
+                require(item['status'] in ('complete', 'no-captions'))
+                require(isinstance(item['paths'], list))
+                require(all(path in paths for path in item['paths']))
+                for link in item.get('links', []):
+                    require(isinstance(link['url'], str) and link['url'] == stable_url(link['url']))
+            elif slot == 'pending':
+                require(item['status'] in ('running', 'prepared'))
+                if item['status'] == 'prepared':
+                    require(item['final_status'] in ('complete', 'no-captions'))
+                    for f in item['files']:
+                        safe_archive_path(self.root, f['source'], root_resolved=True, verified_dirs=verified_dirs)
+                        safe_archive_path(self.root, f['path'], root_resolved=True, verified_dirs=verified_dirs)
+                        require(_SHA256_RE.fullmatch(f['sha256']))
+                        require(isinstance(f['size'], int) and f['size'] >= 0)
+                        require(isinstance(f['validation'], str))
+        if 'decision' in resource:
+            info = resource['decision']
+            require(info['decision'] in ('fetch', 'unavailable', 'exclude'))
+            require(isinstance(info['reason'], str) and bool(info['reason'].strip()))
+            require(isinstance(info['snapshot'], str))
+
+    def check(self, *, keys: set[str] | None = None):
         verified_dirs: set[str] = set()
         try:
-            require(self._data['schema_version'] == 1)
-            require(isinstance(self._data['resources'], dict) and isinstance(self._data['runs'], list))
-            identity = self._data.get('archive_identity')
-            if identity is not None:
-                require(isinstance(identity, dict))
-                require(isinstance(identity.get('origin'), str) and bool(identity['origin']))
-                require(isinstance(identity.get('course_id'), str) and bool(identity['course_id']))
-            for key, resource in self._data['resources'].items():
-                require(key == asset_id(resource['kind'], resource['url']))
-                require(resource['url'] == stable_url(resource['url']))
-                require(isinstance(resource['files'], list))
-                paths = set()
-                for item in resource['files']:
-                    safe_archive_path(self.root, item['path'], root_resolved=True, verified_dirs=verified_dirs)
-                    require(item['path'] not in paths)
-                    paths.add(item['path'])
-                    require(_SHA256_RE.fullmatch(item['sha256']))
-                    require(isinstance(item['size'], int) and item['size'] >= 0)
-                    require(all(isinstance(item[k], str) for k in ('validation', 'attempt_id', 'snapshot')))
-                for slot in ('success', 'failure', 'pending'):
-                    if slot not in resource:
-                        continue
-                    item = resource[slot]
-                    require(all(isinstance(item[k], str) for k in ('id', 'snapshot', 'status', 'started_at')))
-                    if slot == 'success':
-                        require(item['status'] in ('complete', 'no-captions'))
-                        require(isinstance(item['paths'], list))
-                        require(all(path in paths for path in item['paths']))
-                        for link in item.get('links', []):
-                            require(isinstance(link['url'], str) and link['url'] == stable_url(link['url']))
-                    elif slot == 'pending':
-                        require(item['status'] in ('running', 'prepared'))
-                        if item['status'] == 'prepared':
-                            require(item['final_status'] in ('complete', 'no-captions'))
-                            for f in item['files']:
-                                safe_archive_path(self.root, f['source'], root_resolved=True, verified_dirs=verified_dirs)
-                                safe_archive_path(self.root, f['path'], root_resolved=True, verified_dirs=verified_dirs)
-                                require(_SHA256_RE.fullmatch(f['sha256']))
-                                require(isinstance(f['size'], int) and f['size'] >= 0)
-                                require(isinstance(f['validation'], str))
-                if 'decision' in resource:
-                    info = resource['decision']
-                    require(info['decision'] in ('fetch', 'unavailable', 'exclude'))
-                    require(isinstance(info['reason'], str) and bool(info['reason'].strip()))
-                    require(isinstance(info['snapshot'], str))
-            require(isinstance(self._data.get('file_cleanup', []), list))
-            for entry in self._data.get('file_cleanup', []):
-                for side in ('old', 'new'):
-                    safe_archive_path(self.root, entry[side]['path'], root_resolved=True, verified_dirs=verified_dirs)
-                    require(_SHA256_RE.fullmatch(entry[side]['sha256']))
-            for run in self._data['runs']:
-                require(all(isinstance(run[k], str) for k in ('id', 'command', 'started_at', 'status')))
+            self._check_envelope(verified_dirs)
+            resources = self._data['resources']
+            if keys is None:
+                for key, resource in resources.items():
+                    self._check_resource(key, resource, verified_dirs)
+            else:
+                for key in keys:
+                    if key in resources:
+                        self._check_resource(key, resources[key], verified_dirs)
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ArchiveIntegrityError('Invalid or unsupported course state; preserved without overwrite') from exc
 
     def save(self):
         if not self.writable:
             raise ArchiveIntegrityError('Read-only course state')
-        self.check()
+        self.check(keys=self._dirty_keys)
         try:
             atomic_write_json(self.path, self._data)
             self._dirty = False
+            self._dirty_keys.clear()
         except Exception:
             # Keep caller recovery decisions consistent with the durable state.
             self._data = load_json_object(self.path) or {'schema_version': 1, 'resources': {}, 'runs': []}
             self._dirty = False
+            self._dirty_keys.clear()
+            self._rebuild_indexes()
             raise
 
     def flush(self):
@@ -320,6 +358,7 @@ class Store:
                 resource['revision'] = merged
                 changed = True
         if changed:
+            self._dirty_keys.add(key)
             if save:
                 self.save()
             else:
@@ -335,6 +374,8 @@ class Store:
     def set_decision(self, key, decision, reason, snapshot, *, kind, url):
         resource = self._data['resources'].setdefault(key, {'kind': kind, 'url': stable_url(url), 'files': []})
         resource['decision'] = {'decision': decision, 'reason': reason, 'snapshot': snapshot}
+        self._dirty = True
+        self._dirty_keys.add(key)
 
     def failure(self, key):
         return self._data['resources'].get(key, {}).get('failure')
@@ -353,8 +394,7 @@ class Store:
             old, new = entry['old'], entry['new']
             replacement = safe_archive_path(self.root, new['path'])
             target = safe_archive_path(self.root, old['path'])
-            registered = {f['path'] for r in self._data['resources'].values() for f in r['files']}
-            if old['path'] not in registered or new['path'] not in registered:
+            if not self._files_by_path.get(old['path']) or not self._files_by_path.get(new['path']):
                 raise ArchiveIntegrityError('Cleanup references unregistered files')
             if not _verify_file_sha256(replacement, new['sha256'], verified_hashes):
                 raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
@@ -368,7 +408,8 @@ class Store:
                 finally:
                     os.close(descriptor)
             # The intent was saved before unlink, so a crash here is recoverable.
-            for resource in self._data['resources'].values():
+            for key in list(self._file_keys_by_path.get(old['path'], ())):
+                resource = self._data['resources'][key]
                 resource['files'] = [f for f in resource['files'] if f['path'] != old['path']]
                 success = resource.get('success')
                 if success and old['path'] in success['paths']:
@@ -378,7 +419,12 @@ class Store:
                     if paths:
                         success['paths'] = list(dict.fromkeys(paths))
                     else:
-                        resource.pop('success', None)
+                        removed_success = resource.pop('success', None)
+                        if removed_success and 'id' in removed_success:
+                            self._attempt_index.pop(removed_success['id'], None)
+                self._dirty_keys.add(key)
+            self._files_by_path.pop(old['path'], None)
+            self._file_keys_by_path.pop(old['path'], None)
             self._data['file_cleanup'].pop(0)
             self.save()
             completed.append(entry)
@@ -388,19 +434,26 @@ class Store:
         return self._data['resources'].get(key, {}).get('success', {})
 
     def attempt(self, attempt):
-        for key, resource in self._data['resources'].items():
-            for slot in ('pending', 'success', 'failure'):
-                if resource.get(slot, {}).get('id') == attempt:
-                    return key, resource[slot]
+        hit = self._attempt_index.get(attempt)
+        if hit is not None:
+            key, slot = hit
+            resource = self._data['resources'].get(key)
+            if resource is not None and resource.get(slot, {}).get('id') == attempt:
+                return key, resource[slot]
         raise ArchiveIntegrityError('Unknown acquisition attempt: ' + attempt)
 
-    def start(self, key, snapshot):
+    def start(self, key, snapshot, *, save: bool = True):
         resource = self._data['resources'][key]
         if 'pending' in resource:
             raise ArchiveIntegrityError('Recover unfinished acquisition before retrying')
         attempt = uuid.uuid4().hex
         resource['pending'] = {'id': attempt, 'snapshot': snapshot, 'started_at': datetime.now(timezone.utc).isoformat(), 'status': 'running'}
-        self.save()
+        self._attempt_index[attempt] = (key, 'pending')
+        self._dirty_keys.add(key)
+        if save:
+            self.save()
+        else:
+            self._dirty = True
         return attempt
 
     def finish(self, attempt, status, result):
@@ -413,12 +466,18 @@ class Store:
             if resource['kind'] == 'panopto-discovery':
                 outcome['links'] = [{'url': stable_url(i['url']), 'title': clean(i.get('title'))}
                                     for i in result.get('links', [])]
-            resource['success'] = outcome
+            target_slot = 'success'
         else:
             outcome['error'] = clean(str(result.get('error') or result.get('message') or result.get('reason') or status)).replace(str(self.root), '<course>')[:2000]
             outcome['error_code'] = str(result.get('error_code', 'download.failed'))
-            resource['failure'] = outcome
+            target_slot = 'failure'
+        previous = resource.get(target_slot)
+        if isinstance(previous, dict) and 'id' in previous:
+            self._attempt_index.pop(previous['id'], None)
+        resource[target_slot] = outcome
         resource.pop('pending', None)
+        self._attempt_index[attempt] = (key, target_slot)
+        self._dirty_keys.add(key)
         self.save()
 
     def reusable(self, key, snapshot=None, *, _verified_dirs: set[str] | None = None):
@@ -454,7 +513,7 @@ class Store:
         verified_evidence: dict[Path, tuple[FileStatKey, dict[str, Any]]] | None = None,
     ):
         """Persist exact publication and completion intent before touching targets."""
-        _key, pending = self.attempt(attempt)
+        key, pending = self.attempt(attempt)
         prepared = []
         attempt_hashes: dict[Path, tuple[FileStatKey, str]] = {}
         for source, relative in sources:
@@ -471,7 +530,7 @@ class Store:
             if stat_key is not None:
                 attempt_hashes[resolved_source] = (stat_key, evidence['sha256'])
             target = safe_archive_path(self.root, relative, label='published file')
-            registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == str(relative)]
+            registered = self._files_by_path.get(str(relative), [])
             known_different = any(f['sha256'] != evidence['sha256'] for f in registered)
             if known_different or (target.exists() and not self._matches_existing_target(
                 target, evidence['sha256'], evidence['size'], registered
@@ -480,13 +539,14 @@ class Store:
                 target = target.with_name(f'{stem} [{evidence["sha256"]}]{target.suffix}')
             if target.exists():
                 target_rel = str(target.relative_to(self.root))
-                target_registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == target_rel]
+                target_registered = self._files_by_path.get(target_rel, [])
                 if not self._matches_existing_target(target, evidence['sha256'], evidence['size'], target_registered):
                     raise ArchiveIntegrityError('Content-addressed destination collision')
             prepared.append({**evidence, 'source': str(resolved_source.relative_to(self.root)), 'path': str(target.relative_to(self.root))})
         pending.update(status='prepared', files=prepared, final_status=status)
         if result and result.get('cdn_path'):
             pending['revision'] = {'cdn_path': stable_url(result['cdn_path']), 'checked_snapshot': pending['snapshot']}
+        self._dirty_keys.add(key)
         self.save()
         if attempt_hashes:
             self._prepared_source_hashes[attempt] = attempt_hashes
@@ -506,7 +566,7 @@ class Store:
                 target = safe_archive_path(self.root, item['path'])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
-                    registered = [f for r in self._data['resources'].values() for f in r['files'] if f['path'] == item['path']]
+                    registered = self._files_by_path.get(item['path'], [])
                     if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
                         raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
                 else:
@@ -527,10 +587,13 @@ class Store:
                 if previous and previous['sha256'] != item['sha256']:
                     raise ArchiveIntegrityError('Registered original hash disagrees with publication')
                 if not previous:
-                    resource['files'].append({k: item[k] for k in ('path', 'sha256', 'size', 'validation')} |
-                                             {'attempt_id': attempt, 'snapshot': pending['snapshot']})
+                    entry = {k: item[k] for k in ('path', 'sha256', 'size', 'validation')} | {'attempt_id': attempt, 'snapshot': pending['snapshot']}
+                    resource['files'].append(entry)
+                    self._files_by_path.setdefault(entry['path'], []).append(entry)
+                    self._file_keys_by_path.setdefault(entry['path'], set()).add(key)
             if 'revision' in pending:
                 resource['revision'] = pending['revision']
+            self._dirty_keys.add(key)
             self.finish(attempt, pending['final_status'], {})
             return prepared
         finally:
@@ -552,7 +615,7 @@ class Store:
         the running attempt to ``recover()``. A prepared attempt keeps its
         staging directory so ``recover()`` can settle it.
         """
-        attempt = self.start(key, snapshot)
+        attempt = self.start(key, snapshot, save=False)
         stage = self._stage_path(attempt)
         stage.mkdir(parents=True, exist_ok=False)
         record = Acquisition(attempt, stage)
@@ -575,15 +638,23 @@ class Store:
                 published = self.publish(attempt)
                 record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
         except _acquisition_errors() as exc:
-            _, row = self.attempt(attempt)
-            if row['status'] != 'prepared':
-                self.finish(attempt, 'failed', {'error': str(exc)})
+            if attempt in self._attempt_index:
+                _, row = self.attempt(attempt)
+                if row['status'] != 'prepared':
+                    self.finish(attempt, 'failed', {'error': str(exc)})
             record.outcome = {'asset_id': key, 'status': 'failed', 'error': clean(str(exc)),
                               'needs_action': _needs_action(exc)}
+        except BaseException:
+            if attempt in self._attempt_index:
+                _, row = self.attempt(attempt)
+                if row['status'] == 'running' and self._dirty:
+                    self.save()
+            raise
         finally:
-            _, row = self.attempt(attempt)
-            if row['status'] != 'prepared':
-                shutil.rmtree(stage.parent)
+            row = self.attempt(attempt)[1] if attempt in self._attempt_index else None
+            if row is None or row['status'] != 'prepared':
+                if stage.parent.exists():
+                    shutil.rmtree(stage.parent)
 
     def _stage_path(self, attempt: str) -> Path:
         return safe_archive_path(self.root, Path('_blackboard/staging') / attempt / self.root.name)
@@ -636,10 +707,13 @@ class Store:
             else:
                 self.finish(pending['id'], 'interrupted', {'error': 'Acquisition interrupted before preparation'})
             self._remove_stage(pending['id'])
+        runs_changed = False
         for run in self._data['runs']:
             if run['status'] == 'running':
                 run.update(status='interrupted', finished_at=datetime.now(timezone.utc).isoformat())
-        self.save()
+                runs_changed = True
+        if runs_changed or self._dirty:
+            self.save()
         self._cleanup_stale_staging()
         return recovered
 
