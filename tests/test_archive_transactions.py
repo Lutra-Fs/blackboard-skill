@@ -10,14 +10,14 @@ from pathlib import Path
 from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0,str(SCRIPT_DIR))
+from blackboard import archive_io, archive_repository, course_service
 from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.archive_repository import ArchiveState, MetadataWriter
-from blackboard import archive_repository
 
 SCRIPTS = SCRIPT_DIR
 from blackboard.course_lock import CourseLock
 from site_fixture import EXAMPLE_SITE
-from blackboard.sync_models import Page
+from blackboard.sync_models import Attachment, Page
 
 
 class CourseLockTests(unittest.TestCase):
@@ -206,3 +206,188 @@ class MetadataGenerationTests(unittest.TestCase):
 
             self.assertEqual(json.loads(tree_path.read_text(encoding="utf-8")), old_tree)
             self.assertTrue((root / "_blackboard/generations/run-two/pages/node-two/source.json").is_file())
+
+    def test_capture_performs_zero_page_or_tree_rereads_and_shares_source_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pages = [
+                replace(
+                    self.page(f"_node_{idx}_1", f"Week {idx}"),
+                    description_text=f"Description for week {idx}",
+                    due_at="2026-09-11T13:59:00.000Z" if idx == 0 else None,
+                    attachments=[
+                        Attachment(
+                            text=f"Slides {idx}.pdf",
+                            href=f"https://learn.example.edu/bbcswebdav/xid-{idx}_1",
+                            mime_type="application/pdf",
+                            source_kind="attachment",
+                            original_filename=f"slides_{idx}.pdf",
+                        )
+                    ],
+                )
+                for idx in range(3)
+            ]
+
+            reread_paths: list[str] = []
+            json_load_paths: list[str] = []
+            source_for_calls = 0
+            in_write_verify_publish = False
+
+            real_read_text = Path.read_text
+            real_load_json_object = archive_io.load_json_object
+            real_write = MetadataWriter.write_page_artifacts
+            real_publish = MetadataWriter.publish_generation
+            real_source_for = MetadataWriter._source_for
+
+            timestamps = iter(f"2026-09-01T00:00:0{i}+00:00" for i in range(20))
+
+            def checked_read_text(path: Path, *args, **kwargs):
+                if in_write_verify_publish and path.name in (
+                    "page.md",
+                    "links.json",
+                    "source.json",
+                    "course-tree.json",
+                ):
+                    reread_paths.append(str(path))
+                return real_read_text(path, *args, **kwargs)
+
+            def checked_load_json_object(path: Path, *args, **kwargs):
+                if in_write_verify_publish and Path(path).name in (
+                    "page.md",
+                    "links.json",
+                    "source.json",
+                    "course-tree.json",
+                ):
+                    json_load_paths.append(str(path))
+                return real_load_json_object(path, *args, **kwargs)
+
+            def wrapped_write(writer_self: MetadataWriter, *args, **kwargs):
+                nonlocal in_write_verify_publish
+                in_write_verify_publish = True
+                return real_write(writer_self, *args, **kwargs)
+
+            def wrapped_publish(writer_self: MetadataWriter, *args, **kwargs):
+                nonlocal in_write_verify_publish
+                try:
+                    return real_publish(writer_self, *args, **kwargs)
+                finally:
+                    in_write_verify_publish = False
+
+            def counting_source_for(writer_self: MetadataWriter, *args, **kwargs):
+                nonlocal source_for_calls
+                source_for_calls += 1
+                return real_source_for(writer_self, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "read_text", checked_read_text),
+                mock.patch.object(archive_io, "load_json_object", checked_load_json_object),
+                mock.patch.object(archive_repository, "load_json_object", checked_load_json_object),
+                mock.patch.object(MetadataWriter, "write_page_artifacts", wrapped_write),
+                mock.patch.object(MetadataWriter, "publish_generation", wrapped_publish),
+                mock.patch.object(MetadataWriter, "_source_for", counting_source_for),
+                mock.patch.object(archive_repository, "utc_now_iso", side_effect=lambda: next(timestamps)),
+            ):
+                result = course_service.capture(
+                    root,
+                    "_1_1",
+                    session=None,
+                    site_config=EXAMPLE_SITE,
+                    pages=pages,
+                    source_status={"rest": {"errors": []}},
+                )
+
+            self.assertTrue(result["published"])
+            self.assertEqual(reread_paths, [])
+            self.assertEqual(json_load_paths, [])
+            self.assertEqual(source_for_calls, len(pages))
+
+            tree = json.loads((root / "_blackboard/course-tree.json").read_text(encoding="utf-8"))
+            for node in tree["nodes"]:
+                source = json.loads((root / node["page_dir"] / "source.json").read_text(encoding="utf-8"))
+                self.assertEqual(node["captured_at"], source["captured_at"])
+
+    def test_publish_generation_reuses_last_tree_payload_and_falls_back_for_other_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = ArchiveState(root)
+            writer_a = MetadataWriter(
+                state,
+                "_1_1",
+                run_id="shared-run",
+                generation_id="gen-a",
+                site_config=EXAMPLE_SITE,
+            )
+            writer_a.write_page_artifacts(
+                [self.page("node-a", "Page A")],
+                {"status": "complete", "safe_to_replace": True},
+            )
+
+            state_b = ArchiveState(root)
+            writer_b = MetadataWriter(
+                state_b,
+                "_1_1",
+                run_id="shared-run",
+                generation_id="gen-b",
+                site_config=EXAMPLE_SITE,
+            )
+            writer_b.write_page_artifacts(
+                [self.page("node-b", "Page B")],
+                {"status": "complete", "safe_to_replace": True},
+                defer_publish=True,
+            )
+
+            with mock.patch.object(
+                state_b,
+                "load_generation_tree",
+                wraps=state_b.load_generation_tree,
+            ) as load_tree:
+                published_b = writer_b.publish_generation("gen-b")
+                self.assertEqual(published_b["generation_id"], "gen-b")
+                self.assertEqual(load_tree.call_count, 0)
+
+                published_a = writer_b.publish_generation("gen-a")
+                self.assertEqual(published_a["generation_id"], "gen-a")
+                self.assertEqual(load_tree.call_count, 1)
+                load_tree.assert_called_once_with("gen-a", expected_run_id="shared-run")
+
+            tree = json.loads((root / "_blackboard/course-tree.json").read_text(encoding="utf-8"))
+            self.assertEqual(tree["generation_id"], "gen-a")
+
+    def test_validate_detects_modified_or_deleted_page_files(self) -> None:
+        cases = [
+            ("page.md", "modify"),
+            ("page.md", "delete"),
+            ("links.json", "modify"),
+            ("links.json", "delete"),
+            ("source.json", "modify"),
+            ("source.json", "delete"),
+        ]
+        for filename, action in cases:
+            with self.subTest(filename=filename, action=action):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    result = course_service.capture(
+                        root,
+                        "_1_1",
+                        session=None,
+                        site_config=EXAMPLE_SITE,
+                        pages=[self.page("_10_1", "Week 1")],
+                        source_status={"rest": {"errors": []}},
+                    )
+                    self.assertTrue(result["published"])
+                    tree = json.loads((root / "_blackboard/course-tree.json").read_text(encoding="utf-8"))
+                    target = root / tree["nodes"][0]["page_dir"] / filename
+                    if action == "delete":
+                        target.unlink()
+                    elif filename == "page.md":
+                        target.write_text("# Week 1\n\n## Body\n\nTampered body\n", encoding="utf-8")
+                    elif filename == "links.json":
+                        target.write_text('{"attachments": "not-a-list"}\n', encoding="utf-8")
+                    elif filename == "source.json":
+                        source = json.loads(target.read_text(encoding="utf-8"))
+                        source["content_id"] = "_tampered_1"
+                        target.write_text(json.dumps(source), encoding="utf-8")
+
+                    with self.assertRaises(ArchiveIntegrityError):
+                        course_service.validate(root, site_config=EXAMPLE_SITE)
+

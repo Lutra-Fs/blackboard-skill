@@ -266,7 +266,9 @@ class MetadataWriter:
 
         for page in pages:
             text = normalize_block(page.body_text)
+            description_text = normalize_block(page.description_text)
             page_hash = sha256_text(text)
+            description_hash = sha256_text(description_text)
             if page.content_id not in self.state.old_hashes:
                 new_pages += 1
             elif self.state.old_hashes.get(page.content_id) != page_hash:
@@ -275,25 +277,34 @@ class MetadataWriter:
             content_id = safe_path_component(page.content_id, label="Blackboard content id")
             page_dir = published_root / "pages" / content_id
             staged_page_dir = staging_root / "pages" / content_id
-            source = self._source_for(page, page_hash)
+            source = self._source_for(page, page_hash, description_hash=description_hash)
             links = {
                 "attachments": [attachment.to_dict() for attachment in page.attachments],
                 "child_pages": page.child_links,
                 "external_links": page.external_links,
                 "unresolved_embedded_assets": page.unresolved_assets,
             }
+            markdown = self._page_markdown(page, text, description_text=description_text)
+            self._validate_staged_page(
+                page,
+                page_hash,
+                description_hash,
+                staged_page_dir,
+                markdown=markdown,
+                source=source,
+                links=links,
+            )
             staged_page_dir.mkdir(parents=True, exist_ok=False)
             # Staging is private and unpublished until os.replace(staging_root, published_root),
             # so direct writes avoid thousands of redundant per-file fsync() calls on APFS/iCloud.
-            (staged_page_dir / "page.md").write_text(self._page_markdown(page, text), encoding="utf-8")
+            (staged_page_dir / "page.md").write_text(markdown, encoding="utf-8")
             with (staged_page_dir / "links.json").open("w", encoding="utf-8") as handle:
                 json.dump(links, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
             with (staged_page_dir / "source.json").open("w", encoding="utf-8") as handle:
                 json.dump(source, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
-            self._validate_staged_page(page, page_hash, staged_page_dir)
-            nodes.append(self._node_for(page, page_hash, page_dir))
+            nodes.append(self._node_for(page, page_hash, page_dir, source=source, links=links))
 
         nodes.sort(key=lambda node: (node.get("breadcrumbs") or [], node.get("title") or ""))
         tree_payload = {
@@ -325,10 +336,18 @@ class MetadataWriter:
 
     def publish_generation(self, generation_id: str) -> dict[str, Any]:
         """Atomically select a complete immutable generation as the course tree."""
-        tree_payload = self.state.load_generation_tree(
-            generation_id,
-            expected_run_id=self.run_id,
-        )
+        if (
+            generation_id == self.last_generation_id
+            and self.last_tree_payload is not None
+            and self.last_tree_payload.get("generation_id") == generation_id
+            and self.last_tree_payload.get("run_id") == self.run_id
+        ):
+            tree_payload = self.last_tree_payload
+        else:
+            tree_payload = self.state.load_generation_tree(
+                generation_id,
+                expected_run_id=self.run_id,
+            )
         # This replacement is the logical course commit marker. Downloads and
         # the attachment index are additive, so readers of the previous tree
         # remain valid until this pointer changes.
@@ -349,17 +368,23 @@ class MetadataWriter:
                 continue
             shutil.rmtree(entry, ignore_errors=True)
 
-    def _validate_staged_page(self, page: Page, page_hash: str, page_dir: Path) -> None:
-        markdown = page_dir / "page.md"
-        if not markdown.is_file() or not markdown.read_text(encoding="utf-8").startswith(f"# {page.title}\n"):
-            raise ArchiveIntegrityError(f"Staged page markdown failed validation: {markdown}")
-        source = load_json_object(page_dir / "source.json", required=True)
-        links = load_json_object(page_dir / "links.json", required=True)
-        assert source is not None and links is not None
+    def _validate_staged_page(
+        self,
+        page: Page,
+        page_hash: str,
+        description_hash: str,
+        page_dir: Path,
+        *,
+        markdown: str,
+        source: dict[str, Any],
+        links: dict[str, Any],
+    ) -> None:
+        if not markdown.startswith(f"# {page.title}\n"):
+            raise ArchiveIntegrityError(f"Staged page markdown failed validation: {page_dir / 'page.md'}")
         if source.get("content_id") != page.content_id or source.get("page_text_sha256") != page_hash:
             raise ArchiveIntegrityError(f"Staged page source identity failed validation: {page_dir}")
         expected_description_hash = str(source.get("description_text_sha256") or "")
-        if expected_description_hash != sha256_text(normalize_block(page.description_text)):
+        if expected_description_hash != description_hash:
             raise ArchiveIntegrityError(f"Staged page description identity failed validation: {page_dir}")
         attachments = links.get("attachments")
         if not isinstance(attachments, list) or len(attachments) != len(page.attachments):
@@ -373,7 +398,15 @@ class MetadataWriter:
         finally:
             os.close(descriptor)
 
-    def _source_for(self, page: Page, page_hash: str) -> dict[str, Any]:
+    def _source_for(
+        self,
+        page: Page,
+        page_hash: str,
+        *,
+        description_hash: str | None = None,
+    ) -> dict[str, Any]:
+        if description_hash is None:
+            description_hash = sha256_text(normalize_block(page.description_text))
         return {
             "course_id": self.course_id,
             "site_origin": self.site.origin,
@@ -387,7 +420,7 @@ class MetadataWriter:
             "fetched_url": page.url,
             "captured_at": utc_now_iso(),
             "page_text_sha256": page_hash,
-            "description_text_sha256": sha256_text(normalize_block(page.description_text)),
+            "description_text_sha256": description_hash,
             "due_at": page.due_at,
             "attachment_count": len(page.attachments),
             "attachment_urls": [attachment.href for attachment in page.attachments if attachment.href],
@@ -396,8 +429,24 @@ class MetadataWriter:
             "unresolved_embedded_asset_count": len(page.unresolved_assets),
         }
 
-    def _node_for(self, page: Page, page_hash: str, page_dir: Path) -> dict[str, Any]:
-        source = self._source_for(page, page_hash)
+    def _node_for(
+        self,
+        page: Page,
+        page_hash: str,
+        page_dir: Path,
+        *,
+        source: dict[str, Any] | None = None,
+        links: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if source is None:
+            source = self._source_for(page, page_hash)
+        if links is None:
+            links = {
+                "attachments": [attachment.to_dict() for attachment in page.attachments],
+                "child_pages": page.child_links,
+                "external_links": page.external_links,
+                "unresolved_embedded_assets": page.unresolved_assets,
+            }
         return {
             "id": page.content_id,
             "title": page.title,
@@ -417,15 +466,10 @@ class MetadataWriter:
             "external_link_count": source["external_link_count"],
             "unresolved_embedded_asset_count": source["unresolved_embedded_asset_count"],
             "captured_at": source["captured_at"],
-            "links": {
-                "attachments": [attachment.to_dict() for attachment in page.attachments],
-                "child_pages": page.child_links,
-                "external_links": page.external_links,
-                "unresolved_embedded_assets": page.unresolved_assets,
-            },
+            "links": links,
         }
 
-    def _page_markdown(self, page: Page, text: str) -> str:
+    def _page_markdown(self, page: Page, text: str, description_text: str | None = None) -> str:
         lines = [
             f"# {page.title}",
             "",
@@ -439,7 +483,10 @@ class MetadataWriter:
             f"- Unresolved Embedded Assets: `{len(page.unresolved_assets)}`",
         ]
         if page.description_text:
-            lines.extend(["", "## Description", "", normalize_block(page.description_text)])
+            normalized_description = (
+                description_text if description_text is not None else normalize_block(page.description_text)
+            )
+            lines.extend(["", "## Description", "", normalized_description])
         lines.extend(["", "## Body", "", text or "No visible body text extracted."])
         metadata: list[str] = []
         if page.due_at:

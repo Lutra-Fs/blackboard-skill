@@ -167,7 +167,7 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
         writer = MetadataWriter(state, course_id, run_id=generation, site_config=site)
         writer.write_page_artifacts(pages, gate, defer_publish=True)
         # Verify a generation before selecting it, regardless of optional integrations.
-        verify_snapshot(state, writer.last_tree_payload)
+        verify_snapshot(state, writer.last_tree_payload, verify_page_files=False)
         if gate['safe_to_replace']:
             writer.publish_generation(generation)
         result = {'snapshot': generation, 'published': gate['safe_to_replace'], 'crawl': gate,
