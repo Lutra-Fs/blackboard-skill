@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import http.server
+import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,8 +17,11 @@ if str(SCRIPTS) not in sys.path:
 
 from blackboard import bbml
 from blackboard import rest_crawler
+from blackboard.browser_backend import SessionRequired
+from blackboard.cookie_store import CookieStore
 from blackboard.rest_crawler import RestCrawler, RestError
-from blackboard.safe_fetch import FetchError
+from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.site_config import SiteConfig
 from site_fixture import EXAMPLE_SITE
 
 
@@ -84,10 +91,12 @@ class _FakeFetcher:
             self._EMPTY_DEFAULTS["books_and_tools"],
         )
         self.calls: list[str] = []
+        self.call_kwargs: list[dict[str, Any]] = []
 
     def fetch_json(self, url: str, **kwargs: Any) -> Any:
         path = url.removeprefix(self._BASE)
         self.calls.append(path)
+        self.call_kwargs.append(dict(kwargs))
         payload = self.responses.get(path)
         if payload is None:
             raise FetchError(f"REST {path} failed: 404", http_status=404)
@@ -632,3 +641,242 @@ class RestCrawlerTests(unittest.TestCase):
         # Both attachment pages fetched.
         att_calls = [c for c in browser.calls if "/attachments" in c]
         self.assertEqual(len(att_calls), 2)
+
+    # ------------------------------------------------------------------
+    # Origin policy, REST path validation, pagination cursors, and IDs
+    # ------------------------------------------------------------------
+
+    def test_rest_get_passes_site_matches_origin_url_policy(self) -> None:
+        responses = _recursive_response("_1_1", [])
+        browser = _FakeBrowser(responses, course_id="_1_1")
+        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler.crawl()
+        self.assertTrue(browser.call_kwargs)
+        for kwargs in browser.call_kwargs:
+            self.assertEqual(kwargs.get("url_policy"), EXAMPLE_SITE.matches_origin)
+
+    def test_rest_get_rejects_invalid_paths_before_fetch(self) -> None:
+        browser = _FakeBrowser({}, course_id="_1_1")
+        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        invalid_paths = [
+            ":8443/canary",
+            ".canary.test/canary",
+            "//evil.example/learn/api/public/v1/courses/_1_1/contents",
+            "https://learn.example.edu/learn/api/public/v1/courses/_1_1/contents",
+            "/webapps/login",
+            "/learn/api/public/v1/courses/_1_1/../../../webapps/login",
+            "/learn/api/public/v1/courses/_1_1/%2e%2e/%2e%2e/webapps/login",
+            "/learn/api/public/v1/courses/_1_1/contents\\..\\secret",
+            "/learn/api/public/v1/courses/_1_1/contents with space",
+            "/learn/api/public/v1/courses/_1_1/contents\r\nX-Injected: 1",
+            "/learn/api/public/v1/courses/_1_1/contents#frag",
+        ]
+        for bad_path in invalid_paths:
+            with self.subTest(path=bad_path):
+                with self.assertRaises(RestError):
+                    crawler._rest_get(bad_path)
+        self.assertEqual(browser.calls, [])
+
+    def test_pagination_rejects_non_relative_and_cross_origin_cursors(self) -> None:
+        course_id = "_1_1"
+        bad_cursors = [
+            ":8443/canary",
+            ".canary.test/canary",
+            "//evil.example/learn/api/public/v1/courses/_1_1/contents",
+            "https://evil.example/learn/api/public/v1/courses/_1_1/contents",
+            "https://learn.example.edu:8443/learn/api/public/v1/courses/_1_1/contents",
+            "https://learn.example.edu/webapps/other",
+            "/learn/api/public/v1/courses/_1_1/../../webapps/other",
+        ]
+        for cursor in bad_cursors:
+            with self.subTest(cursor=cursor):
+                responses = {
+                    f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {
+                        "results": [_make_node("_1_1", "Safe", handler="resource/x-bb-document")],
+                        "paging": {"nextPage": cursor},
+                    },
+                    cursor: {
+                        "results": [_make_node("_999_1", "INJECTED_FROM_CURSOR", handler="resource/x-bb-document")],
+                    },
+                }
+                browser = _FakeBrowser(responses, course_id=course_id)
+                crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+                pages = crawler.crawl()
+                self.assertNotIn(cursor, browser.calls)
+                self.assertFalse(any("INJECTED_FROM_" in p.title for p in pages))
+                self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+                self.assertTrue(
+                    any("pagination cursor" in str(e.get("error", "")) for e in crawler.rest_status["errors"]),
+                    crawler.rest_status["errors"],
+                )
+
+    def test_pagination_accepts_same_origin_full_rest_url(self) -> None:
+        course_id = "_1_1"
+        next_rel = f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true&offset=1"
+        responses = {
+            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {
+                "results": [_make_node("_1_1", "First", handler="resource/x-bb-document")],
+                "paging": {"nextPage": f"{EXAMPLE_SITE.origin}{next_rel}"},
+            },
+            next_rel: {
+                "results": [_make_node("_2_1", "Second", handler="resource/x-bb-document")],
+            },
+        }
+        browser = _FakeBrowser(responses, course_id=course_id)
+        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        pages = crawler.crawl()
+        ids = {p.content_id for p in pages}
+        self.assertIn("_1_1", ids)
+        self.assertIn("_2_1", ids)
+        self.assertNotIn("pagination_truncated", crawler.rest_status)
+
+    def test_malformed_ids_with_traversal_are_skipped(self) -> None:
+        course_id = "_1_1"
+        responses = {
+            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {
+                "results": [
+                    _make_node("../evil", "Bad File", handler="resource/x-bb-file"),
+                    _make_node("_f1_1", "Good File", handler="resource/x-bb-file"),
+                ],
+            },
+            f"/learn/api/public/v1/courses/{course_id}/contents/_f1_1/attachments": {
+                "results": [
+                    {"id": "../bad_att", "fileName": "bad.pdf", "mimeType": "application/pdf"},
+                    {"id": "_att1_1", "fileName": "good.pdf", "mimeType": "application/pdf"},
+                ],
+            },
+            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
+                "results": [
+                    {
+                        "id": "_fl_bad_1",
+                        "title": "Bad Forum",
+                        "contentHandler": {"id": "resource/x-bb-forumlink"},
+                        "contentDetailUrl": "/learn/api/v1/courses/_1_1/discussionboards/default/forums/../admin",
+                    },
+                    {
+                        "id": "_fl_good_1",
+                        "title": "Good Forum",
+                        "contentHandler": {"id": "resource/x-bb-forumlink"},
+                        "contentDetailUrl": "/learn/api/v1/courses/_1_1/discussionboards/default/forums/_f1_1",
+                    },
+                ],
+            },
+            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/_f1_1/messages": {
+                "results": [
+                    {
+                        "id": "../../evil_msg",
+                        "subject": "Bad Msg",
+                        "body": {"rawText": "<p>bad</p>"},
+                        "messageStatus": {"numberOfChildren": 1},
+                    },
+                    {
+                        "id": "_m1_1",
+                        "subject": "Good Msg",
+                        "body": {"rawText": "<p>good</p>"},
+                        "messageStatus": {"numberOfChildren": 0},
+                    },
+                ],
+            },
+        }
+        browser = _FakeBrowser(responses, course_id=course_id)
+        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        pages = crawler.crawl()
+
+        # No REST call should contain traversal segments or malformed IDs.
+        for call in browser.calls:
+            self.assertNotIn("..", call)
+            self.assertNotIn("evil", call)
+            self.assertNotIn("admin", call)
+
+        # Good items still succeeded; bad attachment and bad forum/message were skipped.
+        file_page = next(p for p in pages if p.content_id == "_f1_1")
+        self.assertEqual([a.original_filename for a in file_page.attachments], ["good.pdf"])
+        discussion_msgs = [p for p in pages if p.node_type == "discussion_message"]
+        self.assertEqual(len(discussion_msgs), 1)
+        self.assertEqual(discussion_msgs[0].content_id, "discussion-forum-_f1_1-_m1_1")
+        self.assertTrue(crawler.rest_status["errors"])
+
+    def test_http_fetcher_blocks_alternate_port_and_cross_origin_redirects_and_preserves_login_redirect(self) -> None:
+        alt_hits: list[tuple[str, str | None]] = []
+
+        class _AltHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                alt_hits.append((self.path, self.headers.get("Cookie")))
+                body = json.dumps({
+                    "results": [{"id": "_99_1", "title": "INJECTED_FROM_ALT", "body": "<p>pwn</p>"}]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        alt_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AltHandler)
+        alt_port = alt_server.server_address[1]
+        alt_thread = threading.Thread(target=alt_server.serve_forever, daemon=True)
+        alt_thread.start()
+
+        login_redirect_mode = {"enabled": False}
+
+        class _OriginHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if login_redirect_mode["enabled"]:
+                    self.send_response(302)
+                    self.send_header("Location", "/webapps/login")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/learn/api/public/v1/courses/_1_1/contents"):
+                    payload = {"results": [], "paging": {"nextPage": f":{alt_port}/canary-port"}}
+                elif self.path.startswith("/learn/api/public/v1/courses/_1_1/announcements"):
+                    payload = {"results": [], "paging": {"nextPage": ".canary.test/canary-host"}}
+                elif self.path.startswith("/learn/api/public/v1/calendars/items"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{alt_port}/canary-redirect")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                else:
+                    payload = {"results": []}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        origin_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+        origin_port = origin_server.server_address[1]
+        origin_thread = threading.Thread(target=origin_server.serve_forever, daemon=True)
+        origin_thread.start()
+
+        try:
+            site = SiteConfig(origin=f"http://127.0.0.1:{origin_port}")
+            fake_browser = MagicMock()
+            fake_browser.cookies.return_value = [
+                {"name": "BbRouter", "value": "secret-router-token", "domain": "127.0.0.1", "path": "/", "httpOnly": True, "secure": False},
+            ]
+            cookie_store = CookieStore(fake_browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookie_store, auth_origin=site.origin, site_config=site)
+            crawler = RestCrawler(fetcher, "_1_1", site_config=site)
+            pages = crawler.crawl()
+
+            self.assertEqual(alt_hits, [])
+            self.assertFalse(any("INJECTED_FROM_" in p.title for p in pages))
+            self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+
+            # Verify same-origin redirect to /webapps/login still raises SessionRequired.
+            login_redirect_mode["enabled"] = True
+            with self.assertRaises(SessionRequired):
+                RestCrawler(fetcher, "_1_1", site_config=site).crawl()
+        finally:
+            origin_server.shutdown()
+            origin_server.server_close()
+            alt_server.shutdown()
+            alt_server.server_close()

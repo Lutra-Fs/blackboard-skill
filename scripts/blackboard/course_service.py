@@ -167,7 +167,7 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
         writer = MetadataWriter(state, course_id, run_id=generation, site_config=site)
         writer.write_page_artifacts(pages, gate, defer_publish=True)
         # Verify a generation before selecting it, regardless of optional integrations.
-        verify_snapshot(state, writer.last_tree_payload)
+        verify_snapshot(state, writer.last_tree_payload, verify_page_files=False)
         if gate['safe_to_replace']:
             writer.publish_generation(generation)
         result = {'snapshot': generation, 'published': gate['safe_to_replace'], 'crawl': gate,
@@ -535,7 +535,13 @@ def _prefetch_probes(db, ctx, work, registry):
         return {}
     # Initialise the session (and browser cookie read) once on the main thread
     # before fanning out pure HTTP probes across worker threads.
-    ctx.session_factory()
+    session = ctx.session_factory()
+    cookies = getattr(session, 'cookies', None)
+    if cookies is not None and callable(getattr(cookies, 'cookie_header', None)):
+        try:
+            cookies.cookie_header()
+        except _acquisition_errors():
+            return {}
     from concurrent.futures import ThreadPoolExecutor
 
     def _run_probe(item: tuple[str, Callable[[], Any]]) -> tuple[str, str, Any]:

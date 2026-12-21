@@ -609,6 +609,88 @@ class AcquisitionTransactionTests(unittest.TestCase):
             self.assertFalse(empty_orphan.exists())
             self.assertTrue(unknown.exists())
 
+    def test_acquisition_performs_two_state_writes_per_download(self):
+        self.capture()
+        real_write = resource_store.atomic_write_json
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            with patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock:
+                with db.acquisition(key, 'snap') as acq:
+                    (acq.stage / 'reading.pdf').write_bytes(PDF)
+                    acq.result = {'status': 'downloaded'}
+                self.assertEqual(write_mock.call_count, 2)
+                # Clean recover on settled state skips unnecessary state.json writes.
+                self.assertEqual(db.recover(), [])
+                self.assertEqual(write_mock.call_count, 2)
+
+    def test_incremental_check_stays_linear_across_100_resources(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/file-{i}.pdf', save=False)
+                for i in range(100)
+            ]
+            db.flush()
+            with patch.object(db, '_check_resource', wraps=db._check_resource) as check_res:
+                for i, key in enumerate(keys):
+                    with db.acquisition(key, 'snap') as acq:
+                        (acq.stage / f'file-{i:03d}.pdf').write_bytes(PDF)
+                        acq.result = {'status': 'downloaded'}
+            # Each acquisition does 2 saves (prepare + publish), validating only the 1 dirty key each time.
+            self.assertEqual(check_res.call_count, 200)
+            # Full check() still validates all 100 resources (plus the captured one).
+            with patch.object(db, '_check_resource', wraps=db._check_resource) as full_check_res:
+                db.check()
+            self.assertEqual(full_check_res.call_count, len(db.registered_resources()))
+
+    def test_corrupted_resource_in_state_is_rejected_on_load(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            with db.acquisition(key, 'snap') as acq:
+                (acq.stage / 'reading.pdf').write_bytes(PDF)
+                acq.result = {'status': 'downloaded'}
+        state_path = self.root / '_blackboard/state.json'
+        corrupted = json.loads(state_path.read_text())
+        corrupted['resources'][key]['files'][0]['sha256'] = 'not-a-valid-sha256'
+        state_path.write_text(json.dumps(corrupted))
+        with self.assertRaises(ArchiveIntegrityError):
+            Store(self.root, create=True)
+
+    def test_unexpected_exception_before_prepare_persists_running_attempt_for_recover(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            with self.assertRaises(RuntimeError):
+                with db.acquisition(key, 'snap') as acq:
+                    (acq.stage / 'partial.pdf').write_bytes(PDF)
+                    raise RuntimeError('unexpected crash before prepare')
+        # A fresh Store instance sees the persisted running attempt and settles it.
+        with Store(self.root, create=True) as fresh:
+            self.assertEqual(fresh.pending_ids(), [key])
+            self.assertEqual(fresh.recover(), [])
+            self.assertEqual(fresh.pending_ids(), [])
+            self.assertEqual(fresh.failure(key)['status'], 'interrupted')
+
+    def test_save_rollback_rebuilds_indexes_consistently(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            key = db.asset('attachments', URL)
+            attempt = db.start(key, 'snap')
+            source = self.root / 'stage.pdf'
+            source.write_bytes(PDF)
+            db.prepare(attempt, [(source, Path('a.pdf'))])
+            with patch('blackboard.resource_store.atomic_write_json', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    db.publish(attempt)
+            # In-memory indexes must reflect disk state (attempt still prepared, file not registered).
+            self.assertEqual(db.attempt(attempt)[1]['status'], 'prepared')
+            self.assertNotIn('a.pdf', db._files_by_path)
+            # Retry publish succeeds with rebuilt indexes.
+            db.publish(attempt)
+            self.assertEqual(db.attempt(attempt)[1]['status'], 'complete')
+            self.assertIn('a.pdf', db._files_by_path)
+
 
 class ResourceDecisionOfflineTests(unittest.TestCase):
     setUp = CourseTests.setUp

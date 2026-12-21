@@ -204,8 +204,159 @@ class FetchJsonTests(unittest.TestCase):
         self.assertEqual(result, {"id": "_1_1"})
         request = fetcher._opener.open.call_args[0][0]
         self.assertEqual(request.get_header("Cookie"), "BbRouter=xyz")
-        # Accept: application/json is always set for fetch_json.
+        # Accept: application/json and Accept-Encoding: gzip are set by default.
         self.assertEqual(request.get_header("Accept"), "application/json")
+        self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+
+    def test_fetch_json_allows_caller_to_override_accept_encoding(self) -> None:
+        for header_name in ("Accept-Encoding", "accept-encoding"):
+            with self.subTest(header_name=header_name):
+                resp = _FakeResponse(body=b'{"ok": true}', url="https://learn.example.edu/api")
+                fetcher = _fetcher_with_response(resp)
+                result = fetcher.fetch_json(
+                    "https://learn.example.edu/api",
+                    headers={header_name: "identity"},
+                )
+                self.assertEqual(result, {"ok": True})
+                request = fetcher._opener.open.call_args[0][0]
+                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+
+    def test_fetch_json_decodes_gzip_response(self) -> None:
+        payload = {"results": [{"id": f"_{i}_1", "title": f"Item {i}"} for i in range(50)]}
+        compressed = gzip.compress(b'{"results": [' + b",".join(
+            f'{{"id": "_{i}_1", "title": "Item {i}"}}'.encode() for i in range(50)
+        ) + b"]}")
+        for encoding in ("gzip", "GZIP", " gzip "):
+            with self.subTest(encoding=encoding):
+                resp = _FakeResponse(
+                    body=compressed,
+                    status=200,
+                    url="https://learn.example.edu/api",
+                    headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
+                )
+                fetcher = _fetcher_with_response(resp)
+                result = fetcher.fetch_json("https://learn.example.edu/api")
+                self.assertEqual(result, payload)
+
+    def test_fetch_json_decodes_plain_identity_responses(self) -> None:
+        for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
+            with self.subTest(headers=headers):
+                resp = _FakeResponse(
+                    body=b'{"plain": 1}',
+                    status=200,
+                    url="https://learn.example.edu/api",
+                    headers=headers,
+                )
+                fetcher = _fetcher_with_response(resp)
+                self.assertEqual(fetcher.fetch_json("https://learn.example.edu/api"), {"plain": 1})
+
+    def test_fetch_json_rejects_oversized_gzip_payload(self) -> None:
+        """A small gzip zip bomb that expands past max_bytes must abort with FetchError."""
+        bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
+        bomb_gz = gzip.compress(bomb_raw)
+        self.assertLess(len(bomb_gz), 512)
+        resp = _FakeResponse(
+            body=bomb_gz,
+            status=200,
+            url="https://learn.example.edu/api",
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher = HttpFetcher(max_bytes=512)
+        fetcher._opener = MagicMock()
+        fetcher._opener.open.return_value = resp
+        with self.assertRaises(FetchError) as ctx:
+            fetcher.fetch_json("https://learn.example.edu/api")
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertIn("size limit", str(ctx.exception))
+
+    def test_fetch_json_rejects_truncated_gzip_stream(self) -> None:
+        compressed = gzip.compress(b'{"id": "_1_1", "title": "Complete"}')
+        truncated = compressed[:-10]
+        resp = _FakeResponse(
+            body=truncated,
+            status=200,
+            url="https://learn.example.edu/api",
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher = _fetcher_with_response(resp)
+        with self.assertRaises(FetchError) as ctx:
+            fetcher.fetch_json("https://learn.example.edu/api")
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertIn("Incomplete gzip", str(ctx.exception))
+
+    def test_fetch_json_rejects_corrupt_gzip_bytes(self) -> None:
+        resp = _FakeResponse(
+            body=b"\x1f\x8b\x08\x00corrupt-gzip-payload",
+            status=200,
+            url="https://learn.example.edu/api",
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher = _fetcher_with_response(resp)
+        with self.assertRaises(FetchError) as ctx:
+            fetcher.fetch_json("https://learn.example.edu/api")
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertIn("Invalid gzip", str(ctx.exception))
+
+    def test_fetch_json_rejects_unsupported_content_encoding(self) -> None:
+        for encoding in ("br", "deflate", "zstd"):
+            with self.subTest(encoding=encoding):
+                resp = _FakeResponse(
+                    body=b'{"id": "_1_1"}',
+                    status=200,
+                    url="https://learn.example.edu/api",
+                    headers={"Content-Encoding": encoding},
+                )
+                fetcher = _fetcher_with_response(resp)
+                with self.assertRaises(FetchError) as ctx:
+                    fetcher.fetch_json("https://learn.example.edu/api")
+                self.assertEqual(ctx.exception.http_status, 200)
+                self.assertIn("Unsupported Content-Encoding", str(ctx.exception))
+
+    def test_fetch_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
+        import http.server
+        import json
+        import threading
+
+        raw = json.dumps({"results": [{"id": i} for i in range(20)]}).encode("utf-8")
+        gz = gzip.compress(raw)
+        seen_headers: list[str] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                ae = self.headers.get("Accept-Encoding", "")
+                seen_headers.append(ae)
+                body = gz if "gzip" in ae.lower() else raw
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if "gzip" in ae.lower():
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{port}"
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            url = f"{origin}/learn/api/public/v1/courses/_1_1/contents"
+            first = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
+            second = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
+            self.assertEqual(len(first["results"]), 20)
+            self.assertEqual(first, second)
+            self.assertEqual(seen_headers, ["gzip", "gzip"])
+            self.assertEqual(sum(len(v) for v in fetcher._pool._idle.values()), 1)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
 
 
 class CrossOriginCookieIsolationTests(unittest.TestCase):
