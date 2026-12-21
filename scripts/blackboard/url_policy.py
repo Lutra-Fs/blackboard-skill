@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from urllib.parse import urlparse
 
 from .site_config import SiteConfig
@@ -28,11 +29,62 @@ def require_blackboard_id(value: str, *, label: str = "Blackboard id") -> str:
     return value
 
 
+def is_public_ip_address(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when *value* is a globally routable public IP address."""
+    if isinstance(value, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        address = value
+    else:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            return False
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif address.sixtofour is not None:
+            if not is_public_ip_address(address.sixtofour):
+                return False
+        elif address.teredo is not None:
+            server, client = address.teredo
+            if not (is_public_ip_address(server) and is_public_ip_address(client)):
+                return False
+    if (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_private
+        or address.is_reserved
+        or address.is_unspecified
+        or address.is_multicast
+        or not address.is_global
+    ):
+        return False
+    return True
+
+
+def _is_noncanonical_ip_literal(host: str) -> bool:
+    """Return True if *host* is a shorthand, decimal, hex, or octal IPv4 literal."""
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        pass
+    last_label = host.rsplit(".", 1)[-1]
+    return bool(re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", last_label))
+
+
 def _safe_https_host(url: str) -> str | None:
     try:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower().rstrip(".")
-        if parsed.scheme.lower() != "https" or not host or parsed.username or parsed.password:
+        port = parsed.port
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or any(c.isspace() for c in host)
+            or parsed.username
+            or parsed.password
+            or (port is not None and not (0 < port <= 65535))
+        ):
             return None
         if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
             return None
@@ -40,13 +92,9 @@ def _safe_https_host(url: str) -> str | None:
             address = ipaddress.ip_address(host)
         except ValueError:
             address = None
-        if address is not None and (
-            address.is_loopback
-            or address.is_link_local
-            or address.is_private
-            or address.is_reserved
-            or address.is_unspecified
-        ):
+        if address is not None:
+            return host if is_public_ip_address(address) else None
+        if _is_noncanonical_ip_literal(host):
             return None
         return host
     except ValueError:

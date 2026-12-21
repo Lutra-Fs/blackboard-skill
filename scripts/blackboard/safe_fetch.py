@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import threading
 import zlib
@@ -15,7 +16,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
-from .url_policy import is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
+from .url_policy import (
+    is_public_ip_address,
+    is_safe_public_https_url,
+    is_trusted_attachment_source_url,
+    is_valid_http_url,
+)
 from .browser_backend import SessionRequired
 
 
@@ -30,11 +36,16 @@ def _at_origin(url: str, origin: str | None) -> bool:
         return False
 
 
-def _allowed_target(url, policy, auth_origin, site):
-    selected = is_valid_http_url(url) and (
+def _is_selected_target(url: str, auth_origin: str | None, site: Any) -> bool:
+    return is_valid_http_url(url) and (
         _at_origin(url, auth_origin) or bool(site and (
             any(site.matches_origin(url, origin) for origin in site.cookie_origins())
-            or is_trusted_attachment_source_url(url, site_config=site))))
+            or is_trusted_attachment_source_url(url, site_config=site)))
+    )
+
+
+def _allowed_target(url, policy, auth_origin, site):
+    selected = _is_selected_target(url, auth_origin, site)
     if not (is_safe_public_https_url(url) or selected):
         return False
     return policy(url) or (selected and policy is is_safe_public_https_url)
@@ -158,6 +169,18 @@ class _LimitedRedirectHandler(HTTPRedirectHandler):
             raise SessionRequired('Blackboard redirected a protected request to sign-in')
         if not _allowed_target(newurl, self.policy, self.auth_origin, self.site):
             raise FetchError("Redirect target rejected before dispatch")
+        if not _is_selected_target(newurl, self.auth_origin, self.site):
+            parsed = urlsplit(newurl)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            try:
+                _resolve_public_addrs(host, port)
+            except FetchError as exc:
+                # Preserve offline unit tests that use synthetic unresolvable
+                # hostnames; any resolved non-public IP or empty answer still
+                # fails closed immediately.
+                if not isinstance(exc.__cause__, socket.gaierror):
+                    raise FetchError("Redirect target rejected before dispatch") from exc
         request = super().redirect_request(req, fp, code, msg, headers, newurl)
         if request is not None:
             request.remove_header("Cookie")
@@ -181,6 +204,135 @@ _STALE_CONN_ERRORS = (
     ConnectionResetError,
 )
 
+_PinnedAddr = tuple[int, int, int, tuple[Any, ...]]
+_PoolKey = tuple[str, str, int, str | None]
+
+
+def _resolve_public_addrs(host: str, port: int) -> tuple[_PinnedAddr, ...]:
+    """Resolve *host* once and require every returned IP to be globally public."""
+    if not host:
+        raise FetchError("Target host is empty")
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FetchError("Target host could not be resolved") from exc
+    if not infos:
+        raise FetchError("Target host resolved to no addresses")
+    validated: list[_PinnedAddr] = []
+    seen: set[tuple[int, tuple[Any, ...]]] = set()
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        if not sockaddr:
+            raise FetchError("Target host resolved to an invalid address")
+        ip_str = str(sockaddr[0])
+        if not is_public_ip_address(ip_str):
+            raise FetchError("Target host resolved to a non-public IP address")
+        dedup_key = (af, sockaddr)
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            validated.append((af, socktype, proto, sockaddr))
+    if not validated:
+        raise FetchError("Target host resolved to no addresses")
+    return tuple(validated)
+
+
+def _connect_pinned_addrs(
+    pinned_addrs: tuple[_PinnedAddr, ...],
+    *,
+    timeout: float | None,
+    source_address: tuple[str, int] | None = None,
+) -> tuple[socket.socket, str]:
+    """Dial one of the already-validated socket addresses without re-resolving DNS."""
+    last_exc: OSError | None = None
+    for af, socktype, proto, sockaddr in pinned_addrs:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock, str(sockaddr[0])
+        except OSError as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_exc is not None:
+        raise last_exc
+    raise OSError("No validated addresses available to connect")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials pre-validated IP addresses while keeping Host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_addrs: tuple[_PinnedAddr, ...],
+        timeout: float = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, source_address=source_address)
+        self._pinned_addrs = pinned_addrs
+        self.pinned_ip: str = str(pinned_addrs[0][3][0])
+
+    def connect(self) -> None:
+        sock, connected_ip = _connect_pinned_addrs(
+            self._pinned_addrs,
+            timeout=self.timeout,
+            source_address=self.source_address,
+        )
+        self.sock = sock
+        self.pinned_ip = connected_ip
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials pre-validated IPs while preserving SNI and Host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_addrs: tuple[_PinnedAddr, ...],
+        timeout: float = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, source_address=source_address, context=context)
+        self._pinned_addrs = pinned_addrs
+        self.pinned_ip: str = str(pinned_addrs[0][3][0])
+
+    def connect(self) -> None:
+        sock, connected_ip = _connect_pinned_addrs(
+            self._pinned_addrs,
+            timeout=self.timeout,
+            source_address=self.source_address,
+        )
+        self.sock = sock
+        self.pinned_ip = connected_ip
+        if self._tunnel_host:
+            server_hostname = self._tunnel_host
+            self._tunnel()
+        else:
+            server_hostname = self.host
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        except BaseException:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            raise
+
 
 class _ConnectionPool:
     """Thread-safe per-origin HTTP/1.1 Keep-Alive connection pool."""
@@ -188,7 +340,7 @@ class _ConnectionPool:
     def __init__(self, *, max_per_host: int = 8) -> None:
         self._max_per_host = max_per_host
         self._lock = threading.Lock()
-        self._idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+        self._idle: dict[_PoolKey, list[http.client.HTTPConnection]] = {}
         self._ssl_context: ssl.SSLContext | None = None
 
     def _get_ssl_context(self) -> ssl.SSLContext:
@@ -198,8 +350,17 @@ class _ConnectionPool:
                     self._ssl_context = ssl.create_default_context()
         return self._ssl_context
 
-    def checkout(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
-        key = (scheme, host, port)
+    def checkout(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+        *,
+        pinned_addrs: tuple[_PinnedAddr, ...] | None = None,
+        pinned_ip: str | None = None,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key: _PoolKey = (scheme, host, port, pinned_ip)
         with self._lock:
             bucket = self._idle.get(key)
             if bucket:
@@ -210,16 +371,41 @@ class _ConnectionPool:
                         conn.sock.settimeout(timeout)
                     except OSError:
                         conn.close()
-                        return self._new_connection(scheme, host, port, timeout), False
+                        return self._new_connection(
+                            scheme, host, port, timeout, pinned_addrs=pinned_addrs,
+                        ), False
                 return conn, True
-        return self._new_connection(scheme, host, port, timeout), False
+        return self._new_connection(scheme, host, port, timeout, pinned_addrs=pinned_addrs), False
 
-    def _new_connection(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    def _new_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+        *,
+        pinned_addrs: tuple[_PinnedAddr, ...] | None = None,
+    ) -> http.client.HTTPConnection:
+        if pinned_addrs is not None:
+            if scheme == "https":
+                return _PinnedHTTPSConnection(
+                    host,
+                    port,
+                    pinned_addrs=pinned_addrs,
+                    timeout=timeout,
+                    context=self._get_ssl_context(),
+                )
+            return _PinnedHTTPConnection(
+                host,
+                port,
+                pinned_addrs=pinned_addrs,
+                timeout=timeout,
+            )
         if scheme == "https":
             return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._get_ssl_context())
         return http.client.HTTPConnection(host, port, timeout=timeout)
 
-    def checkin(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+    def checkin(self, key: _PoolKey, conn: http.client.HTTPConnection) -> None:
         with self._lock:
             bucket = self._idle.setdefault(key, [])
             if len(bucket) < self._max_per_host:
@@ -247,7 +433,7 @@ class _PooledResponse:
         resp: http.client.HTTPResponse,
         conn: http.client.HTTPConnection,
         pool: _ConnectionPool,
-        key: tuple[str, str, int],
+        key: _PoolKey,
         url: str,
     ) -> None:
         self._resp = resp
@@ -360,11 +546,24 @@ class HttpFetcher:
         for _ in range(max_hops + 1):
             parsed = urlsplit(url)
             scheme = parsed.scheme.lower()
-            host = parsed.hostname or ""
+            host = (parsed.hostname or "").lower().rstrip(".")
             port = parsed.port or (443 if scheme == "https" else 80)
             target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-            key = (scheme, host, port)
-            conn, reused = self._pool.checkout(scheme, host, port, timeout)
+            if _is_selected_target(url, self.auth_origin, self.site):
+                pinned_addrs: tuple[_PinnedAddr, ...] | None = None
+                pinned_ip: str | None = None
+            else:
+                pinned_addrs = _resolve_public_addrs(host, port)
+                pinned_ip = str(pinned_addrs[0][3][0])
+            key: _PoolKey = (scheme, host, port, pinned_ip)
+            conn, reused = self._pool.checkout(
+                scheme,
+                host,
+                port,
+                timeout,
+                pinned_addrs=pinned_addrs,
+                pinned_ip=pinned_ip,
+            )
             try:
                 conn.request(method, target, headers=headers)
                 resp = conn.getresponse()
@@ -372,7 +571,14 @@ class HttpFetcher:
                 conn.close()
                 if not reused:
                     raise
-                conn, _ = self._pool.checkout(scheme, host, port, timeout)
+                conn, _ = self._pool.checkout(
+                    scheme,
+                    host,
+                    port,
+                    timeout,
+                    pinned_addrs=pinned_addrs,
+                    pinned_ip=pinned_ip,
+                )
                 try:
                     conn.request(method, target, headers=headers)
                     resp = conn.getresponse()

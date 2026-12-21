@@ -373,5 +373,329 @@ class CrossOriginCookieIsolationTests(unittest.TestCase):
         self.assertEqual(new_req.get_header("Cookie"), "session=abc")
 
 
+class _CountingTcpListener:
+    """Minimal 127.0.0.1 TCP listener that counts accepted connections."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(5)
+        self._sock.settimeout(0.1)
+        self.port: int = self._sock.getsockname()[1]
+        self.connections: int = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+class SsrfAndIpPinningTests(unittest.TestCase):
+    def test_url_policy_rejects_noncanonical_and_nonpublic_ip_literals(self) -> None:
+        from blackboard.external_documents import is_external_document_url
+        from blackboard.url_policy import is_public_ip_address, is_safe_public_https_url
+        from site_fixture import EXAMPLE_SITE
+
+        blocked_urls = [
+            "https://127.1/canary.pdf",
+            "https://2130706433/canary.pdf",
+            "https://0x7f000001/canary.pdf",
+            "https://0177.0.0.1/canary.pdf",
+            "https://127.0.1/canary.pdf",
+            "https://0x7f.0.0.1/canary.pdf",
+            "https://[::ffff:127.0.0.1]/canary.pdf",
+            "https://[::ffff:10.0.0.1]/canary.pdf",
+            "https://[::ffff:169.254.169.254]/canary.pdf",
+            "https://224.0.0.1/canary.pdf",
+            "https://[ff02::1]/canary.pdf",
+            "https://[ff0e::1]/canary.pdf",
+            "https://100.64.0.1/canary.pdf",
+            "https://0.0.0.0/canary.pdf",
+            "https://[::]/canary.pdf",
+            "https://169.254.169.254/canary.pdf",
+        ]
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_public_https_url(url))
+                self.assertFalse(is_external_document_url(url, site_config=EXAMPLE_SITE))
+
+        allowed_urls = [
+            "https://93.184.216.34/doc.pdf",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/doc.pdf",
+            "https://example.com/doc.pdf",
+        ]
+        for url in allowed_urls:
+            with self.subTest(url=url):
+                self.assertTrue(is_safe_public_https_url(url))
+
+        self.assertTrue(is_public_ip_address("93.184.216.34"))
+        self.assertTrue(is_public_ip_address("2606:2800:220:1:248:1893:25c8:1946"))
+        self.assertFalse(is_public_ip_address("::ffff:127.0.0.1"))
+        self.assertFalse(is_public_ip_address("224.0.0.1"))
+        self.assertFalse(is_public_ip_address("100.64.0.1"))
+
+    def test_shorthand_ipv4_and_nonpublic_dns_never_open_socket(self) -> None:
+        import socket
+        from unittest.mock import patch
+        from blackboard import external_documents as ed
+        from blackboard import runtime
+
+        listener = _CountingTcpListener()
+        fetcher = HttpFetcher()
+        try:
+            shorthand_urls = [
+                f"https://127.1:{listener.port}/canary.pdf",
+                f"https://2130706433:{listener.port}/canary.pdf",
+                f"https://0x7f000001:{listener.port}/canary.pdf",
+                f"https://0177.0.0.1:{listener.port}/canary.pdf",
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                for idx, url in enumerate(shorthand_urls):
+                    with self.subTest(url=url):
+                        with self.assertRaises(FetchError):
+                            fetcher.download(url, out_dir / f"s{idx}.pdf")
+                        with self.assertRaises(FetchError):
+                            fetcher.fetch_json(url)
+                        self.assertIsNone(fetcher.probe(url))
+                        doc = ed.ExternalDoc(url, course_root=out_dir, normalized_bucket="10_Week_01")
+                        res = ed.download_document(doc, runner=runtime.CommandRunner())
+                        self.assertEqual(res["status"], "failed")
+
+                non_public_ips = [
+                    (socket.AF_INET, ("127.0.0.1", listener.port)),
+                    (socket.AF_INET6, ("::1", listener.port, 0, 0)),
+                    (socket.AF_INET, ("169.254.169.254", listener.port)),
+                    (socket.AF_INET, ("10.0.0.1", listener.port)),
+                    (socket.AF_INET, ("172.16.0.1", listener.port)),
+                    (socket.AF_INET, ("192.168.1.1", listener.port)),
+                    (socket.AF_INET6, ("::ffff:127.0.0.1", listener.port, 0, 0)),
+                    (socket.AF_INET, ("224.0.0.1", listener.port)),
+                ]
+                alias_url = f"https://loopback-alias.example:{listener.port}/canary.pdf"
+                for idx, (family, sockaddr) in enumerate(non_public_ips):
+                    with self.subTest(ip=sockaddr[0]):
+                        fake_info = [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+                        with patch("socket.getaddrinfo", return_value=fake_info):
+                            with self.assertRaises(FetchError):
+                                fetcher.download(alias_url, out_dir / f"alias{idx}.pdf")
+                            with self.assertRaises(FetchError):
+                                fetcher.fetch_json(alias_url)
+                            self.assertIsNone(fetcher.probe(alias_url))
+                            doc = ed.ExternalDoc(alias_url, course_root=out_dir, normalized_bucket="10_Week_01")
+                            res = ed.download_document(doc, runner=runtime.CommandRunner())
+                            self.assertEqual(res["status"], "failed")
+
+                # Mixed public + private DNS response must also be rejected.
+                mixed = [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", listener.port)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", listener.port)),
+                ]
+                with patch("socket.getaddrinfo", return_value=mixed):
+                    with self.assertRaises(FetchError):
+                        fetcher.download(alias_url, out_dir / "mixed.pdf")
+
+                # Empty DNS response must be rejected.
+                with patch("socket.getaddrinfo", return_value=[]):
+                    with self.assertRaises(FetchError):
+                        fetcher.download(alias_url, out_dir / "empty.pdf")
+
+            self.assertEqual(listener.connections, 0)
+        finally:
+            fetcher.close()
+            listener.close()
+
+    def test_redirects_to_shorthand_or_loopback_dns_are_rejected_before_connect(self) -> None:
+        import http.server
+        import socket
+        import threading
+        from unittest.mock import patch
+        from urllib.request import Request
+
+        sink = _CountingTcpListener()
+        redirect_status = [302]
+        redirect_location = [f"https://loopback-alias.example:{sink.port}/canary.pdf"]
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.send_response(redirect_status[0])
+                self.send_header("Location", redirect_location[0])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "out.pdf"
+                for code in (301, 302, 307, 308):
+                    redirect_status[0] = code
+                    # Redirect to shorthand IPv4 literal
+                    redirect_location[0] = f"https://127.1:{sink.port}/canary.pdf"
+                    with self.subTest(code=code, kind="shorthand"):
+                        with self.assertRaises(FetchError):
+                            fetcher.download(f"{origin}/go", dest)
+                    # Redirect to hostname resolving to loopback
+                    redirect_location[0] = f"https://loopback-alias.example:{sink.port}/canary.pdf"
+                    fake_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", sink.port))]
+                    with self.subTest(code=code, kind="dns-loopback"):
+                        with patch("socket.getaddrinfo", return_value=fake_loopback):
+                            with self.assertRaises(FetchError):
+                                fetcher.download(f"{origin}/go", dest)
+                            with self.assertRaises(FetchError):
+                                fetcher.fetch_json(f"{origin}/go")
+                            self.assertIsNone(fetcher.probe(f"{origin}/go"))
+
+                # _LimitedRedirectHandler must also reject DNS-resolved non-public IPs.
+                handler = _LimitedRedirectHandler(auth_origin=origin)
+                req = Request(f"{origin}/go")
+                fake_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+                with patch("socket.getaddrinfo", return_value=fake_loopback):
+                    with self.assertRaises(FetchError):
+                        handler.redirect_request(req, None, 302, "Found", {}, "https://loopback-alias.example/canary.pdf")
+
+            self.assertEqual(sink.connections, 0)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+            sink.close()
+
+    def test_dns_rebinding_pins_validated_ip_and_preserves_sni_and_host(self) -> None:
+        import io
+        import socket
+        from unittest.mock import patch
+
+        raw_http_response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 11\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+            b'{"ok":true}'
+        )
+        connected_addrs: list[tuple] = []
+        sent_payloads: list[bytes] = []
+        wrapped_sni: list[str | None] = []
+
+        class _FakeSocket:
+            def __init__(self, af: int, socktype: int, proto: int) -> None:
+                self.af = af
+                self.socktype = socktype
+                self.proto = proto
+                self.closed = False
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+            def connect(self, sockaddr: tuple) -> None:
+                connected_addrs.append(sockaddr)
+
+            def sendall(self, data: bytes) -> None:
+                sent_payloads.append(bytes(data))
+
+            def makefile(self, mode: str = "rb", *args, **kwargs):
+                return io.BytesIO(raw_http_response)
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_ssl_ctx = MagicMock()
+
+        def _wrap_socket(sock, *, server_hostname=None):
+            wrapped_sni.append(server_hostname)
+            return sock
+
+        fake_ssl_ctx.wrap_socket.side_effect = _wrap_socket
+
+        # First lookup returns a public IP; second lookup rebinds to loopback.
+        dns_answers = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+        ]
+
+        fetcher = HttpFetcher()
+        fetcher._pool._ssl_context = fake_ssl_ctx
+        try:
+            with patch("socket.getaddrinfo", side_effect=dns_answers) as mock_gai, \
+                    patch("socket.socket", side_effect=_FakeSocket):
+                result = fetcher.fetch_json("https://rebind.example/api/data")
+                self.assertEqual(result, {"ok": True})
+                # Exactly one getaddrinfo call for the first request: connect()
+                # dialed the pinned IP directly without re-resolving DNS.
+                self.assertEqual(mock_gai.call_count, 1)
+                self.assertEqual(connected_addrs, [("93.184.216.34", 443)])
+                self.assertEqual(wrapped_sni, ["rebind.example"])
+                wire = b"".join(sent_payloads)
+                self.assertIn(b"Host: rebind.example\r\n", wire)
+
+                # Second request sees the rebound 127.0.0.1 address and aborts
+                # before opening any socket.
+                with self.assertRaises(FetchError):
+                    fetcher.fetch_json("https://rebind.example/api/data")
+                self.assertEqual(mock_gai.call_count, 2)
+                self.assertEqual(connected_addrs, [("93.184.216.34", 443)])
+        finally:
+            fetcher.close()
+
+    def test_pool_keys_isolate_pinned_ip_across_different_hosts(self) -> None:
+        import socket
+        from blackboard.safe_fetch import _ConnectionPool
+
+        pool = _ConnectionPool()
+        pinned = ((socket.AF_INET, socket.SOCK_STREAM, 6, ("93.184.216.34", 443)),)
+        try:
+            conn_a, reused_a = pool.checkout(
+                "https", "a.example", 443, 10, pinned_addrs=pinned, pinned_ip="93.184.216.34",
+            )
+            self.assertFalse(reused_a)
+            pool.checkin(("https", "a.example", 443, "93.184.216.34"), conn_a)
+
+            # Different host sharing the same pinned IP must NOT reuse conn_a.
+            conn_b, reused_b = pool.checkout(
+                "https", "b.example", 443, 10, pinned_addrs=pinned, pinned_ip="93.184.216.34",
+            )
+            self.assertFalse(reused_b)
+            self.assertIsNot(conn_a, conn_b)
+
+            # Same host and same pinned IP reuses conn_a.
+            conn_a2, reused_a2 = pool.checkout(
+                "https", "a.example", 443, 10, pinned_addrs=pinned, pinned_ip="93.184.216.34",
+            )
+            self.assertTrue(reused_a2)
+            self.assertIs(conn_a, conn_a2)
+        finally:
+            pool.close()
+
+
 if __name__ == "__main__":
     unittest.main()
