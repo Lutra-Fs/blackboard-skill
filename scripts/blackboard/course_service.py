@@ -380,7 +380,6 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     if not str(path).startswith('/'):
         path = '/' + str(path)
     url = site.origin.rstrip('/') + path
-    origin = site.origin.rstrip('/')
     # One short-lived resolved session per call: cookies come from the same
     # chain BrowserSession resolves (pinned/env-aware, never re-implemented
     # here). This command cleans up its own task group afterward; cookies
@@ -391,7 +390,7 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
         cookies = _lazy('CookieStore')(browser, domains=site.cookie_origins())
         fetcher = _lazy('HttpFetcher')(cookie_store=cookies, auth_origin=site.origin,
                                        site_config=site)
-        result = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
+        result = fetcher.fetch_json(url, url_policy=site.matches_origin)
     finally:
         if fetcher is not None and hasattr(fetcher, 'close'):
             fetcher.close()
@@ -508,6 +507,7 @@ def _partition_selected(work, selected_ids, decided, decided_row, answered_ids=(
 
 
 _PROBE_WORKERS = 6
+_PANOPTO_WORKERS = 4
 
 
 def _prefetch_probes(db, ctx, work, registry):
@@ -557,15 +557,74 @@ def _prefetch_probes(db, ctx, work, registry):
     return prefetched
 
 
+def _prefetch_panopto(db, ctx, work):
+    """Prefetch Panopto delivery payloads concurrently over Keep-Alive connections."""
+    if db is None or ctx is None:
+        return
+    from . import panopto_transcripts as pan
+    from .browser_backend import SessionRequired
+
+    pending: list[tuple[str, pan.PanoptoLink]] = []
+    verified_dirs: set[str] = set()
+    for k, u, _m, cb in work:
+        if k != 'panopto':
+            continue
+        key = asset_id(k, u)
+        info = db.decision_info(key)
+        if info and info['decision'] != 'fetch':
+            continue
+        if not ctx.request.refresh and db.reusable(key, ctx.snapshot, _verified_dirs=verified_dirs):
+            continue
+        link = getattr(cb, '_panopto_link', None)
+        if link is not None:
+            pending.append((key, link))
+    if len(pending) < 2:
+        return
+
+    first_key, first_link = pending[0]
+    try:
+        first_data = providers.PANOPTO.fetch_with_bootstrap(ctx, first_link)
+    except SessionRequired as exc:
+        ctx.panopto_prefetched[first_key] = ('err', exc)
+        return
+    except _acquisition_errors() as exc:
+        ctx.panopto_prefetched[first_key] = ('err', exc)
+    else:
+        ctx.panopto_prefetched[first_key] = ('ok', first_data)
+
+    remaining = pending[1:]
+    if not remaining:
+        return
+    _, fetcher = ctx.session_factory().transport()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _fetch_one(item: tuple[str, pan.PanoptoLink]) -> tuple[str, str, Any]:
+        key, link = item
+        try:
+            return key, 'ok', pan.fetch_delivery_info(fetcher, link, site_config=ctx.site)
+        except pan.PanoptoAuthError as exc:
+            return key, 'err', SessionRequired(f'Panopto session expired: {exc}')
+        except _acquisition_errors() as exc:
+            return key, 'err', exc
+
+    with ThreadPoolExecutor(max_workers=min(_PANOPTO_WORKERS, len(remaining))) as pool:
+        for key, status_tag, payload in pool.map(_fetch_one, remaining):
+            ctx.panopto_prefetched[key] = (status_tag, payload)
+
+
 def _materialize_work(db, ctx, work, prefix):
     """Materialize until authentication fails; keep earlier resource outcomes."""
     registry = providers.REGISTRY
     prefetched = _prefetch_probes(db, ctx, work, registry)
+    panopto_prefetched = False
     results = list(prefix)
     try:
         for k, u, m, callback in work:
             if any(row.get('needs_action') for row in results):
                 break
+            if k == 'panopto' and not panopto_prefetched:
+                panopto_prefetched = True
+                _prefetch_panopto(db, ctx, work)
             key = asset_id(k, u)
             if key in prefetched:
                 tag, payload = prefetched[key]

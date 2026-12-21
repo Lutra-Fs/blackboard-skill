@@ -75,6 +75,8 @@ class FetchContext:
     snapshot: str
     session_factory: Callable[[], Any]
     runner: Any = field(default_factory=_default_runner)
+    panopto_prefetched: dict[str, tuple[str, Any]] = field(default_factory=dict)
+    panopto_bootstrapped: bool = False
 
 
 def _record(kind: str, url: str, source: Any, metadata: dict[str, Any] | None = None) -> StaticResource:
@@ -310,10 +312,14 @@ class PanoptoProvider(Provider):
                 else:
                     attempt = discovery_db.start(discovery_key, ctx.snapshot)
                     try:
-                        browser, _ = ctx.session_factory().transport()
+                        session = ctx.session_factory()
+                        browser, _ = session.transport()
                         discovered = pan.discover_course_menu_panopto_links(
                             ctx.root, browser, wait_seconds=2, retry_count=2,
                             course_id=ctx.tree['course_id'], pages=ctx.pages, site_config=ctx.site)
+                        refresh = getattr(session, 'refresh_credentials', None)
+                        if callable(refresh):
+                            refresh()
                         for link in discovered:
                             links.setdefault(pan.canonical_viewer_url(link.url, site_config=ctx.site), link)
                         discovery_db.finish(attempt, 'complete', {
@@ -335,14 +341,54 @@ class PanoptoProvider(Provider):
                             'status': 'planned' if ctx.request.dry_run else 'complete'})
         return [_record('panopto', url, link) for url, link in links.items()], results
 
+    def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
+        """Open one Panopto recording or archived LTI tool once to mint Panopto cookies."""
+        if ctx.panopto_bootstrapped:
+            return
+        ctx.panopto_bootstrapped = True
+        session = ctx.session_factory()
+        browser, _ = session.transport()
+        tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
+        target_url = tools[0]['href'] if tools else link.url
+        browser.open(target_url)
+        time.sleep(2)
+        refresh = getattr(session, 'refresh_credentials', None)
+        if callable(refresh):
+            refresh()
+
+    def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
+        """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""
+        from .browser_backend import SessionRequired
+
+        session = ctx.session_factory()
+        _, fetcher = session.transport()
+        if not pan.has_panopto_cookies(fetcher, site_config=ctx.site) and not ctx.panopto_bootstrapped:
+            self.bootstrap_auth(ctx, link)
+        try:
+            return pan.fetch_delivery_info(fetcher, link, site_config=ctx.site)
+        except pan.PanoptoAuthError as exc:
+            if ctx.panopto_bootstrapped:
+                raise SessionRequired(f'Panopto session expired: {exc}') from exc
+            self.bootstrap_auth(ctx, link)
+            try:
+                return pan.fetch_delivery_info(fetcher, link, site_config=ctx.site)
+            except pan.PanoptoAuthError as retry_exc:
+                raise SessionRequired(f'Panopto session expired: {retry_exc}') from retry_exc
+
     def build(self, ctx, resource):
         link = resource['source']
+        key = resource['asset_id']
         def recording(stage):
-            browser, _ = ctx.session_factory().transport()
-            browser.open(link.url)
-            time.sleep(2)
-            data = browser.eval_json(pan.delivery_script(link.video_id, link.is_tid))
+            prefetched = ctx.panopto_prefetched.pop(key, None)
+            if prefetched is not None:
+                tag, payload = prefetched
+                if tag == 'err':
+                    raise payload
+                data = payload
+            else:
+                data = self.fetch_with_bootstrap(ctx, link)
             return pan.save_transcripts(replace(link, course_root=stage), data, site_config=ctx.site)
+        recording._panopto_link = link
         return recording
 
 

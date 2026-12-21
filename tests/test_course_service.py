@@ -302,8 +302,12 @@ class IntegrationOutcomeTests(unittest.TestCase):
                   'kind':'panopto','url':pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE),'metadata':{}}]
         static=[{'asset_id':planned[0]['asset_id'],'kind':'panopto',
                  'url':planned[0]['url'],'metadata':{},'source':link}]
-        browser=SimpleNamespace(open=lambda url:'tab',eval_json=lambda script:{})
-        fetcher=SimpleNamespace()
+        browser=SimpleNamespace(open=MagicMock(side_effect=AssertionError('should not open browser')),
+                                eval_json=MagicMock(side_effect=AssertionError('should not eval_json')))
+        fetcher=SimpleNamespace(
+            cookie_store=None,
+            post_form_json=MagicMock(return_value={'Delivery':{'SessionName':'Lecture','AvailableCaptions':[]}}),
+        )
         session=SimpleNamespace(login=lambda:browser,fetcher=fetcher,runner=MagicMock(),transport=lambda:(browser,fetcher))
         def save(link_arg,data,**kwargs):
             target=link_arg.course_root/'_blackboard/panopto/Lecture recording-1/transcript.json'
@@ -313,11 +317,11 @@ class IntegrationOutcomeTests(unittest.TestCase):
         with patch.object(providers,'plan_resources',return_value=static), \
              patch.object(providers,'plan_catalog',return_value=planned), \
              patch.object(pan,'discover_course_menu_panopto_links',return_value=[]), \
-             patch.object(pan,'delivery_script',return_value='delivery-script'), \
              patch.object(pan,'save_transcripts',side_effect=save) as save_transcripts:
             result=svc.fetch(self.root,args(kind=['panopto']),session)
         self.assertTrue(result['complete'],result)
         save_transcripts.assert_called_once()
+        fetcher.post_form_json.assert_called_once()
         self.assertIn('_blackboard/staging',str(save_transcripts.call_args.args[0].course_root))
 
     def test_youtube_uses_public_metadata_and_explicit_cookie_fallback_config(self):
@@ -400,6 +404,87 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertIs(store_cls.call_args.args[0], session_cls.return_value)
         self.assertEqual(store_cls.call_args.kwargs['domains'], EXAMPLE_SITE.cookie_origins())
         session_cls.return_value.close.assert_called_once()
+
+    def test_request_get_enforces_exact_origin_on_redirects(self):
+        from blackboard.safe_fetch import _ConnectionPool
+        from blackboard.site_config import SiteConfig
+
+        site = SiteConfig(origin='https://bb.example.edu')
+        svc.capture(self.root, '_1_1', None, pages=[page()],
+                    source_status={'rest': {'errors': []}}, site_config=site)
+
+        dispatched: list[tuple[str, str, int, str]] = []
+        routes = {
+            ('bb.example.edu', 443, '/redirect-same'): (302, {'Location': 'https://bb.example.edu/data.json'}, b''),
+            ('bb.example.edu', 443, '/data.json'): (200, {'Content-Type': 'application/json'}, b'{"ok": true}'),
+            ('bb.example.edu', 443, '/redirect-domain'): (
+                302, {'Location': 'https://bb.example.edu.canary.test/data.json'}, b'',
+            ),
+            ('bb.example.edu', 443, '/redirect-port'): (
+                302, {'Location': 'https://bb.example.edu:8443/data.json'}, b'',
+            ),
+        }
+
+        class _FakeResponse:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes):
+                self.status = status
+                self.reason = 'Found' if status == 302 else 'OK'
+                self.headers = headers
+                self.will_close = True
+                self.length = len(body)
+                self._buf = io.BytesIO(body)
+                self._closed = False
+
+            def read(self, amt: int | None = None) -> bytes:
+                data = self._buf.read(amt)
+                if amt is None or not data:
+                    self._closed = True
+                return data
+
+            def isclosed(self) -> bool:
+                return self._closed
+
+            def close(self) -> None:
+                self._closed = True
+
+        class _FakeConn:
+            def __init__(self, scheme: str, host: str, port: int):
+                self._scheme = scheme
+                self._host = host
+                self._port = port
+                self._resp = None
+
+            def request(self, method: str, target: str, body=None, headers=None) -> None:
+                dispatched.append((self._scheme, self._host, self._port, target))
+                status, resp_headers, resp_body = routes[(self._host, self._port, target)]
+                self._resp = _FakeResponse(status, resp_headers, resp_body)
+
+            def getresponse(self):
+                assert self._resp is not None
+                return self._resp
+
+            def close(self) -> None:
+                pass
+
+        def fake_checkout(pool_self, scheme: str, host: str, port: int, timeout: int):
+            return _FakeConn(scheme, host, port), False
+
+        cookie_store = MagicMock()
+        cookie_store.cookie_header.return_value = 'BbRouter=secret'
+
+        with patch.object(_ConnectionPool, 'checkout', fake_checkout), \
+             patch.object(svc, 'CookieStore', return_value=cookie_store), \
+             patch.object(svc, 'BrowserSession'):
+            same = svc.request_get(self.root, '/redirect-same', site_config=site)
+            self.assertEqual(same, {'path': '/redirect-same', 'data': {'ok': True}})
+
+            for bad_path in ('/redirect-domain', '/redirect-port'):
+                with self.subTest(path=bad_path):
+                    with self.assertRaises(FetchError) as ctx:
+                        svc.request_get(self.root, bad_path, site_config=site)
+                    self.assertEqual(str(ctx.exception), 'Redirect target rejected before dispatch')
+
+        self.assertTrue(all(host == 'bb.example.edu' and port == 443 for _, host, port, _ in dispatched))
 
     def test_status_lists_other_generations(self):
         published=self.capture()['snapshot']
