@@ -1,6 +1,7 @@
 ---
 name: blackboard
 description: "Capture Blackboard Learn course pages and linked files, inspect acquisition coverage and gaps, or apply reviewed archive changes."
+license: GPL-3.0
 ---
 
 # Blackboard
