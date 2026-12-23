@@ -1,0 +1,19 @@
+{
+  "name": "blackboard",
+  "version": "0.1.0",
+  "description": "Capture Blackboard Learn course pages and linked files, inspect acquisition coverage and gaps, or apply reviewed archive changes.",
+  "author": {
+    "name": "Lutra-Fs"
+  },
+  "repository": "https://github.com/Lutra-Fs/blackboard-skill",
+  "license": "GPL-3.0",
+  "keywords": [
+    "blackboard",
+    "lms",
+    "course-archive",
+    "education"
+  ],
+  "skills": [
+    "./"
+  ]
+}

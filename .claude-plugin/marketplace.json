@@ -1,0 +1,21 @@
+{
+  "name": "lutra-blackboard",
+  "owner": {
+    "name": "Lutra-Fs"
+  },
+  "description": "Agent skill for capturing Blackboard Learn course pages and linked files, inspecting acquisition coverage and gaps, and applying reviewed archive changes.",
+  "plugins": [
+    {
+      "name": "blackboard",
+      "source": "./",
+      "description": "Capture Blackboard Learn course pages and linked files, inspect acquisition coverage and gaps, or apply reviewed archive changes.",
+      "category": "education",
+      "keywords": [
+        "blackboard",
+        "lms",
+        "course-archive",
+        "education"
+      ]
+    }
+  ]
+}
