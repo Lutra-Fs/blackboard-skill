@@ -117,10 +117,20 @@ class SessionRequired(RuntimeError):
     marks it as a needs-action condition rather than a hard failure.
     """
 
-    def __init__(self, message: str, *, code: str = "blackboard.browser_session_required", retryable: bool = True) -> None:
+    solution: str | None = None
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "blackboard.browser_session_required",
+        retryable: bool = True,
+        solution: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        self.solution = solution
 
 
 def resolve_session_backend(chain: tuple[str, ...]) -> str:
