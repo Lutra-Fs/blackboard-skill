@@ -270,6 +270,98 @@ class IntegrationOutcomeTests(unittest.TestCase):
             second=svc.fetch(self.root,args(kind=['reading-list']),session)
         self.assertFalse(first['complete']);self.assertTrue(second['complete'])
         self.assertEqual(calls,{'ris':1,'xlsx':2})
+
+    def test_reading_list_fetch_caches_resolution_across_formats(self):
+        from blackboard import reading_lists as rl
+        import zipfile
+
+        self.capture()
+        launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
+        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
+
+        browser = SimpleNamespace(
+            open=MagicMock(),
+            eval_json=MagicMock(return_value={
+                'url': list_url,
+                'title': 'Reading List',
+                'citationCount': 1,
+            }),
+        )
+        downloaded_urls: list[str] = []
+
+        def download(url, dest, *, url_policy=None, headers=None):
+            downloaded_urls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if '/ris/' in url:
+                dest.write_text('TY  - BOOK\nTI  - Native list\nER  -\n', encoding='utf-8')
+            else:
+                with zipfile.ZipFile(dest, 'w') as z:
+                    z.writestr('[Content_Types].xml', '<Types/>')
+                    z.writestr('xl/workbook.xml', '<workbook/>')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
+        refresh_credentials = MagicMock()
+        session = SimpleNamespace(
+            login=lambda: browser,
+            fetcher=fetcher,
+            runner=MagicMock(),
+            transport=lambda: (browser, fetcher),
+            refresh_credentials=refresh_credentials,
+        )
+
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
+             patch.object(rl.time, 'sleep') as sleep_mock:
+            result = svc.fetch(self.root, args(kind=['reading-list']), session)
+
+        self.assertTrue(result['complete'], result)
+        self.assertEqual(len(result['results']), 2)
+        self.assertEqual([r['status'] for r in result['results']], ['downloaded', 'downloaded'])
+        self.assertEqual(browser.open.call_count, 1)
+        self.assertEqual(browser.eval_json.call_count, 1)
+        self.assertEqual(refresh_credentials.call_count, 1)
+        self.assertEqual(sleep_mock.call_count, 1)
+        self.assertEqual(sleep_mock.call_args.args, (2,))
+        self.assertEqual(len(downloaded_urls), 2)
+        self.assertTrue(any('/ris/' in u for u in downloaded_urls))
+        self.assertTrue(any('/excel/' in u for u in downloaded_urls))
+
+    def test_reading_list_failed_resolution_not_cached_for_next_format(self):
+        from blackboard import reading_lists as rl
+        import zipfile
+
+        self.capture()
+        launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
+        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
+
+        browser = SimpleNamespace(open=MagicMock(), eval_json=MagicMock())
+
+        def download(url, dest, *, url_policy=None, headers=None):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest, 'w') as z:
+                z.writestr('[Content_Types].xml', '<Types/>')
+                z.writestr('xl/workbook.xml', '<workbook/>')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
+        refresh_credentials = MagicMock()
+        session = SimpleNamespace(
+            login=lambda: browser,
+            fetcher=fetcher,
+            runner=MagicMock(),
+            transport=lambda: (browser, fetcher),
+            refresh_credentials=refresh_credentials,
+        )
+
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
+             patch.object(rl, 'resolve_leganto_list', side_effect=[None, (list_url, 'Reading List', 1)]) as resolve_mock:
+            result = svc.fetch(self.root, args(kind=['reading-list']), session)
+
+        self.assertFalse(result['complete'])
+        self.assertEqual([r['status'] for r in result['results']], ['failed', 'downloaded'])
+        self.assertEqual(resolve_mock.call_count, 2)
+        self.assertEqual(refresh_credentials.call_count, 1)
+        self.assertEqual(fetcher.download.call_count, 1)
     def test_new_remote_revision_preserves_previous_file(self):
         self.capture();revision=['one']
         events=[]
