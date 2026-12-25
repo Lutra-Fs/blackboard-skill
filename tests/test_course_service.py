@@ -270,6 +270,98 @@ class IntegrationOutcomeTests(unittest.TestCase):
             second=svc.fetch(self.root,args(kind=['reading-list']),session)
         self.assertFalse(first['complete']);self.assertTrue(second['complete'])
         self.assertEqual(calls,{'ris':1,'xlsx':2})
+
+    def test_reading_list_fetch_caches_resolution_across_formats(self):
+        from blackboard import reading_lists as rl
+        import zipfile
+
+        self.capture()
+        launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
+        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
+
+        browser = SimpleNamespace(
+            open=MagicMock(),
+            eval_json=MagicMock(return_value={
+                'url': list_url,
+                'title': 'Reading List',
+                'citationCount': 1,
+            }),
+        )
+        downloaded_urls: list[str] = []
+
+        def download(url, dest, *, url_policy=None, headers=None):
+            downloaded_urls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if '/ris/' in url:
+                dest.write_text('TY  - BOOK\nTI  - Native list\nER  -\n', encoding='utf-8')
+            else:
+                with zipfile.ZipFile(dest, 'w') as z:
+                    z.writestr('[Content_Types].xml', '<Types/>')
+                    z.writestr('xl/workbook.xml', '<workbook/>')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
+        refresh_credentials = MagicMock()
+        session = SimpleNamespace(
+            login=lambda: browser,
+            fetcher=fetcher,
+            runner=MagicMock(),
+            transport=lambda: (browser, fetcher),
+            refresh_credentials=refresh_credentials,
+        )
+
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
+             patch.object(rl.time, 'sleep') as sleep_mock:
+            result = svc.fetch(self.root, args(kind=['reading-list']), session)
+
+        self.assertTrue(result['complete'], result)
+        self.assertEqual(len(result['results']), 2)
+        self.assertEqual([r['status'] for r in result['results']], ['downloaded', 'downloaded'])
+        self.assertEqual(browser.open.call_count, 1)
+        self.assertEqual(browser.eval_json.call_count, 1)
+        self.assertEqual(refresh_credentials.call_count, 1)
+        self.assertEqual(sleep_mock.call_count, 1)
+        self.assertEqual(sleep_mock.call_args.args, (2,))
+        self.assertEqual(len(downloaded_urls), 2)
+        self.assertTrue(any('/ris/' in u for u in downloaded_urls))
+        self.assertTrue(any('/excel/' in u for u in downloaded_urls))
+
+    def test_reading_list_failed_resolution_not_cached_for_next_format(self):
+        from blackboard import reading_lists as rl
+        import zipfile
+
+        self.capture()
+        launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
+        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
+
+        browser = SimpleNamespace(open=MagicMock(), eval_json=MagicMock())
+
+        def download(url, dest, *, url_policy=None, headers=None):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest, 'w') as z:
+                z.writestr('[Content_Types].xml', '<Types/>')
+                z.writestr('xl/workbook.xml', '<workbook/>')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
+        refresh_credentials = MagicMock()
+        session = SimpleNamespace(
+            login=lambda: browser,
+            fetcher=fetcher,
+            runner=MagicMock(),
+            transport=lambda: (browser, fetcher),
+            refresh_credentials=refresh_credentials,
+        )
+
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
+             patch.object(rl, 'resolve_leganto_list', side_effect=[None, (list_url, 'Reading List', 1)]) as resolve_mock:
+            result = svc.fetch(self.root, args(kind=['reading-list']), session)
+
+        self.assertFalse(result['complete'])
+        self.assertEqual([r['status'] for r in result['results']], ['failed', 'downloaded'])
+        self.assertEqual(resolve_mock.call_count, 2)
+        self.assertEqual(refresh_credentials.call_count, 1)
+        self.assertEqual(fetcher.download.call_count, 1)
     def test_new_remote_revision_preserves_previous_file(self):
         self.capture();revision=['one']
         events=[]
@@ -1132,6 +1224,58 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(path)
+
+    def test_validate_skips_sha256_and_preserves_signature_checks(self):
+        import zipfile
+
+        self.capture([page(attachments=False)])
+        staged_pdf = self.root / 'staged.pdf'
+        staged_pdf.write_bytes(PDF)
+        staged_docx = self.root / 'staged.docx'
+        with zipfile.ZipFile(staged_docx, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', '<Types/>')
+            zf.writestr('word/document.xml', '<w:document/>')
+        staged_zip = self.root / 'staged.zip'
+        with zipfile.ZipFile(staged_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('ok.txt', 'ok')
+
+        with Store(self.root, create=True) as db:
+            for idx, (src, rel) in enumerate([
+                (staged_pdf, Path('Week_1/valid.pdf')),
+                (staged_docx, Path('Week_1/valid.docx')),
+                (staged_zip, Path('Week_1/archive.zip')),
+            ]):
+                key = db.asset('attachments', f'{URL}-{idx}')
+                attempt = db.start(key, 'snapshot')
+                db.prepare(attempt, [(src, rel)])
+                db.publish(attempt)
+
+        with patch.object(resource_store, 'sha256_file', side_effect=AssertionError('validate must not hash files')):
+            for deep in (False, True):
+                with self.subTest(deep=deep):
+                    result = svc.validate(self.root, site_config=EXAMPLE_SITE, deep=deep)
+                    self.assertTrue(result['ok'])
+                    self.assertEqual(result['issues'], [])
+                    self.assertEqual(result['files'], 3)
+
+        # Truncate the registered PDF and replace the ZIP with a high-ratio ZIP bomb.
+        (self.root / 'Week_1/valid.pdf').write_bytes(b'%PDF-1.4\ntruncated without eof\n')
+        chunk = b'\x00' * (1024 * 1024)
+        with (
+            zipfile.ZipFile(self.root / 'Week_1/archive.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf,
+            zf.open('zeros.bin', 'w') as member,
+        ):
+            for _ in range(20):
+                member.write(chunk)
+
+        with patch.object(resource_store, 'sha256_file', side_effect=AssertionError('validate must not hash files')):
+            damaged = svc.validate(self.root, site_config=EXAMPLE_SITE)
+        self.assertFalse(damaged['ok'])
+        self.assertIn('Week_1/valid.pdf: Incomplete PDF: EOF marker missing', damaged['issues'])
+        self.assertTrue(
+            any('Week_1/archive.zip: ZIP compression ratio exceeds limit' in issue for issue in damaged['issues']),
+            damaged['issues'],
+        )
 
 
 if __name__=='__main__': unittest.main()

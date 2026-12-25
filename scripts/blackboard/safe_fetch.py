@@ -719,6 +719,7 @@ class HttpFetcher:
         payload = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         merged = {
             "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Encoding": "gzip",
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
         }
         if headers:

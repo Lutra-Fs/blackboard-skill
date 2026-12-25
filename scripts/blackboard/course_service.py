@@ -13,7 +13,7 @@ from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
-from .resource_store import Store, asset_id, clean, file_evidence, stable_url, _acquisition_errors, _needs_action
+from .resource_store import Store, asset_id, clean, stable_url, validate_file_signature, _acquisition_errors, _needs_action
 from .sync_models import Attachment
 from .site_config import SiteConfig, from_origin, site_config_from_dict
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
@@ -821,7 +821,7 @@ def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False)
                     cloud_only_files += 1
                 continue
             try:
-                file_evidence(path)
+                validate_file_signature(path)
             except (RuntimeError, ValueError, OSError) as exc:
                 issues.append(f['path'] + ': ' + str(exc))
         pending_ids = db.pending_ids()

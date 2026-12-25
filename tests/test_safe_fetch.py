@@ -580,6 +580,7 @@ class PostFormJsonTests(unittest.TestCase):
         self.assertEqual(req.get_method(), "POST")
         self.assertEqual(req.data, payload.encode("utf-8"))
         self.assertEqual(req.get_header("Accept"), "application/json, text/javascript, */*; q=0.01")
+        self.assertEqual(req.get_header("Accept-encoding"), "gzip")
         self.assertEqual(req.get_header("Content-type"), "application/x-www-form-urlencoded;charset=UTF-8")
         self.assertEqual(req.get_header("Cookie"), ".ASPXAUTH=panopto-secret")
         self.assertNotIn("BbRouter", req.get_header("Cookie") or "")
@@ -716,6 +717,141 @@ class PostFormJsonTests(unittest.TestCase):
             target_server.shutdown()
             origin_server.server_close()
             target_server.server_close()
+
+    def test_post_form_json_allows_caller_to_override_accept_encoding(self) -> None:
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        for header_name in ("Accept-Encoding", "accept-encoding"):
+            with self.subTest(header_name=header_name):
+                resp = _FakeResponse(body=b'{"ok": true}', url=endpoint)
+                fetcher = _fetcher_with_response(resp)
+                result = fetcher.post_form_json(
+                    endpoint,
+                    "deliveryId=rec-1&isEmbed=true&responseType=json",
+                    url_policy=lambda u: True,
+                    headers={header_name: "identity"},
+                )
+                self.assertEqual(result, {"ok": True})
+                request = fetcher._opener.open.call_args[0][0]
+                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                ae_items = [
+                    (k, v)
+                    for k, v in request.header_items()
+                    if k.lower() == "accept-encoding"
+                ]
+                self.assertEqual(len(ae_items), 1)
+
+    def test_post_form_json_decodes_gzip_response(self) -> None:
+        import json
+
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        payload = {"Delivery": {"SessionName": "Week 1", "Timestamps": [{"Caption": f"Cue {i}"} for i in range(50)]}}
+        compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
+        for encoding in ("gzip", "GZIP", " gzip "):
+            with self.subTest(encoding=encoding):
+                resp = _FakeResponse(
+                    body=compressed,
+                    status=200,
+                    url=endpoint,
+                    headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
+                )
+                fetcher = _fetcher_with_response(resp)
+                result = fetcher.post_form_json(
+                    endpoint,
+                    "deliveryId=rec-1&isEmbed=true&responseType=json",
+                    url_policy=lambda u: True,
+                )
+                self.assertEqual(result, payload)
+
+    def test_post_form_json_decodes_plain_identity_responses(self) -> None:
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
+            with self.subTest(headers=headers):
+                resp = _FakeResponse(
+                    body=b'{"plain": 1}',
+                    status=200,
+                    url=endpoint,
+                    headers=headers,
+                )
+                fetcher = _fetcher_with_response(resp)
+                result = fetcher.post_form_json(
+                    endpoint,
+                    "deliveryId=rec-1&isEmbed=true&responseType=json",
+                    url_policy=lambda u: True,
+                )
+                self.assertEqual(result, {"plain": 1})
+
+    def test_post_form_json_rejects_oversized_gzip_payload(self) -> None:
+        """A small gzip zip bomb that expands past max_bytes must abort with FetchError."""
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
+        bomb_gz = gzip.compress(bomb_raw)
+        self.assertLess(len(bomb_gz), 512)
+        resp = _FakeResponse(
+            body=bomb_gz,
+            status=200,
+            url=endpoint,
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher = HttpFetcher(max_bytes=512)
+        fetcher._opener = MagicMock()
+        fetcher._opener.open.return_value = resp
+        with self.assertRaises(FetchError) as ctx:
+            fetcher.post_form_json(
+                endpoint,
+                "deliveryId=rec-1&isEmbed=true&responseType=json",
+                url_policy=lambda u: True,
+            )
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertIn("size limit", str(ctx.exception))
+
+    def test_post_form_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
+        import http.server
+        import json
+        import threading
+
+        raw = json.dumps({"Delivery": {"Timestamps": [{"Caption": f"Cue {i}"} for i in range(40)]}}).encode("utf-8")
+        gz = gzip.compress(raw)
+        seen_headers: list[str] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                ae = self.headers.get("Accept-Encoding", "")
+                seen_headers.append(ae)
+                body = gz if "gzip" in ae.lower() else raw
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if "gzip" in ae.lower():
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{port}"
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            url = f"{origin}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+            payload = "deliveryId=rec-1&isEmbed=true&responseType=json"
+            first = fetcher.post_form_json(url, payload, url_policy=lambda u: u.startswith(origin))
+            second = fetcher.post_form_json(url, payload, url_policy=lambda u: u.startswith(origin))
+            self.assertEqual(len(first["Delivery"]["Timestamps"]), 40)
+            self.assertEqual(first, second)
+            self.assertEqual(seen_headers, ["gzip", "gzip"])
+            self.assertEqual(sum(len(v) for v in fetcher._pool._idle.values()), 1)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

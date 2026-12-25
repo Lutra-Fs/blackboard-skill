@@ -80,6 +80,7 @@ class FetchContext:
     runner: Any = field(default_factory=_default_runner)
     panopto_prefetched: dict[str, tuple[str, Any]] = field(default_factory=dict)
     panopto_bootstrapped: bool = False
+    reading_list_resolved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
     external_fetcher: HttpFetcher | None = None
 
     def get_external_fetcher(self) -> HttpFetcher:
@@ -211,7 +212,8 @@ class ReadingListProvider(Provider):
             return rl.export_reading_list(browser, fetcher, replace(tool, course_root=stage),
                                           wait_seconds=2, retry_count=2, formats=(fmt,),
                                           site_config=ctx.site,
-                                          refresh_credentials=session.refresh_credentials)
+                                          refresh_credentials=session.refresh_credentials,
+                                          resolved_cache=ctx.reading_list_resolved)
         return export
 
 
