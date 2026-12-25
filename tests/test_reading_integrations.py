@@ -98,3 +98,84 @@ class BooksAndToolsStageTests(unittest.TestCase):
         # A route-shell-only crawl (no substantive pages) must block publication.
         self.assertEqual(result["status"], "blocked")
         self.assertIn("route-shell-only", result["reasons"])
+
+    def test_export_leganto_excel_and_reading_list_propagate_verified_evidence(self) -> None:
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from blackboard import resource_store
+        from blackboard.content_rules import sha256_file as real_sha256_file
+
+        xlsx_buf = io.BytesIO()
+        with zipfile.ZipFile(xlsx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("xl/workbook.xml", "<workbook/>")
+        xlsx_bytes = xlsx_buf.getvalue()
+        ris_text = "TY  - BOOK\nTI  - One\nER  -\n"
+
+        class FakeFetcher:
+            def download(self, url, destination, *, url_policy=None, headers=None):
+                Path(destination).parent.mkdir(parents=True, exist_ok=True)
+                if "/excel/" in url:
+                    Path(destination).write_bytes(xlsx_bytes)
+                else:
+                    Path(destination).write_text(ris_text, encoding="utf-8")
+
+        class FakeBrowser:
+            pass
+
+        list_url = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571"
+
+        # 1. Direct export_leganto_excel() returns VERIFIED_EVIDENCE_KEY keyed by resolved path.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_path = Path(temp_dir) / "course-reading-list.xlsx"
+            res = reading_lists.export_leganto_excel(FakeFetcher(), list_url, out_path, site_config=EXAMPLE_SITE)
+            self.assertEqual(res["status"], "downloaded")
+            verified = res.get(resource_store.VERIFIED_EVIDENCE_KEY)
+            self.assertIsInstance(verified, dict)
+            assert isinstance(verified, dict)
+            self.assertEqual(set(verified.keys()), {out_path.resolve()})
+            stat_key, evidence = verified[out_path.resolve()]
+            self.assertEqual(stat_key, resource_store.file_stat_key(out_path))
+            self.assertEqual(evidence["sha256"], real_sha256_file(out_path))
+
+        # 2. export_reading_list() promotes VERIFIED_EVIDENCE_KEY out of nested excel dict
+        #    and Store.acquisition() reuses it without leaking Path keys or re-hashing the xlsx.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "COMP1001_Course"
+            root.mkdir(parents=True)
+            xlsx_sha_calls: list[Path] = []
+
+            def counted_sha256(path):
+                p = Path(path)
+                if p.name.lower().endswith((".xlsx", ".xlsx.part")):
+                    xlsx_sha_calls.append(p)
+                return real_sha256_file(p)
+
+            resolved = (list_url, "Reading List", 1)
+            with (
+                patch.object(reading_lists, "resolve_leganto_list", return_value=resolved),
+                patch.object(resource_store, "sha256_file", side_effect=counted_sha256),
+            ):
+                with resource_store.Store(root, create=True) as db:
+                    key = db.asset("reading-list", list_url)
+                    with db.acquisition(key, "snapshot") as acq:
+                        tool = reading_lists.ReadingListTool(
+                            course_root=acq.stage,
+                            course_id=COURSE_ID,
+                            launch_url="https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement",
+                        )
+                        result = reading_lists.export_reading_list(
+                            FakeBrowser(), FakeFetcher(), tool,
+                            wait_seconds=0.01, retry_count=1,
+                            formats=("ris", "xlsx"),
+                            site_config=EXAMPLE_SITE,
+                        )
+                        self.assertIn(resource_store.VERIFIED_EVIDENCE_KEY, result)
+                        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, result["excel"])
+                        acq.result = result
+                    self.assertEqual(acq.outcome["status"], "downloaded")
+
+            self.assertEqual(len(xlsx_sha_calls), 1, f"Expected 1 xlsx sha256_file call, got {xlsx_sha_calls}")
+            state_text = (root / "_blackboard/state.json").read_text(encoding="utf-8")
+            self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)

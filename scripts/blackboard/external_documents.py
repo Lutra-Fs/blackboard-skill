@@ -14,6 +14,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from .content_rules import bucket_for_hierarchy, sha256_file
+from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
 from .site_config import SiteConfig
 from .url_policy import (
     is_blackboard_url,
@@ -37,17 +38,17 @@ DOCUMENT_EXTENSIONS = (".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"
 # minimal default User-Agents; this never carries cookies or session state.
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
-# MIME types accepted as genuine documents. An HTML response means the URL hit a
-# login wall, 404 page, or redirect-to-home — recorded as failed, never stored.
-ACCEPTED_MIME_PREFIXES = (
-    "application/pdf",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument",
-    "application/vnd.ms-excel",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument",
-    "application/epub",
-)
+# Canonical MIME types for captured document extensions.
+DOCUMENT_MIME_BY_EXTENSION: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".epub": "application/epub+zip",
+}
 
 
 @dataclass(frozen=True)
@@ -157,21 +158,13 @@ def iter_external_documents(
     return list(docs.values())
 
 
-def _mime_for(runner: CommandRunner, path: Path) -> str:
-    result = runner.run(["file", "-b", "--mime-type", str(path)], check=False)
-    return result.stdout.strip() or "application/octet-stream"
-
-
-def _is_accepted_document_mime(mime: str) -> bool:
-    return any(mime.startswith(prefix) for prefix in ACCEPTED_MIME_PREFIXES)
-
-
 def download_document(
     doc: ExternalDoc,
     *,
-    runner: CommandRunner,
+    runner: CommandRunner | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    del runner  # Retained for backwards compatibility with callers.
     bucket = bucket_for_doc(doc)
     filename = filename_from_url(doc.url, doc.link_text)
     try:
@@ -190,6 +183,10 @@ def download_document(
             "filename": filename,
             "destination": str(absolute_dest),
         }
+    suffix = Path(filename).suffix.lower()
+    mime = DOCUMENT_MIME_BY_EXTENSION.get(suffix)
+    if mime is None:
+        return {"url": doc.url, "status": "failed", "reason": f"unsupported-document-extension: {suffix or filename}"}
     from .safe_fetch import FetchError, HttpFetcher
 
     fetcher = HttpFetcher()
@@ -206,12 +203,13 @@ def download_document(
             return {"url": doc.url, "status": "failed", "reason": f"fetch-failed: {exc}"}
         if not working.exists() or working.stat().st_size <= 0:
             return {"url": doc.url, "status": "failed", "reason": "empty-response"}
-        mime = _mime_for(runner, working)
-        if not _is_accepted_document_mime(mime):
+        try:
+            evidence = file_evidence(working, filename)
+        except (ArchiveIntegrityError, ValueError) as exc:
             working.unlink(missing_ok=True)
-            return {"url": doc.url, "status": "failed", "reason": f"non-document-mime: {mime}"}
+            return {"url": doc.url, "status": "failed", "reason": f"invalid-document: {exc}"}
         # Dedup against an existing identical file anywhere in the course root.
-        digest = sha256_file(working)
+        digest = evidence["sha256"]
         absolute_dest.parent.mkdir(parents=True, exist_ok=True)
         if absolute_dest.exists() and sha256_file(absolute_dest) == digest:
             working.unlink(missing_ok=True)
@@ -219,7 +217,7 @@ def download_document(
             return {"url": doc.url, "status": "skipped", "reason": "same-content-existing", "destination": str(absolute_dest)}
         working.replace(absolute_dest)
         _write_source_meta(meta_path, doc, absolute_dest, digest, bucket, mime)
-        return {
+        result: dict[str, Any] = {
             "url": doc.url,
             "status": "downloaded",
             "destination": str(absolute_dest),
@@ -228,6 +226,10 @@ def download_document(
             "mime": mime,
             "bucket": bucket,
         }
+        stat_key = file_stat_key(absolute_dest)
+        if stat_key is not None:
+            result[VERIFIED_EVIDENCE_KEY] = {absolute_dest.resolve(): (stat_key, evidence)}
+        return result
     finally:
         if working.exists() and working.name.endswith(".part"):
             working.unlink(missing_ok=True)

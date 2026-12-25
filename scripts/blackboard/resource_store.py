@@ -186,6 +186,18 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
                 _validate_zip_container(z, size, prefix=prefix)
         except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
             raise ArchiveIntegrityError('Expected Office/ZIP container') from exc
+    elif name.endswith('.epub'):
+        try:
+            with zipfile.ZipFile(path) as z:
+                _validate_zip_container(z, size)
+                try:
+                    mimetype_bytes = z.read('mimetype')
+                except KeyError as exc:
+                    raise ArchiveIntegrityError('Expected EPUB mimetype entry') from exc
+                if mimetype_bytes.strip() != b'application/epub+zip':
+                    raise ArchiveIntegrityError('Expected EPUB mimetype entry')
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            raise ArchiveIntegrityError('Expected EPUB container') from exc
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
     elif name.endswith('.ris'):
