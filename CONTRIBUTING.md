@@ -79,6 +79,9 @@ Keep each paragraph on one topic.
 Keep shared definitions in SPEC and operation steps in SKILL.
 Put branch-specific detail in the relevant reference.
 Give each reference a link and the condition that makes it useful.
+The offline suite validates local links and CLI examples in [tests/test_doc_integrity.py](tests/test_doc_integrity.py).
+Before submission, verify that each link points to the correct content.
+Test non-`blackboard_cli.py` shell commands manually because the automated check only parses `blackboard_cli.py` examples.
 
 ## Protect private information
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -46,8 +48,36 @@ class CliExample:
     argv: tuple[str, ...]
 
 
+def _iter_git_tracked_markdown_files(root: Path) -> list[Path] | None:
+    """Return git-tracked markdown files under ``root``, or ``None`` outside a git repo."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", "*.md"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    results: list[Path] = []
+    for raw_rel in proc.stdout.split(b"\x00"):
+        if not raw_rel:
+            continue
+        rel_path = Path(os.fsdecode(raw_rel))
+        if any(part in SKIP_DIRS for part in rel_path.parts):
+            continue
+        path = root / rel_path
+        if path.is_file():
+            results.append(path)
+    return sorted(results)
+
+
 def iter_markdown_files(root: Path) -> list[Path]:
-    """Return all markdown files under ``root``, skipping VCS and venv dirs."""
+    """Return git-tracked markdown files under ``root``, falling back to ``rglob`` outside git."""
+    tracked = _iter_git_tracked_markdown_files(root)
+    if tracked is not None:
+        return tracked
     results: list[Path] = []
     for path in sorted(root.rglob("*.md")):
         rel_parts = path.relative_to(root).parts
@@ -280,7 +310,7 @@ def extract_cli_examples(source: Path, text: str) -> list[CliExample]:
     examples: list[CliExample] = []
     for block_start, block_lines in _iter_shell_fenced_blocks(text):
         for lineno, command in _join_shell_continuations(block_start, block_lines):
-            tokens = shlex.split(command)
+            tokens = shlex.split(command, comments=True)
             argv = _extract_cli_argv(tokens)
             if argv is not None:
                 examples.append(
@@ -294,9 +324,13 @@ def parse_cli_example(example: CliExample) -> None:
     parser = build_parser()
     try:
         parser.parse_args(list(example.argv))
+    except UsageError as exc:
+        raise UsageError(f"{example.source}:{example.line}: {exc}") from exc
     except SystemExit as exc:
         if exc.code != 0:
-            raise UsageError(f"CLI exited with code {exc.code}") from exc
+            raise UsageError(
+                f"{example.source}:{example.line}: CLI exited with code {exc.code}"
+            ) from exc
 
 
 def validate_cli_examples(root: Path) -> list[CliExample]:
@@ -384,8 +418,44 @@ class DocIntegrityUnitTests(unittest.TestCase):
             )
             examples = extract_cli_examples(doc, doc.read_text(encoding="utf-8"))
             self.assertEqual(len(examples), 1)
-            with self.assertRaises(UsageError):
+            with self.assertRaises(UsageError) as ctx:
                 parse_cli_example(examples[0])
+            self.assertIn(f"{doc}:2", str(ctx.exception))
+
+    def test_inline_shell_comments_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "README.md"
+            doc.write_text(
+                "```bash\n"
+                "python3 scripts/blackboard_cli.py status --root ../archive  # inspect current state\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            examples = validate_cli_examples(root)
+            self.assertEqual(len(examples), 1)
+            self.assertEqual(examples[0].argv, ("status", "--root", "../archive"))
+
+    def test_untracked_markdown_files_are_ignored_in_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            tracked = root / "README.md"
+            tracked.write_text("# Overview\n\nSee [Overview](#overview).\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+
+            untracked = root / "NOTES.local.md"
+            untracked.write_text(
+                "See [broken](does-not-exist.md).\n\n"
+                "```bash\n"
+                "python3 scripts/blackboard_cli.py status --unknown-flag\n"
+                "```\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(iter_markdown_files(root), [tracked])
+            self.assertEqual(validate_markdown_links(root), [])
+            self.assertEqual(validate_cli_examples(root), [])
 
     def test_multiline_backslash_continuations_and_mixed_shell_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
