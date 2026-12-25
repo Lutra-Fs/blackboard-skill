@@ -5,6 +5,7 @@ import shlex
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -618,31 +619,33 @@ def _materialize_work(db, ctx, work, prefix):
     prefetched = _prefetch_probes(db, ctx, work, registry)
     panopto_prefetched = False
     results = list(prefix)
+    batch_ctx = db.batch() if db is not None else nullcontext()
     try:
-        for k, u, m, callback in work:
-            if any(row.get('needs_action') for row in results):
-                break
-            if k == 'panopto' and not panopto_prefetched:
-                panopto_prefetched = True
-                _prefetch_panopto(db, ctx, work)
-            key = asset_id(k, u)
-            if key in prefetched:
-                tag, payload = prefetched[key]
-                def probe_fn(_tag=tag, _payload=payload):
-                    if _tag == 'err':
-                        raise _payload
-                    return _payload
-            else:
-                probe_fn = registry[k].probe(ctx, u)
-            if db is not None:
-                row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
-                                  refresh=ctx.request.refresh,
-                                  probe=probe_fn, batch_save=True)
-            else:
-                row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
-                                  refresh=ctx.request.refresh,
-                                  probe=probe_fn)
-            results.append(row)
+        with batch_ctx:
+            for k, u, m, callback in work:
+                if any(row.get('needs_action') for row in results):
+                    break
+                if k == 'panopto' and not panopto_prefetched:
+                    panopto_prefetched = True
+                    _prefetch_panopto(db, ctx, work)
+                key = asset_id(k, u)
+                if key in prefetched:
+                    tag, payload = prefetched[key]
+                    def probe_fn(_tag=tag, _payload=payload):
+                        if _tag == 'err':
+                            raise _payload
+                        return _payload
+                else:
+                    probe_fn = registry[k].probe(ctx, u)
+                if db is not None:
+                    row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
+                                      refresh=ctx.request.refresh,
+                                      probe=probe_fn, batch_save=True)
+                else:
+                    row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
+                                      refresh=ctx.request.refresh,
+                                      probe=probe_fn)
+                results.append(row)
     finally:
         if db is not None:
             db.flush()
