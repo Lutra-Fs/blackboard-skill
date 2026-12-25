@@ -79,8 +79,6 @@ Keep each paragraph on one topic.
 Keep shared definitions in SPEC and operation steps in SKILL.
 Put branch-specific detail in the relevant reference.
 Give each reference a link and the condition that makes it useful.
-Before submission, make sure that each command example works.
-Make sure that each local document link points to the correct content.
 
 ## Protect private information
 
