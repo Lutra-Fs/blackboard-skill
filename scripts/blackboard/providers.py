@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
@@ -39,6 +39,9 @@ from .sync_models import Page
 from .ultra_content import canonical_ultra_course_url
 from .url_policy import is_safe_public_https_url, is_trusted_attachment_source_url
 from . import youtube_transcripts as yt
+
+if TYPE_CHECKING:
+    from .safe_fetch import HttpFetcher
 
 class StaticResource(TypedDict):
     """One offline resource description plus its archived source object.
@@ -78,6 +81,19 @@ class FetchContext:
     panopto_prefetched: dict[str, tuple[str, Any]] = field(default_factory=dict)
     panopto_bootstrapped: bool = False
     reading_list_resolved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    external_fetcher: HttpFetcher | None = None
+
+    def get_external_fetcher(self) -> HttpFetcher:
+        if self.external_fetcher is None:
+            from .safe_fetch import HttpFetcher
+            self.external_fetcher = HttpFetcher()
+        return self.external_fetcher
+
+    def close(self) -> None:
+        fetcher = self.external_fetcher
+        self.external_fetcher = None
+        if fetcher is not None:
+            fetcher.close()
 
 
 def _record(kind: str, url: str, source: Any, metadata: dict[str, Any] | None = None) -> StaticResource:
@@ -211,7 +227,11 @@ class ExternalDocsProvider(Provider):
     def build(self, ctx, resource):
         doc = resource['source']
         def download(stage):
-            return ext.download_document(replace(doc, course_root=stage), runner=ctx.runner)
+            return ext.download_document(
+                replace(doc, course_root=stage),
+                runner=ctx.runner,
+                fetcher=ctx.get_external_fetcher(),
+            )
         return download
 
 
