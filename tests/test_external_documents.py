@@ -107,7 +107,7 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("destination", result)
 
 
-def _zip_bytes(entries: list[tuple[str, bytes | str]]) -> bytes:
+def _zip_bytes(entries: list[tuple[str, bytes | str]], *, encrypted: bool = False) -> bytes:
     import io
     import zipfile
 
@@ -115,7 +115,19 @@ def _zip_bytes(entries: list[tuple[str, bytes | str]]) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, payload in entries:
             zf.writestr(name, payload)
-    return buf.getvalue()
+    raw = buf.getvalue()
+    if not encrypted:
+        return raw
+    data = bytearray(raw)
+    for sig, flag_offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        pos = 0
+        while True:
+            idx = data.find(sig, pos)
+            if idx < 0:
+                break
+            data[idx + flag_offset] |= 0x01
+            pos = idx + 4
+    return bytes(data)
 
 
 class DownloadValidationTests(unittest.TestCase):
@@ -196,6 +208,14 @@ class DownloadValidationTests(unittest.TestCase):
             ("https://example.com/no-mimetype.epub", _zip_bytes([("META-INF/container.xml", "<container/>")])),
             ("https://example.com/wrong-mimetype.epub", _zip_bytes([("mimetype", b"application/zip")])),
             ("https://example.com/not-a-zip.epub", b"plain text pretending to be epub"),
+            (
+                "https://example.com/encrypted.docx",
+                _zip_bytes([("[Content_Types].xml", "<Types/>"), ("word/document.xml", "<w:document/>")], encrypted=True),
+            ),
+            (
+                "https://example.com/encrypted.epub",
+                _zip_bytes([("mimetype", b"application/epub+zip"), ("META-INF/container.xml", "<container/>")], encrypted=True),
+            ),
             ("https://example.com/archive.txt", b"hello"),
         ]
         for url, payload in invalid_cases:
