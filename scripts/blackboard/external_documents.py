@@ -28,6 +28,7 @@ from .sync_models import Page
 
 if TYPE_CHECKING:
     from .runtime import CommandRunner
+    from .safe_fetch import HttpFetcher
 
 # Document extensions captured by this stage. Anything else in external_links is
 # left as a plain web link (org sites, search portals) — link-only is correct.
@@ -171,6 +172,7 @@ def download_document(
     *,
     runner: CommandRunner,
     dry_run: bool = False,
+    fetcher: HttpFetcher | None = None,
 ) -> dict[str, Any]:
     bucket = bucket_for_doc(doc)
     filename = filename_from_url(doc.url, doc.link_text)
@@ -192,12 +194,13 @@ def download_document(
         }
     from .safe_fetch import FetchError, HttpFetcher
 
-    fetcher = HttpFetcher()
     working = absolute_dest.with_name(absolute_dest.name + ".part")
     working.unlink(missing_ok=True)
+    owns_fetcher = fetcher is None
+    active_fetcher = HttpFetcher() if fetcher is None else fetcher
     try:
         try:
-            fetcher.download(
+            active_fetcher.download(
                 doc.url,
                 working,
                 headers={"User-Agent": BROWSER_UA, "Accept": "application/pdf,*/*"},
@@ -229,8 +232,12 @@ def download_document(
             "bucket": bucket,
         }
     finally:
-        if working.exists() and working.name.endswith(".part"):
-            working.unlink(missing_ok=True)
+        try:
+            if working.exists() and working.name.endswith(".part"):
+                working.unlink(missing_ok=True)
+        finally:
+            if owns_fetcher:
+                active_fetcher.close()
 
 
 def sha256_text_short(text: str) -> str:

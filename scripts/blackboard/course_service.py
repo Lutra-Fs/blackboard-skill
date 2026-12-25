@@ -760,8 +760,11 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
             db.run('fetch', result, run_id=run, status='failed' if failed else 'complete')
             return finish(result)
     finally:
-        if owns_session and session is not None:
-            session.close()
+        try:
+            ctx.close()
+        finally:
+            if owns_session and session is not None:
+                session.close()
 
 
 def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False):
