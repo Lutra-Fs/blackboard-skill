@@ -46,7 +46,7 @@ Protected requests use a signed-in `ego-browser`, `browser-use`, or `kimi-webbri
 - Evaluate completion against the requested scope: full acquisition requires `data.coverage.complete == true`, while unrelated gaps do not block a targeted resource task.
 - You MUST NOT report complete acquisition while `data.gaps` is non-empty, or count `data.excluded` or a zero exit code as acquired files, because targeted or partial runs can exit `0` while leaving unacquired items in `data.gaps`. Report `data.coverage`, `data.gaps`, and `data.excluded` separately, and verify registered paths and `present` via `files`.
 - Paginate `files` JSON listings until `data.next_offset` is `null`. Page hierarchy and file provenance rules live in [`references/hierarchy-sync.md`](references/hierarchy-sync.md).
-- On `blackboard.browser_session_required`, repair login in the same browser profile and run the command in `errors[].solution`. For interrupted runs, damaged state, or caption gaps, read [`references/archive-state.md`](references/archive-state.md).
+- On `blackboard.browser_session_required`, repair login in the same browser profile and run the command in `errors[].solution`. Optional YouTube/TED caption acquisition uses the `yt-dlp` Python package (`yt_dlp`); for interrupted runs, damaged state, or caption gaps, read [`references/archive-state.md`](references/archive-state.md).
 
 ## 4. Reviewed archive changes
 

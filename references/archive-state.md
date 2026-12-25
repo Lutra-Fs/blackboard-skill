@@ -31,7 +31,7 @@ Read this section when archive identity or registered state is missing or damage
 
 Read this section when YouTube or TED captions are missing.
 
-Acquisition requests source-provided English captions via `yt-dlp`. Check the resource's `status` first, then inspect `video.json` (located via `files`) when `no-captions` was recorded; its `caption_probe` holds `checked_at`, available language tags, and `reason`.
+Acquisition requests source-provided English captions via the `yt-dlp` Python package (`yt_dlp`). Check the resource's `status` first, then inspect `video.json` (located via `files`) when `no-captions` was recorded; its `caption_probe` holds `checked_at`, available language tags, and `reason`.
 
 | Field and value | Meaning and next action |
 |---|---|

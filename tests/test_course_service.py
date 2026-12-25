@@ -440,7 +440,8 @@ class IntegrationOutcomeTests(unittest.TestCase):
         metadata.assert_called_once()
         self.assertEqual(metadata.call_args.args, (url,))
         self.assertIsNone(metadata.call_args.kwargs['cookies_browser'])
-        self.assertIsNot(metadata.call_args.kwargs['runner'], session.runner)
+        self.assertNotIn('runner', metadata.call_args.kwargs)
+        session.runner.run.assert_not_called()
         self.assertEqual(save_transcripts.call_args.kwargs['cookies_browser'],'firefox')
     def test_file_pagination(self):
         self.capture()

@@ -247,24 +247,32 @@ class YouTubeProvider(Provider):
         def video(stage):
             canonical = yt.canonical_viewer_url(link.url)
             configured_browser = ctx.request.youtube_cookies_browser or None
-            used_cookies_browser: str | None = None
-            runner = ctx.runner
             from .runtime import CommandExecutionError
-            try:
-                meta = yt.fetch_video_metadata(canonical, cookies_browser=None, runner=runner)
-            except CommandExecutionError:
-                if not configured_browser:
-                    raise
-                used_cookies_browser = configured_browser
-                meta = yt.fetch_video_metadata(canonical, cookies_browser=configured_browser, runner=runner)
-            return yt.save_transcripts(
-                replace(link, course_root=stage),
-                meta,
-                languages=['en'],
-                cookies_browser=configured_browser,
-                used_cookies_browser=used_cookies_browser,
-                runner=runner,
-            )
+            with yt.TranscriptSession(canonical, cookies_browser=None) as public_session:
+                try:
+                    meta = yt.fetch_video_metadata(canonical, cookies_browser=None, session=public_session)
+                except CommandExecutionError:
+                    if not configured_browser:
+                        raise
+                else:
+                    return yt.save_transcripts(
+                        replace(link, course_root=stage),
+                        meta,
+                        languages=['en'],
+                        cookies_browser=configured_browser,
+                        used_cookies_browser=None,
+                        session=public_session,
+                    )
+            with yt.TranscriptSession(canonical, cookies_browser=configured_browser) as auth_session:
+                meta = yt.fetch_video_metadata(canonical, cookies_browser=configured_browser, session=auth_session)
+                return yt.save_transcripts(
+                    replace(link, course_root=stage),
+                    meta,
+                    languages=['en'],
+                    cookies_browser=configured_browser,
+                    used_cookies_browser=configured_browser,
+                    session=auth_session,
+                )
         return video
 
 

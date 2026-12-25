@@ -41,7 +41,7 @@ Install browser tools and optional caption tools separately.
 |---|---|
 | Python 3.11 or later on macOS or Linux | Use the CLI. Archive writer locks use POSIX `fcntl`. |
 | `ego-browser`, `browser-use`, or `kimi-webbridge` | Send protected requests through a signed-in browser. |
-| `yt-dlp` on `PATH` | Get optional YouTube and TED captions. |
+| `yt-dlp` Python package (`import yt_dlp`) | Get optional YouTube and TED captions (`python3 -m pip install yt-dlp`). |
 | System `file` command | Identify external document types. |
 
 The core CLI uses the Python standard library.

@@ -1,13 +1,13 @@
 """Single subprocess boundary for every external command the skill runs.
 
 Both subprocess entry points live on :class:`CommandRunner`: the raising
-:meth:`CommandRunner.run` used by downloader/provider code (yt-dlp, ``file``,
-helpers in external_documents/youtube_transcripts) and the
-non-raising :meth:`CommandRunner.run_cli` used by the CLI browser backends in
-:mod:`browser_backend` (ego-browser, browser-use). Launch and
-timeout failures become ordinary values or exceptions at this one boundary,
-and child environments are sanitized here once (:func:`_clean_child_env`) so
-external interpreters never inherit this project's ``PYTHONPATH``/``PYTHONHOME``.
+:meth:`CommandRunner.run` used by downloader/provider helpers (``file`` in
+``external_documents``) and the non-raising :meth:`CommandRunner.run_cli`
+used by the CLI browser backends in :mod:`browser_backend` (ego-browser,
+browser-use). Launch and timeout failures become ordinary values or exceptions
+at this one boundary, and child environments are sanitized here once
+(:func:`_clean_child_env`) so external interpreters never inherit this
+project's ``PYTHONPATH``/``PYTHONHOME``.
 """
 
 from __future__ import annotations

@@ -39,3 +39,20 @@ class TedSchemaTests(unittest.TestCase):
             with self.subTest(current=current):
                 result = self.bridge({"videoPlayerData": current})
                 self.assertNotIn("playerData", result)
+
+    def test_plugin_dir_registration_loads_ted_schema_extractor_in_youtubedl(self):
+        import sys
+        import yt_dlp
+
+        script_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from blackboard import youtube_transcripts as yt
+
+        yt._ensure_ytdlp_plugins(yt_dlp)
+        expected_dir = str(Path(yt.__file__).with_name("ytdlp-plugins"))
+        self.assertIn(expected_dir, yt_dlp.globals.plugin_dirs.value)
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            ted_ie = ydl.get_info_extractor("TedTalk")
+            self.assertEqual(type(ted_ie).__name__, "TedTalkSchemaIE")
+            self.assertEqual(ted_ie.IE_NAME, "TedTalk+blackboard_ted_schema")

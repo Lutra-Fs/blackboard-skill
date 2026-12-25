@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import builtins
+import contextlib
+import http.server
+import io
 import json
-import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -179,123 +183,317 @@ class CookieFallbackTests(unittest.TestCase):
         self.assertEqual(fetch.call_args.args[1], ["en"])
         self.assertEqual(fetch.call_args.kwargs["cookies_browser"], "firefox")
 
-    def test_batched_fetch_transcripts_downloads_two_languages_in_one_spawn(self):
+    def test_batched_fetch_transcripts_downloads_two_languages_in_one_session(self):
         vtt = CaptionProjectionTests.SAMPLE_VTT
-        meta = {"title": "Lecture 1", "subtitles": {"en": [], "es": []}, "automatic_captions": {}}
-        calls: list[list[str]] = []
+        meta = {
+            "title": "Lecture 1",
+            "subtitles": {
+                "en": [{"ext": "json3", "url": "https://example.test/en.json3"}, {"ext": "vtt", "url": "https://example.test/en.vtt"}],
+                "es": [{"ext": "vtt", "url": "https://example.test/es.vtt"}],
+            },
+            "automatic_captions": {},
+        }
+        created_opts: list[dict] = []
+        downloaded_urls: list[str] = []
 
-        class FakeRunner:
-            def run(self, cmd, *, cwd=None, check=True, timeout=None):
-                calls.append(list(cmd))
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                langs = cmd[cmd.index("--sub-langs") + 1].split(",")
-                for lang in langs:
-                    out_prefix.with_name(f"{out_prefix.name}.{lang}.vtt").write_text(vtt, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                created_opts.append(dict(opts))
+
+            def dl(self, name, info, subtitle=False):
+                self.assert_subtitle = subtitle
+                downloaded_urls.append(info["url"])
+                Path(name).write_text(vtt, encoding="utf-8")
+                return True
+
+            def close(self):
+                pass
+
+        fake_yt_dlp = SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=SimpleNamespace(YoutubeDLError=RuntimeError),
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             link = yt.YouTubeLink("https://www.youtube.com/watch?v=abc123", course_root=Path(tmpdir))
-            result = yt.save_transcripts(
-                link, meta, languages=["en", "es"], cookies_browser=None, runner=FakeRunner()
-            )
+            with patch.object(yt, "_import_yt_dlp", return_value=fake_yt_dlp):
+                result = yt.save_transcripts(
+                    link, meta, languages=["en", "es"], cookies_browser=None
+                )
             out = Path(result["out_dir"])
             self.assertTrue((out / "captions_en.json").exists())
             self.assertTrue((out / "captions_es.json").exists())
             summary = json.loads((out / "video.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["caption_languages"], ["en", "es"])
         self.assertEqual(result["status"], "downloaded")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][calls[0].index("--sub-langs") + 1], "en,es")
+        self.assertEqual(len(created_opts), 1)
+        self.assertNotIn("cookiesfrombrowser", created_opts[0])
+        self.assertEqual(downloaded_urls, ["https://example.test/en.vtt", "https://example.test/es.vtt"])
 
     def test_partial_batch_preserves_written_vtt_and_retries_only_missing_languages(self):
         vtt = CaptionProjectionTests.SAMPLE_VTT
-        meta = {"title": "Lecture 1", "subtitles": {"en": [], "es": []}, "automatic_captions": {}}
-        calls: list[list[str]] = []
+        meta = {
+            "title": "Lecture 1",
+            "subtitles": {
+                "en": [{"ext": "vtt", "url": "https://example.test/en.vtt"}],
+                "es": [{"ext": "vtt", "url": "https://example.test/es.vtt"}],
+            },
+            "automatic_captions": {},
+        }
+        created_opts: list[dict] = []
+        extract_calls: list[tuple[str, bool]] = []
+        downloaded_urls: list[tuple[bool, str]] = []
 
-        class FakeRunner:
-            def run(self, cmd, *, cwd=None, check=True, timeout=None):
-                calls.append(list(cmd))
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                has_cookies = "--cookies-from-browser" in cmd
-                if not has_cookies:
-                    # Partial failure: en succeeds, es fails, yt-dlp exits non-zero.
-                    out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
-                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="partial failure")
-                langs = cmd[cmd.index("--sub-langs") + 1].split(",")
-                for lang in langs:
-                    out_prefix.with_name(f"{out_prefix.name}.{lang}.vtt").write_text(vtt, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        class FakeYdlError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                self.opts = dict(opts)
+                created_opts.append(self.opts)
+
+            def extract_info(self, url, download=False):
+                extract_calls.append((url, download))
+                return meta
+
+            def dl(self, name, info, subtitle=False):
+                has_cookies = "cookiesfrombrowser" in self.opts
+                downloaded_urls.append((has_cookies, info["url"]))
+                if not has_cookies and info["url"].endswith("es.vtt"):
+                    raise FakeYdlError("429 Too Many Requests")
+                Path(name).write_text(vtt, encoding="utf-8")
+                return True
+
+            def close(self):
+                pass
+
+        fake_yt_dlp = SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=SimpleNamespace(YoutubeDLError=FakeYdlError),
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             link = yt.YouTubeLink("https://www.youtube.com/watch?v=abc123", course_root=Path(tmpdir))
-            result = yt.save_transcripts(
-                link, meta, languages=["en", "es"], cookies_browser="firefox", runner=FakeRunner()
-            )
+            with patch.object(yt, "_import_yt_dlp", return_value=fake_yt_dlp):
+                result = yt.save_transcripts(
+                    link, meta, languages=["en", "es"], cookies_browser="firefox"
+                )
             out = Path(result["out_dir"])
             self.assertTrue((out / "captions_en.json").exists())
             self.assertTrue((out / "captions_es.json").exists())
         self.assertEqual(result["status"], "downloaded")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][calls[0].index("--sub-langs") + 1], "en,es")
-        self.assertNotIn("--cookies-from-browser", calls[0])
-        self.assertEqual(calls[1][calls[1].index("--sub-langs") + 1], "es")
-        self.assertIn("--cookies-from-browser", calls[1])
+        self.assertEqual(len(created_opts), 2)
+        self.assertNotIn("cookiesfrombrowser", created_opts[0])
+        self.assertEqual(created_opts[1]["cookiesfrombrowser"], ("firefox", None, None, None))
+        # Retry with cookies re-extracts metadata once and downloads only the missing track (es).
+        self.assertEqual(extract_calls, [("https://www.youtube.com/watch?v=abc123", False)])
+        self.assertEqual(
+            downloaded_urls,
+            [
+                (False, "https://example.test/en.vtt"),
+                (False, "https://example.test/es.vtt"),
+                (True, "https://example.test/es.vtt"),
+            ],
+        )
 
-    def test_youtube_provider_propagates_cookie_fallback_to_single_subtitle_spawn(self):
+    def test_youtube_provider_propagates_cookie_fallback_and_reuses_authenticated_session(self):
         vtt = CaptionProjectionTests.SAMPLE_VTT
-        meta = {"title": "Gated Lecture", "subtitles": {"en": []}, "automatic_captions": {}}
-        calls: list[list[str]] = []
+        meta = {
+            "title": "Gated Lecture",
+            "subtitles": {"en": [{"ext": "vtt", "url": "https://example.test/en.vtt"}]},
+            "automatic_captions": {},
+        }
+        created_opts: list[dict] = []
+        extract_calls: list[tuple[bool, str]] = []
+        dl_calls: list[tuple[bool, str]] = []
+        closed_count = 0
 
-        class CookieGatedRunner:
-            def run(self, cmd, *, cwd=None, check=True, timeout=None):
-                calls.append(list(cmd))
-                has_cookies = "--cookies-from-browser" in cmd
+        class FakeYdlError(Exception):
+            pass
+
+        class CookieGatedYoutubeDL:
+            def __init__(self, opts):
+                self.opts = dict(opts)
+                created_opts.append(self.opts)
+
+            def extract_info(self, url, download=False):
+                has_cookies = "cookiesfrombrowser" in self.opts
+                extract_calls.append((has_cookies, url))
                 if not has_cookies:
-                    if check:
-                        raise CommandExecutionError("Sign in to confirm you're not a bot")
-                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Sign in required")
-                if "--dump-json" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta) + "\n", stderr="")
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                langs = cmd[cmd.index("--sub-langs") + 1].split(",")
-                for lang in langs:
-                    out_prefix.with_name(f"{out_prefix.name}.{lang}.vtt").write_text(vtt, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    raise FakeYdlError("Sign in to confirm you're not a bot")
+                return meta
+
+            def dl(self, name, info, subtitle=False):
+                has_cookies = "cookiesfrombrowser" in self.opts
+                dl_calls.append((has_cookies, info["url"]))
+                Path(name).write_text(vtt, encoding="utf-8")
+                return True
+
+            def close(self):
+                nonlocal closed_count
+                closed_count += 1
+
+        fake_yt_dlp = SimpleNamespace(
+            YoutubeDL=CookieGatedYoutubeDL,
+            utils=SimpleNamespace(YoutubeDLError=FakeYdlError),
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             stage = Path(tmpdir)
             link = yt.YouTubeLink("https://www.youtube.com/watch?v=abc123", course_root=stage)
             ctx = SimpleNamespace(
                 request=SimpleNamespace(youtube_cookies_browser="firefox"),
-                runner=CookieGatedRunner(),
             )
             resource = {"source": link}
-            build_fn = providers.YouTubeProvider().build(ctx, resource)
-            result = build_fn(stage)
+            with patch.object(yt, "_import_yt_dlp", return_value=fake_yt_dlp):
+                build_fn = providers.YouTubeProvider().build(ctx, resource)
+                result = build_fn(stage)
         self.assertEqual(result["status"], "downloaded")
-        # 1 failed unauthenticated metadata + 1 authenticated metadata + 1 authenticated subtitle
-        self.assertEqual(len(calls), 3)
-        subtitle_calls = [cmd for cmd in calls if "--write-subs" in cmd]
-        self.assertEqual(len(subtitle_calls), 1)
-        self.assertIn("--cookies-from-browser", subtitle_calls[0])
-        self.assertEqual(subtitle_calls[0][subtitle_calls[0].index("--cookies-from-browser") + 1], "firefox")
+        # 1 failed unauthenticated session + 1 authenticated session reused for both metadata & subtitle
+        self.assertEqual(len(created_opts), 2)
+        self.assertNotIn("cookiesfrombrowser", created_opts[0])
+        self.assertEqual(created_opts[1]["cookiesfrombrowser"], ("firefox", None, None, None))
+        self.assertEqual(
+            extract_calls,
+            [
+                (False, "https://www.youtube.com/watch?v=abc123"),
+                (True, "https://www.youtube.com/watch?v=abc123"),
+            ],
+        )
+        self.assertEqual(dl_calls, [(True, "https://example.test/en.vtt")])
+        self.assertEqual(closed_count, 2)
 
     def test_fetch_transcript_wrapper_returns_single_language(self):
         vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {
+            "title": "Lecture",
+            "subtitles": {"en": [{"ext": "vtt", "url": "https://example.test/en.vtt"}]},
+            "automatic_captions": {},
+        }
 
-        class FakeRunner:
-            def run(self, cmd, *, cwd=None, check=True, timeout=None):
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        class FakeYoutubeDL:
+            def __init__(self, opts):
+                self.opts = opts
 
-        fetched = yt.fetch_transcript(
-            "https://www.youtube.com/watch?v=abc123",
-            "en",
-            cookies_browser=None,
-            runner=FakeRunner(),
+            def extract_info(self, url, download=False):
+                return meta
+
+            def dl(self, name, info, subtitle=False):
+                Path(name).write_text(vtt, encoding="utf-8")
+                return True
+
+            def close(self):
+                pass
+
+        fake_yt_dlp = SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=SimpleNamespace(YoutubeDLError=RuntimeError),
         )
+        with patch.object(yt, "_import_yt_dlp", return_value=fake_yt_dlp):
+            fetched = yt.fetch_transcript(
+                "https://www.youtube.com/watch?v=abc123",
+                "en",
+                cookies_browser=None,
+            )
         self.assertEqual(fetched, ("vtt", vtt))
+
+    def test_missing_yt_dlp_raises_actionable_command_execution_error(self):
+        real_import = builtins.__import__
+
+        def block_yt_dlp(name, *args, **kwargs):
+            if name == "yt_dlp" or name.startswith("yt_dlp."):
+                raise ModuleNotFoundError("No module named 'yt_dlp'")
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(builtins, "__import__", side_effect=block_yt_dlp):
+            with self.assertRaises(CommandExecutionError) as cm:
+                yt.fetch_video_metadata("https://www.youtube.com/watch?v=abc123", cookies_browser=None)
+        self.assertIn("pip install yt-dlp", str(cm.exception))
+
+    def test_cookies_browser_spec_parsing(self):
+        self.assertEqual(yt._parse_cookies_browser("firefox"), ("firefox", None, None, None))
+        self.assertEqual(yt._parse_cookies_browser("Chrome:Profile 1"), ("chrome", "Profile 1", None, None))
+        self.assertEqual(
+            yt._parse_cookies_browser("firefox+gnomekeyring:default::Work"),
+            ("firefox", "default", "GNOMEKEYRING", "Work"),
+        )
+        with self.assertRaises(CommandExecutionError):
+            yt._parse_cookies_browser("   ")
+
+    def test_inline_subtitle_data_is_used_without_downloading(self):
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {
+            "title": "Inline Lecture",
+            "subtitles": {"en": [{"ext": "vtt", "data": vtt}]},
+            "automatic_captions": {},
+        }
+
+        class NoDownloadYoutubeDL:
+            def __init__(self, opts):
+                pass
+
+            def dl(self, name, info, subtitle=False):
+                raise AssertionError("dl should not be called for inline subtitle data")
+
+            def close(self):
+                pass
+
+        fake_yt_dlp = SimpleNamespace(
+            YoutubeDL=NoDownloadYoutubeDL,
+            utils=SimpleNamespace(YoutubeDLError=RuntimeError),
+        )
+        with patch.object(yt, "_import_yt_dlp", return_value=fake_yt_dlp):
+            fetched = yt.fetch_transcript(
+                "https://www.youtube.com/watch?v=abc123",
+                "en",
+                cookies_browser=None,
+                meta=meta,
+            )
+        self.assertEqual(fetched, ("vtt", vtt))
+
+    def test_real_yt_dlp_downloads_vtt_silently_over_local_http(self):
+        try:
+            import yt_dlp  # noqa: F401
+        except ImportError:
+            self.skipTest("yt_dlp is not installed in this interpreter")
+
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/vtt")
+                self.end_headers()
+                self.wfile.write(vtt.encode("utf-8"))
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            meta = {
+                "title": "Local HTTP Lecture",
+                "subtitles": {"en": [{"ext": "vtt", "url": f"http://127.0.0.1:{port}/en.vtt"}]},
+                "automatic_captions": {},
+            }
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                fetched = yt.fetch_transcript(
+                    "https://www.youtube.com/watch?v=abc123",
+                    "en",
+                    cookies_browser=None,
+                    meta=meta,
+                )
+            self.assertEqual(fetched, ("vtt", vtt))
+            self.assertEqual(stdout_buf.getvalue(), "")
+            self.assertEqual(stderr_buf.getvalue(), "")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TrackSelectionTests(unittest.TestCase):

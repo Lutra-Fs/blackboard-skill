@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import json
+import importlib
 import re
-import shutil
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from .archive_io import (
@@ -22,18 +21,145 @@ from .url_policy import is_video_transcript_url
 
 from .sync_models import Page
 
-if TYPE_CHECKING:
-    from .runtime import CommandRunner
-
 # Default English includes regional tags and the original automatic track.
 # Select one available track per requested language, preferring manual captions;
 # do not fetch every translation or infer absence from an exact-tag mismatch.
 DEFAULT_LANGUAGES = ("en",)
 
-# yt-dlp is the single subprocess boundary for YouTube capture. It reads the
-# browser cookie jar in-memory (no file is written) and exits with a non-zero
-# code on bot-detection or a missing video.
-YT_DLP_BIN = shutil.which("yt-dlp") or "yt-dlp"
+_COOKIES_BROWSER_RE = re.compile(
+    r"""(?x)
+    (?P<name>[^+:]+)
+    (?:\s*\+\s*(?P<keyring>[^:]+))?
+    (?:\s*:\s*(?!:)(?P<profile>.+?))?
+    (?:\s*::\s*(?P<container>.+))?
+    """
+)
+
+
+class _SilentLogger:
+    """Suppress yt_dlp console output so CLI JSON stdout stays unpolluted."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        pass
+
+
+def _import_yt_dlp() -> Any:
+    from .runtime import CommandExecutionError
+
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise CommandExecutionError(
+            "yt-dlp Python package is not installed; install it with `python3 -m pip install yt-dlp`"
+        ) from exc
+    return yt_dlp
+
+
+def _ensure_ytdlp_plugins(yt_dlp_mod: Any) -> None:
+    """Register the bundled TED schema compatibility plugin directory with yt_dlp."""
+    plugins_dir = str(Path(__file__).with_name("ytdlp-plugins"))
+    globals_mod = getattr(yt_dlp_mod, "globals", None)
+    if globals_mod is None or not hasattr(globals_mod, "plugin_dirs"):
+        return
+    plugin_dirs = globals_mod.plugin_dirs
+    if plugins_dir not in plugin_dirs.value:
+        plugin_dirs.value.append(plugins_dir)
+        all_loaded = getattr(globals_mod, "all_plugins_loaded", None)
+        plugins_mod = getattr(yt_dlp_mod, "plugins", None)
+        if getattr(all_loaded, "value", False) and plugins_mod is not None:
+            importlib.invalidate_caches()
+            plugins_mod.load_all_plugins()
+
+
+def _parse_cookies_browser(cookies_browser: str) -> tuple[str, str | None, str | None, str | None]:
+    """Parse yt-dlp's BROWSER[+KEYRING][:PROFILE][::CONTAINER] syntax into a YoutubeDL tuple."""
+    from .runtime import CommandExecutionError
+
+    spec = cookies_browser.strip()
+    match = _COOKIES_BROWSER_RE.fullmatch(spec)
+    if match is None:
+        raise CommandExecutionError(f"invalid cookies-from-browser specification: {cookies_browser!r}")
+    browser_name, keyring, profile, container = match.group("name", "keyring", "profile", "container")
+    return (
+        browser_name.strip().lower(),
+        profile.strip() if profile is not None else None,
+        keyring.strip().upper() if keyring is not None else None,
+        container.strip() if container is not None else None,
+    )
+
+
+def _build_ydl_options(cookies_browser: str | None) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "logger": _SilentLogger(),
+    }
+    if cookies_browser:
+        opts["cookiesfrombrowser"] = _parse_cookies_browser(cookies_browser)
+    return opts
+
+
+def _ydl_error_types(yt_dlp_mod: Any) -> tuple[type[BaseException], ...]:
+    utils_mod = getattr(yt_dlp_mod, "utils", None)
+    ydl_error = getattr(utils_mod, "YoutubeDLError", None)
+    if isinstance(ydl_error, type) and issubclass(ydl_error, BaseException):
+        return (ydl_error, OSError, ValueError)
+    return (RuntimeError, OSError, ValueError)
+
+
+class TranscriptSession:
+    """Lazily initialized yt_dlp.YoutubeDL session reusing cookies across metadata and subtitle downloads."""
+
+    def __init__(self, canonical_url: str, *, cookies_browser: str | None = None) -> None:
+        self.canonical_url = canonical_url
+        self.cookies_browser = cookies_browser
+        self._yt_dlp: Any = None
+        self._ydl: Any = None
+
+    def get_ydl(self) -> Any:
+        from .runtime import CommandExecutionError
+
+        if self._ydl is None:
+            yt_dlp_mod = _import_yt_dlp()
+            _ensure_ytdlp_plugins(yt_dlp_mod)
+            opts = _build_ydl_options(self.cookies_browser)
+            error_types = _ydl_error_types(yt_dlp_mod)
+            try:
+                self._ydl = yt_dlp_mod.YoutubeDL(opts)
+            except error_types as exc:
+                raise CommandExecutionError(f"yt-dlp could not initialize session: {exc}") from exc
+            self._yt_dlp = yt_dlp_mod
+        return self._ydl
+
+    @property
+    def error_types(self) -> tuple[type[BaseException], ...]:
+        return _ydl_error_types(self._yt_dlp)
+
+    def close(self) -> None:
+        ydl = self._ydl
+        self._ydl = None
+        if ydl is not None:
+            close_fn = getattr(ydl, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> TranscriptSession:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)
@@ -125,35 +251,37 @@ def iter_youtube_links(root: Path, *, pages: list[Page]) -> list[YouTubeLink]:
     return list(links.values())
 
 
-def _ytdlp_base(cookies_browser: str | None, canonical_url: str) -> list[str]:
-    cmd = [YT_DLP_BIN, "--no-warnings", "--no-playlist"]
-    if urlparse(canonical_url).hostname == "www.ted.com":
-        # A per-command plugin bridges the proven TED schema change.
-        # Global yt-dlp and unrelated YouTube invocations stay untouched.
-        plugins = Path(__file__).with_name("ytdlp-plugins")
-        cmd.extend(["--plugin-dirs", str(plugins)])
-    if cookies_browser:
-        cmd.extend(["--cookies-from-browser", cookies_browser])
-    return cmd
-
-
-def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, runner: CommandRunner | None = None) -> dict[str, Any]:
-    """Return yt-dlp's full --dump-json payload for a canonical video URL.
+def fetch_video_metadata(
+    canonical_url: str,
+    *,
+    cookies_browser: str | None,
+    session: TranscriptSession | None = None,
+) -> dict[str, Any]:
+    """Return yt_dlp's extracted info dict for a canonical video URL.
 
     The raw payload is the untrusted upstream response; callers consume it only
     through :func:`safe_video_summary`, which projects it onto an allowlist.
-    yt-dlp selects the correct extractor (YouTube or TED) from the URL host.
+    yt_dlp selects the correct extractor (YouTube or TED) from the URL host.
     """
-    from .runtime import CommandExecutionError, CommandRunner
+    from .runtime import CommandExecutionError
 
     if not canonical_url:
         raise CommandExecutionError("youtube fetch requested with empty canonical URL")
-    runner = runner or CommandRunner()
-    result = runner.run(_ytdlp_base(cookies_browser, canonical_url) + ["--skip-download", "--dump-json", canonical_url], check=True, timeout=120)
-    try:
-        return json.loads(result.stdout.splitlines()[-1])
-    except (ValueError, IndexError) as exc:
-        raise CommandExecutionError(f"yt-dlp returned no JSON for {canonical_url}: {exc}") from exc
+
+    def _extract(active: TranscriptSession) -> dict[str, Any]:
+        ydl = active.get_ydl()
+        try:
+            info = ydl.extract_info(canonical_url, download=False)
+        except active.error_types as exc:
+            raise CommandExecutionError(f"yt-dlp failed for {canonical_url}: {exc}") from exc
+        if not isinstance(info, dict):
+            raise CommandExecutionError(f"yt-dlp returned no metadata for {canonical_url}")
+        return info
+
+    if session is not None:
+        return _extract(session)
+    with TranscriptSession(canonical_url, cookies_browser=cookies_browser) as owned:
+        return _extract(owned)
 
 
 def fetch_subtitle_languages(meta: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -162,56 +290,120 @@ def fetch_subtitle_languages(meta: dict[str, Any]) -> tuple[list[str], list[str]
     return manual, automatic
 
 
+def _pick_subtitle_format(formats: Any) -> dict[str, Any] | None:
+    if not isinstance(formats, Sequence) or isinstance(formats, (str, bytes)):
+        return None
+    valid = [
+        item for item in formats
+        if isinstance(item, dict) and (item.get("url") or item.get("data") is not None)
+    ]
+    if not valid:
+        return None
+    vtt_matches = [item for item in valid if item.get("ext") == "vtt"]
+    return vtt_matches[-1] if vtt_matches else valid[-1]
+
+
+def _select_track_entry(
+    meta: dict[str, Any],
+    language: str,
+    *,
+    source: str | None = None,
+) -> dict[str, Any] | None:
+    subtitles = meta.get("subtitles") or {}
+    automatic = meta.get("automatic_captions") or {}
+    if source == "manual":
+        return _pick_subtitle_format(subtitles.get(language))
+    if source == "automatic":
+        return _pick_subtitle_format(automatic.get(language))
+    return _pick_subtitle_format(subtitles.get(language)) or _pick_subtitle_format(automatic.get(language))
+
+
+def _download_track_vtt(
+    ydl: Any,
+    error_types: tuple[type[BaseException], ...],
+    meta: dict[str, Any],
+    language: str,
+    *,
+    source: str | None,
+    workdir: Path,
+) -> str | None:
+    sub_info = _select_track_entry(meta, language, source=source)
+    if sub_info is None:
+        return None
+    inline_data = sub_info.get("data")
+    if inline_data is not None:
+        body = str(inline_data)
+        return body if body.strip() else None
+    sub_copy = dict(sub_info)
+    if meta.get("http_headers") is not None:
+        sub_copy.setdefault("http_headers", meta.get("http_headers"))
+    target = workdir / f"transcript.{safe_artifact_name(language, fallback='track')}.vtt"
+    try:
+        ydl.dl(str(target), sub_copy, subtitle=True)
+    except error_types:
+        return None
+    if not target.is_file():
+        return None
+    body = target.read_text(encoding="utf-8", errors="replace")
+    return body if body.strip() else None
+
+
 def fetch_transcripts(
     canonical_url: str,
     languages: Sequence[str],
     *,
     cookies_browser: str | None,
-    runner: CommandRunner | None = None,
+    meta: dict[str, Any] | None = None,
+    tracks: Sequence[dict[str, str]] | None = None,
+    session: TranscriptSession | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Download one or more language tracks in a single yt-dlp invocation.
+    """Download one or more selected language tracks using yt_dlp in-process.
 
-    Writes ``<workdir>/transcript.<lang>.vtt`` and returns a mapping of
-    ``language -> ("vtt", body)`` for every non-empty VTT file produced,
-    preserving partial results even when yt-dlp exits non-zero.
+    Reuses ``session`` (and its loaded cookie jar) and ``meta`` when supplied,
+    downloading only the exact requested language tracks and preserving partial
+    results if an individual track fails.
     """
-    from .runtime import CommandRunner
-
     requested = list(dict.fromkeys(language for language in languages if language))
     if not requested:
         return {}
-    runner = runner or CommandRunner()
-    fetched: dict[str, tuple[str, str]] = {}
-    with tempfile.TemporaryDirectory(prefix="youtube-transcript-") as workdir:
-        workdir_path = Path(workdir)
-        out_template = str(workdir_path / "transcript")
-        runner.run(
-            _ytdlp_base(cookies_browser, canonical_url)
-            + [
-                "--skip-download",
-                "--write-subs",
-                "--write-auto-subs",
-                "--sub-langs", ",".join(requested),
-                "--sub-format", "vtt",
-                "-o", out_template,
-                canonical_url,
-            ],
-            check=False,
-            timeout=120,
-        )
-        for language in requested:
-            candidate = workdir_path / f"transcript.{language}.vtt"
-            if candidate.is_file():
-                body = candidate.read_text(encoding="utf-8", errors="replace")
-                if body.strip():
+    source_by_language = {
+        track["language"]: track.get("source")
+        for track in (tracks or ())
+        if isinstance(track, dict) and track.get("language")
+    }
+
+    def _download(active: TranscriptSession) -> dict[str, tuple[str, str]]:
+        ydl = active.get_ydl()
+        error_types = active.error_types
+        active_meta = meta
+        if active_meta is None:
+            try:
+                extracted = ydl.extract_info(canonical_url, download=False)
+            except error_types:
+                return {}
+            if not isinstance(extracted, dict):
+                return {}
+            active_meta = extracted
+        fetched: dict[str, tuple[str, str]] = {}
+        with tempfile.TemporaryDirectory(prefix="youtube-transcript-") as workdir:
+            workdir_path = Path(workdir)
+            for language in requested:
+                body = _download_track_vtt(
+                    ydl,
+                    error_types,
+                    active_meta,
+                    language,
+                    source=source_by_language.get(language),
+                    workdir=workdir_path,
+                )
+                if body is not None:
                     fetched[language] = ("vtt", body)
-        if len(requested) == 1 and requested[0] not in fetched:
-            for candidate in sorted(workdir_path.glob("*.vtt")):
-                body = candidate.read_text(encoding="utf-8", errors="replace")
-                if body.strip():
-                    fetched[requested[0]] = ("vtt", body)
-                    break
-    return fetched
+        return fetched
+
+    if session is not None:
+        return _download(session)
+    with TranscriptSession(canonical_url, cookies_browser=cookies_browser) as owned:
+        return _download(owned)
 
 
 def fetch_transcript(
@@ -219,18 +411,20 @@ def fetch_transcript(
     language: str,
     *,
     cookies_browser: str | None,
-    runner: CommandRunner | None = None,
+    meta: dict[str, Any] | None = None,
+    session: TranscriptSession | None = None,
 ) -> tuple[str, str] | None:
     """Download one language track and return ``(format, vtt_body)``.
 
     Prefers a manual caption track over auto-generated captions. Returns None
-    when yt-dlp cannot produce a VTT body for the requested language.
+    when yt_dlp cannot produce a VTT body for the requested language.
     """
     fetched = fetch_transcripts(
         canonical_url,
         [language],
         cookies_browser=cookies_browser,
-        runner=runner,
+        meta=meta,
+        session=session,
     )
     return fetched.get(language)
 
@@ -358,7 +552,7 @@ def save_transcripts(
     languages: list[str],
     cookies_browser: str | None,
     used_cookies_browser: str | None = None,
-    runner: CommandRunner | None = None,
+    session: TranscriptSession | None = None,
 ) -> dict[str, Any]:
     canonical_url = canonical_viewer_url(link.url)
     video_id = link.video_id
@@ -392,23 +586,30 @@ def save_transcripts(
                 canonical_url,
                 planned_captions,
                 cookies_browser=used_cookies_browser,
-                runner=runner,
+                meta=meta,
+                tracks=planned_tracks,
+                session=session,
             )
         else:
             fetched_by_language = fetch_transcripts(
                 canonical_url,
                 planned_captions,
                 cookies_browser=None,
-                runner=runner,
+                meta=meta,
+                tracks=planned_tracks,
+                session=session,
             )
             missing = [language for language in planned_captions if language not in fetched_by_language]
             if missing and cookies_browser:
+                missing_tracks = [track for track in planned_tracks if track["language"] in missing]
                 fetched_by_language.update(
                     fetch_transcripts(
                         canonical_url,
                         missing,
                         cookies_browser=cookies_browser,
-                        runner=runner,
+                        meta=None,
+                        tracks=missing_tracks,
+                        session=None,
                     )
                 )
     for language in planned_captions:
