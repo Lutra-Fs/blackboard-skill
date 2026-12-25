@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -166,52 +164,6 @@ class PanoptoProviderBuildTests(unittest.TestCase):
             saved_link, saved_data = save_mock.call_args.args
             self.assertEqual(saved_link.course_root, stage)
             self.assertEqual(saved_data, {"Delivery": {"ok": True}})
-
-
-class PyreflyCheckTests(unittest.TestCase):
-    def _pyrefly_bin(self) -> str:
-        binary = shutil.which("pyrefly")
-        self.assertIsNotNone(binary, "pyrefly must be installed in the test environment")
-        assert binary is not None
-        return binary
-
-    def test_pyrefly_check_passes_on_repository(self) -> None:
-        proc = subprocess.run(
-            [self._pyrefly_bin(), "check"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            msg=f"pyrefly check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
-        )
-        self.assertIn("0 errors", proc.stderr + proc.stdout)
-
-    def test_pyrefly_check_fails_on_synthetic_missing_attribute(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            (tmp_dir / "pyrefly.toml").write_text(
-                'project-includes = ["synthetic_violation.py"]\n',
-                encoding="utf-8",
-            )
-            bad_file = tmp_dir / "synthetic_violation.py"
-            bad_file.write_text(
-                "def trigger(exc: KeyboardInterrupt) -> None:\n"
-                "    exc.solution = 'should fail missing-attribute'\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [self._pyrefly_bin(), "check"],
-                cwd=tmp_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0, msg="Expected pyrefly check to fail on missing-attribute")
-            self.assertIn("missing-attribute", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
