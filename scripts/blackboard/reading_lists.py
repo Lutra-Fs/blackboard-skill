@@ -184,16 +184,23 @@ def export_reading_list(
     formats: tuple[str, ...] = ("ris", "xlsx"),
     site_config: SiteConfig,
     refresh_credentials: Callable[[], None] | None = None,
+    resolved_cache: dict[str, tuple[str, str, int]] | None = None,
 ) -> dict[str, Any]:
     site = site_config
-    resolved = resolve_leganto_list(browser, tool, wait_seconds=wait_seconds, retry_count=retry_count, site_config=site)
-    if not resolved:
-        return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
+    cached = resolved_cache.get(tool.launch_url) if resolved_cache is not None else None
+    if cached is not None:
+        resolved = cached
+    else:
+        resolved = resolve_leganto_list(browser, tool, wait_seconds=wait_seconds, retry_count=retry_count, site_config=site)
+        if not resolved:
+            return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
+        # The LTI launch just established the Leganto session cookie. The caller
+        # supplies a refresh hook so the RIS/Excel downloads carry it.
+        if refresh_credentials is not None:
+            refresh_credentials()
+        if resolved_cache is not None:
+            resolved_cache[tool.launch_url] = resolved
     list_url, list_title, visible_count = resolved
-    # The LTI launch just established the Leganto session cookie. The caller
-    # supplies a refresh hook so the RIS/Excel downloads carry it.
-    if refresh_credentials is not None:
-        refresh_credentials()
     export_target = leganto_ris_export_target(list_url, site_config=site)
     if not export_target:
         return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-id-missing"}
