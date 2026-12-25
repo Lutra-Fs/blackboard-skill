@@ -226,7 +226,7 @@ class AgentRecoveryTests(unittest.TestCase):
             return {'status': 'downloaded'}
         with patch.object(service, 'BrowserSession', side_effect=AssertionError('Public acquisition')), \
              patch.object(providers.ext, 'download_document', side_effect=document) as download, \
-             patch.object(providers.yt, 'fetch_video_metadata', return_value={'title': 'Lecture'}), \
+             patch.object(providers.yt, 'fetch_video_and_transcripts', return_value=({'title': 'Lecture'}, {})), \
              patch.object(providers.yt, 'save_transcripts', side_effect=transcript) as captions:
             for kind in ('external-docs', 'youtube'):
                 code, payload = self.invoke('fetch', '--kind', kind)

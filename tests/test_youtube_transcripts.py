@@ -254,12 +254,13 @@ class CookieFallbackTests(unittest.TestCase):
                     if check:
                         raise CommandExecutionError("Sign in to confirm you're not a bot")
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Sign in required")
-                if "--dump-json" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta) + "\n", stderr="")
                 out_prefix = Path(cmd[cmd.index("-o") + 1])
-                langs = cmd[cmd.index("--sub-langs") + 1].split(",")
-                for lang in langs:
-                    out_prefix.with_name(f"{out_prefix.name}.{lang}.vtt").write_text(vtt, encoding="utf-8")
+                if "--write-info-json" in cmd:
+                    out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                        json.dumps(meta), encoding="utf-8"
+                    )
+                if "--write-subs" in cmd:
+                    out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -273,12 +274,181 @@ class CookieFallbackTests(unittest.TestCase):
             build_fn = providers.YouTubeProvider().build(ctx, resource)
             result = build_fn(stage)
         self.assertEqual(result["status"], "downloaded")
-        # 1 failed unauthenticated metadata + 1 authenticated metadata + 1 authenticated subtitle
-        self.assertEqual(len(calls), 3)
-        subtitle_calls = [cmd for cmd in calls if "--write-subs" in cmd]
-        self.assertEqual(len(subtitle_calls), 1)
-        self.assertIn("--cookies-from-browser", subtitle_calls[0])
-        self.assertEqual(subtitle_calls[0][subtitle_calls[0].index("--cookies-from-browser") + 1], "firefox")
+        # 1 failed unauthenticated combined attempt + 1 authenticated combined attempt
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--cookies-from-browser", calls[0])
+        self.assertIn("--write-info-json", calls[0])
+        self.assertIn("--write-subs", calls[0])
+        self.assertIn("--cookies-from-browser", calls[1])
+        self.assertEqual(calls[1][calls[1].index("--cookies-from-browser") + 1], "firefox")
+        self.assertIn("--write-info-json", calls[1])
+        self.assertIn("--write-subs", calls[1])
+
+    def test_youtube_provider_public_video_uses_single_combined_spawn(self):
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {"title": "Public Lecture", "subtitles": {"en": []}, "automatic_captions": {}}
+        calls: list[list[str]] = []
+
+        class PublicRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append(list(cmd))
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = Path(tmpdir)
+            link = yt.YouTubeLink("https://www.youtube.com/watch?v=pub123", course_root=stage)
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(youtube_cookies_browser=None),
+                runner=PublicRunner(),
+            )
+            result = providers.YouTubeProvider().build(ctx, {"source": link})(stage)
+            out = Path(result["out_dir"])
+            self.assertTrue((out / "transcript_en.vtt").exists())
+            self.assertTrue((out / "captions_en.srt").exists())
+            self.assertTrue((out / "captions_en.json").exists())
+            self.assertTrue((out / "transcript_en.md").exists())
+            self.assertTrue((out / "video.json").exists())
+            self.assertTrue((out / "source.json").exists())
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--write-info-json", calls[0])
+        self.assertIn("--write-subs", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--sub-langs") + 1], "en,en-.*")
+
+    def test_combined_capture_writes_only_selected_caption_track_from_multiple_variants(self):
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {
+            "title": "Variants Lecture",
+            "subtitles": {"en-GB": []},
+            "automatic_captions": {"en-orig": [], "en": []},
+        }
+        calls: list[list[str]] = []
+
+        class MultiVariantRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append(list(cmd))
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                for variant in ("en", "en-GB", "en-orig"):
+                    out_prefix.with_name(f"{out_prefix.name}.{variant}.vtt").write_text(vtt, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = Path(tmpdir)
+            link = yt.YouTubeLink("https://www.youtube.com/watch?v=var123", course_root=stage)
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(youtube_cookies_browser=None),
+                runner=MultiVariantRunner(),
+            )
+            result = providers.YouTubeProvider().build(ctx, {"source": link})(stage)
+            out = Path(result["out_dir"])
+            vtt_files = sorted(p.name for p in out.glob("transcript_*.vtt"))
+            summary = json.loads((out / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(vtt_files, ["transcript_en-GB.vtt"])
+        self.assertEqual(summary["caption_tracks"], [{"language": "en-GB", "source": "manual"}])
+        self.assertEqual(summary["caption_languages"], ["en-GB"])
+
+    def test_combined_capture_partial_cookie_fallback_retries_only_missing_subtitles(self):
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {"title": "Partial Gated", "subtitles": {"en-US": []}, "automatic_captions": {}}
+        calls: list[list[str]] = []
+
+        class PartialCookieRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append(list(cmd))
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                if "--cookies-from-browser" not in cmd:
+                    # Metadata succeeds unauthenticated, but subtitle download fails.
+                    out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                        json.dumps(meta), encoding="utf-8"
+                    )
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP Error 429")
+                for lang in cmd[cmd.index("--sub-langs") + 1].split(","):
+                    out_prefix.with_name(f"{out_prefix.name}.{lang}.vtt").write_text(vtt, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = Path(tmpdir)
+            link = yt.YouTubeLink("https://www.youtube.com/watch?v=part123", course_root=stage)
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(youtube_cookies_browser="firefox"),
+                runner=PartialCookieRunner(),
+            )
+            result = providers.YouTubeProvider().build(ctx, {"source": link})(stage)
+            out = Path(result["out_dir"])
+            self.assertTrue((out / "transcript_en-US.vtt").exists())
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--write-info-json", calls[0])
+        self.assertNotIn("--cookies-from-browser", calls[0])
+        self.assertNotIn("--write-info-json", calls[1])
+        self.assertIn("--cookies-from-browser", calls[1])
+        self.assertEqual(calls[1][calls[1].index("--cookies-from-browser") + 1], "firefox")
+        self.assertEqual(calls[1][calls[1].index("--sub-langs") + 1], "en-US")
+
+    def test_combined_capture_no_matching_captions_records_probe_in_one_spawn(self):
+        meta = {"title": "German Only", "subtitles": {"de-DE": []}, "automatic_captions": {}}
+        calls: list[list[str]] = []
+
+        class NoMatchRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append(list(cmd))
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = Path(tmpdir)
+            link = yt.YouTubeLink("https://www.youtube.com/watch?v=de123", course_root=stage)
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(youtube_cookies_browser="firefox"),
+                runner=NoMatchRunner(),
+            )
+            result = providers.YouTubeProvider().build(ctx, {"source": link})(stage)
+            summary = json.loads((Path(result["out_dir"]) / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "no-captions")
+        self.assertEqual(summary["caption_probe"]["reason"], "no-requested-language")
+        self.assertEqual(len(calls), 1)
+
+    def test_combined_capture_preserves_plugin_dirs_for_ted_urls(self):
+        vtt = CaptionProjectionTests.SAMPLE_VTT
+        meta = {"title": "TED Talk", "subtitles": {"en": []}, "automatic_captions": {}}
+        calls: list[list[str]] = []
+
+        class TedRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append(list(cmd))
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                out_prefix.with_name(f"{out_prefix.name}.info.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        returned_meta, prefetched = yt.fetch_video_and_transcripts(
+            "https://www.ted.com/talks/dan_meyer_math_class_needs_a_makeover",
+            ["en", "en-US"],
+            cookies_browser=None,
+            runner=TedRunner(),
+        )
+        self.assertEqual(returned_meta["title"], "TED Talk")
+        self.assertEqual(prefetched, {"en": ("vtt", vtt)})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--plugin-dirs", calls[0])
+        plugin_dir = Path(calls[0][calls[0].index("--plugin-dirs") + 1])
+        self.assertEqual(plugin_dir.name, "ytdlp-plugins")
+        self.assertEqual(calls[0][calls[0].index("--sub-langs") + 1], "en,en-.*,en-US")
 
     def test_fetch_transcript_wrapper_returns_single_language(self):
         vtt = CaptionProjectionTests.SAMPLE_VTT

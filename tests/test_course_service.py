@@ -341,15 +341,16 @@ class IntegrationOutcomeTests(unittest.TestCase):
             return {'status':'downloaded'}
         with patch.object(providers,'plan_resources',return_value=static), \
              patch.object(providers,'plan_catalog',return_value=planned), \
-             patch.object(yt,'fetch_video_metadata',return_value={'title':'Lecture'}) as metadata, \
+             patch.object(yt,'fetch_video_and_transcripts',return_value=({'title':'Lecture'},{'en':('vtt','WEBVTT\n')})) as combined, \
              patch.object(yt,'save_transcripts',side_effect=save) as save_transcripts:
             result=svc.fetch(self.root,args(kind=['youtube'],youtube_cookies_browser='firefox'),session)
         self.assertTrue(result['complete'])
-        metadata.assert_called_once()
-        self.assertEqual(metadata.call_args.args, (url,))
-        self.assertIsNone(metadata.call_args.kwargs['cookies_browser'])
-        self.assertIsNot(metadata.call_args.kwargs['runner'], session.runner)
+        combined.assert_called_once()
+        self.assertEqual(combined.call_args.args, (url, ['en']))
+        self.assertIsNone(combined.call_args.kwargs['cookies_browser'])
+        self.assertIsNot(combined.call_args.kwargs['runner'], session.runner)
         self.assertEqual(save_transcripts.call_args.kwargs['cookies_browser'],'firefox')
+        self.assertEqual(save_transcripts.call_args.kwargs['prefetched_transcripts'],{'en':('vtt','WEBVTT\n')})
     def test_file_pagination(self):
         self.capture()
         with Store(self.root,create=True) as db:

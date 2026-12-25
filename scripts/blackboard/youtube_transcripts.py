@@ -156,6 +156,82 @@ def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, run
         raise CommandExecutionError(f"yt-dlp returned no JSON for {canonical_url}: {exc}") from exc
 
 
+def _sub_langs_pattern(languages: Sequence[str]) -> str:
+    """Build a yt-dlp --sub-langs pattern list matching base tags and regional variants."""
+    patterns: list[str] = []
+    for language in languages:
+        if not language:
+            continue
+        patterns.append(language)
+        if "-" not in language:
+            patterns.append(f"{language}-.*")
+    return ",".join(dict.fromkeys(patterns))
+
+
+def fetch_video_and_transcripts(
+    canonical_url: str,
+    languages: Sequence[str],
+    *,
+    cookies_browser: str | None,
+    runner: CommandRunner | None = None,
+) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
+    """Fetch video metadata and candidate VTT subtitles in one yt-dlp invocation.
+
+    Writes ``<workdir>/transcript.info.json`` and ``<workdir>/transcript.<lang>.vtt``.
+    Raises :class:`CommandExecutionError` when ``transcript.info.json`` is missing or
+    invalid so callers can trigger cookie fallback on gated videos, while preserving
+    metadata and any non-empty VTT files produced even when yt-dlp exits non-zero.
+    """
+    from .runtime import CommandExecutionError, CommandRunner
+
+    if not canonical_url:
+        raise CommandExecutionError("youtube fetch requested with empty canonical URL")
+    runner = runner or CommandRunner()
+    sub_langs = _sub_langs_pattern(languages)
+    prefetched: dict[str, tuple[str, str]] = {}
+    with tempfile.TemporaryDirectory(prefix="youtube-capture-") as workdir:
+        workdir_path = Path(workdir)
+        out_template = str(workdir_path / "transcript")
+        cmd = _ytdlp_base(cookies_browser, canonical_url) + [
+            "--skip-download",
+            "--write-info-json",
+        ]
+        if sub_langs:
+            cmd.extend([
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs", sub_langs,
+                "--sub-format", "vtt",
+            ])
+        cmd.extend(["-o", out_template, canonical_url])
+        result = runner.run(cmd, check=False, timeout=120)
+        info_path = workdir_path / "transcript.info.json"
+        if not info_path.is_file():
+            detail = (result.stderr or result.stdout or "").strip()
+            msg = f"yt-dlp returned no info JSON for {canonical_url} (exit {result.returncode})"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise CommandExecutionError(msg)
+        try:
+            meta = json.loads(info_path.read_text(encoding="utf-8", errors="replace"))
+        except (ValueError, OSError) as exc:
+            raise CommandExecutionError(f"yt-dlp returned invalid info JSON for {canonical_url}: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise CommandExecutionError(f"yt-dlp returned non-object info JSON for {canonical_url}")
+        prefix = "transcript."
+        suffix = ".vtt"
+        for candidate in sorted(workdir_path.glob("transcript.*.vtt")):
+            if not candidate.is_file():
+                continue
+            lang = candidate.name[len(prefix):-len(suffix)]
+            if not lang:
+                continue
+            body = candidate.read_text(encoding="utf-8", errors="replace")
+            if body.strip():
+                prefetched[lang] = ("vtt", body)
+    return meta, prefetched
+
+
 def fetch_subtitle_languages(meta: dict[str, Any]) -> tuple[list[str], list[str]]:
     manual = list((meta.get("subtitles") or {}).keys())
     automatic = list((meta.get("automatic_captions") or {}).keys())
@@ -358,6 +434,7 @@ def save_transcripts(
     languages: list[str],
     cookies_browser: str | None,
     used_cookies_browser: str | None = None,
+    prefetched_transcripts: dict[str, tuple[str, str]] | None = None,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
     canonical_url = canonical_viewer_url(link.url)
@@ -387,7 +464,26 @@ def save_transcripts(
     captured_languages: list[str] = []
     fetched_by_language: dict[str, tuple[str, str]] = {}
     if planned_captions:
-        if used_cookies_browser:
+        if prefetched_transcripts is not None:
+            fetched_by_language = {
+                language: prefetched_transcripts[language]
+                for language in planned_captions
+                if language in prefetched_transcripts
+                and prefetched_transcripts[language]
+                and prefetched_transcripts[language][1].strip()
+            }
+            if used_cookies_browser is None:
+                missing = [language for language in planned_captions if language not in fetched_by_language]
+                if missing and cookies_browser:
+                    fetched_by_language.update(
+                        fetch_transcripts(
+                            canonical_url,
+                            missing,
+                            cookies_browser=cookies_browser,
+                            runner=runner,
+                        )
+                    )
+        elif used_cookies_browser:
             fetched_by_language = fetch_transcripts(
                 canonical_url,
                 planned_captions,
