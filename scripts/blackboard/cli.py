@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive_io import ArchiveIntegrityError
-from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
+from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError, attach_error_context
 from .redaction import clean
 
 LOCK_CONFLICT_EXIT_CODE = 75
@@ -215,7 +215,10 @@ def execute(args) -> tuple[dict[str, Any], int]:
                 exc.solution = auth_solution(args, 'fetch')
                 raise
             except KeyboardInterrupt as exc:
-                exc.solution = 'Interrupted; resume acquisition with:\n' + recovery_invocation(args, 'fetch')
+                attach_error_context(
+                    exc,
+                    solution='Interrupted; resume acquisition with:\n' + recovery_invocation(args, 'fetch'),
+                )
                 raise
             return result, EXIT_BY_OUTCOME.get(str(result.get('outcome') or 'failed'), 1)
         finally:

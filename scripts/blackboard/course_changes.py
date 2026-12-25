@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState
-from .cli_requests import CLI_PATH, UsageError
+from .cli_requests import CLI_PATH, UsageError, attach_error_context
 from .content_rules import sha256_file
 from .crawl_policy import tree_diff
 from .resource_store import (
@@ -209,7 +209,10 @@ def apply_plan(root, plan, *, dry_run=False):
         except (Exception, KeyboardInterrupt) as exc:
             result['pending'] = Store(root).cleanup_pending()
             result['completed'] = [row for row in removals if row not in result['pending']]
-            exc.data = result
-            exc.solution = 'Resolve the reported filesystem problem, then rerun the same change apply plan to finish file cleanup without downloading resources.'
+            attach_error_context(
+                exc,
+                data=result,
+                solution='Resolve the reported filesystem problem, then rerun the same change apply plan to finish file cleanup without downloading resources.',
+            )
             raise
         return result

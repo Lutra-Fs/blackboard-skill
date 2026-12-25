@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 CLI_PATH = Path(__file__).resolve().parents[1] / 'blackboard_cli.py'
 
@@ -24,6 +25,19 @@ class UsageError(ValueError):
     """
 
     code = "invalid-input"
+
+
+def attach_error_context(
+    exc: BaseException,
+    *,
+    solution: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> None:
+    """Attach optional CLI recovery metadata to an exception before re-raising."""
+    if solution is not None:
+        setattr(exc, 'solution', solution)
+    if data is not None:
+        setattr(exc, 'data', data)
 
 
 @dataclass(frozen=True)

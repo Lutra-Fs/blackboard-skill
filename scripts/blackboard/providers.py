@@ -380,18 +380,37 @@ class PanoptoProvider(Provider):
     def build(self, ctx, resource):
         link = resource['source']
         key = resource['asset_id']
-        def recording(stage):
-            prefetched = ctx.panopto_prefetched.pop(key, None)
-            if prefetched is not None:
-                tag, payload = prefetched
-                if tag == 'err':
-                    raise payload
-                data = payload
-            else:
-                data = self.fetch_with_bootstrap(ctx, link)
-            return pan.save_transcripts(replace(link, course_root=stage), data, site_config=ctx.site)
-        recording._panopto_link = link
-        return recording
+        return _PanoptoRecordingFetcher(
+            provider=self,
+            ctx=ctx,
+            key=key,
+            _panopto_link=link,
+        )
+
+
+@dataclass(frozen=True)
+class _PanoptoRecordingFetcher:
+    """Typed callable returned by :meth:`PanoptoProvider.build` with prefetch metadata."""
+
+    provider: PanoptoProvider
+    ctx: FetchContext
+    key: str
+    _panopto_link: pan.PanoptoLink
+
+    def __call__(self, stage: Path) -> dict[str, Any]:
+        prefetched = self.ctx.panopto_prefetched.pop(self.key, None)
+        if prefetched is not None:
+            tag, payload = prefetched
+            if tag == 'err':
+                raise payload
+            data = payload
+        else:
+            data = self.provider.fetch_with_bootstrap(self.ctx, self._panopto_link)
+        return pan.save_transcripts(
+            replace(self._panopto_link, course_root=stage),
+            data,
+            site_config=self.ctx.site,
+        )
 
 
 # Registry order is execution order: it fixes the order planned resources are
