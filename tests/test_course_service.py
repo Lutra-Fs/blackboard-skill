@@ -1133,5 +1133,57 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(path)
 
+    def test_validate_skips_sha256_and_preserves_signature_checks(self):
+        import zipfile
+
+        self.capture([page(attachments=False)])
+        staged_pdf = self.root / 'staged.pdf'
+        staged_pdf.write_bytes(PDF)
+        staged_docx = self.root / 'staged.docx'
+        with zipfile.ZipFile(staged_docx, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', '<Types/>')
+            zf.writestr('word/document.xml', '<w:document/>')
+        staged_zip = self.root / 'staged.zip'
+        with zipfile.ZipFile(staged_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('ok.txt', 'ok')
+
+        with Store(self.root, create=True) as db:
+            for idx, (src, rel) in enumerate([
+                (staged_pdf, Path('Week_1/valid.pdf')),
+                (staged_docx, Path('Week_1/valid.docx')),
+                (staged_zip, Path('Week_1/archive.zip')),
+            ]):
+                key = db.asset('attachments', f'{URL}-{idx}')
+                attempt = db.start(key, 'snapshot')
+                db.prepare(attempt, [(src, rel)])
+                db.publish(attempt)
+
+        with patch.object(resource_store, 'sha256_file', side_effect=AssertionError('validate must not hash files')):
+            for deep in (False, True):
+                with self.subTest(deep=deep):
+                    result = svc.validate(self.root, site_config=EXAMPLE_SITE, deep=deep)
+                    self.assertTrue(result['ok'])
+                    self.assertEqual(result['issues'], [])
+                    self.assertEqual(result['files'], 3)
+
+        # Truncate the registered PDF and replace the ZIP with a high-ratio ZIP bomb.
+        (self.root / 'Week_1/valid.pdf').write_bytes(b'%PDF-1.4\ntruncated without eof\n')
+        chunk = b'\x00' * (1024 * 1024)
+        with (
+            zipfile.ZipFile(self.root / 'Week_1/archive.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf,
+            zf.open('zeros.bin', 'w') as member,
+        ):
+            for _ in range(20):
+                member.write(chunk)
+
+        with patch.object(resource_store, 'sha256_file', side_effect=AssertionError('validate must not hash files')):
+            damaged = svc.validate(self.root, site_config=EXAMPLE_SITE)
+        self.assertFalse(damaged['ok'])
+        self.assertIn('Week_1/valid.pdf: Incomplete PDF: EOF marker missing', damaged['issues'])
+        self.assertTrue(
+            any('Week_1/archive.zip: ZIP compression ratio exceeds limit' in issue for issue in damaged['issues']),
+            damaged['issues'],
+        )
+
 
 if __name__=='__main__': unittest.main()
