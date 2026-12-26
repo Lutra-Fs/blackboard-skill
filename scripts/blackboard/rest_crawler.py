@@ -49,6 +49,13 @@ _ROUTE_SHELLS: tuple[tuple[str, str, str], ...] = (
     ("booksAndTools", "outline/booksAndTools", "ultra-books-and-tools"),
 )
 
+# Maximum nesting depth for recursive discussion reply fetches. Top-level forum
+# messages start at depth 2 (route shell = 0, forum = 1, message = 2). When a
+# message reaches this depth its page is still recorded, but further reply
+# fetches are skipped so deeply nested threads degrade gracefully instead of
+# hitting RecursionError.
+_MAX_DISCUSSION_REPLY_DEPTH = 32
+
 # Polite delay between REST calls to respect Blackboard per-developer-group
 # quotas. The crawl is session-bound and short, but bounding the rate avoids
 # bursts when a course has hundreds of content nodes. Overridable via env var
@@ -290,10 +297,12 @@ class RestCrawler:
                 f"/learn/api/v1/courses/{self.course_id}/discussionboards/default/forums/{forum_id}/messages",
                 phase=f"discussion-messages-{forum_id}", errors=errors, optional_404=True,
             )
+            visited_ids: set[str] = set()
             for message in messages:
                 self._append_message_page(
                     pages, message, route_title, forum_title,
                     forum_page_id, forum_id, errors, depth=2,
+                    visited_ids=visited_ids,
                 )
         return pages
 
@@ -308,6 +317,7 @@ class RestCrawler:
         errors: list[dict[str, Any]],
         depth: int,
         breadcrumbs_prefix: list[str] | None = None,
+        visited_ids: set[str] | None = None,
     ) -> None:
         """Build a Page for one discussion message and recurse into its replies."""
         raw_msg_id = str(message.get("id") or "").strip()
@@ -318,6 +328,11 @@ class RestCrawler:
         except ValueError as exc:
             errors.append({"phase": f"discussion-messages-{forum_id}", "error": str(exc)})
             return
+        if visited_ids is None:
+            visited_ids = set()
+        if msg_id in visited_ids:
+            return
+        visited_ids.add(msg_id)
         msg_subject = str(message.get("subject") or "(no subject)").strip()
         raw_body = message.get("body")
         msg_body_html = ""
@@ -363,7 +378,7 @@ class RestCrawler:
                 num_children = int(status.get("numberOfChildren") or 0)
             except (TypeError, ValueError):
                 num_children = 0
-        if num_children > 0:
+        if num_children > 0 and depth < _MAX_DISCUSSION_REPLY_DEPTH:
             replies = self._fetch_collection(
                 f"/learn/api/v1/courses/{self.course_id}/discussionboards/default/forums/{forum_id}/messages/{msg_id}/replies",
                 phase=f"discussion-replies-{forum_id}-{msg_id}", errors=errors, optional_404=True,
@@ -373,6 +388,7 @@ class RestCrawler:
                     pages, reply, route_title, msg_display,
                     msg_page_id, forum_id, errors,
                     depth=depth + 1, breadcrumbs_prefix=crumbs,
+                    visited_ids=visited_ids,
                 )
 
     def _books_and_tools_pages(
