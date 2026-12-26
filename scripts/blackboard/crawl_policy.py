@@ -42,21 +42,24 @@ def evaluate_crawl_completeness(pages: list[Page], source_status: dict, existing
         reasons.append('rest-pagination-truncated')
     if rest.get('errors'):
         reasons.append('rest-errors')
-    ids = [p.content_id for p in pages]
-    if len(ids) != len(set(ids)):
+    id_set = {p.content_id for p in pages}
+    if len(id_set) != len(pages):
         reasons.append('duplicate-node-id')
     # Some recursive REST responses omit the enclosing course container. A top-level
     # record represents that boundary explicitly with depth 0, one breadcrumb,
     # and the unresolved parent ID as parent_title. Do not invent a page for it.
-    boundaries = {p.parent_id for p in pages if p.parent_id and p.parent_id not in ids
+    boundaries = {p.parent_id for p in pages if p.parent_id and p.parent_id not in id_set
                   and p.depth == 0 and len(p.breadcrumbs) == 1 and p.parent_title == p.parent_id}
-    if any(p.parent_id and p.parent_id not in ids and p.parent_id not in boundaries for p in pages):
+    if any(p.parent_id and p.parent_id not in id_set and p.parent_id not in boundaries for p in pages):
         reasons.append('missing-parent')
-    parents = {p.content_id:p.parent_id for p in pages}
+    parents = {p.content_id: p.parent_id for p in pages}
+    verified: set[str] = set()
     for node in parents:
-        seen = set()
-        current = node
-        while current in parents:
+        if node in verified:
+            continue
+        seen: set[str] = set()
+        current: str | None = node
+        while current in parents and current not in verified:
             if current in seen:
                 reasons.append('parent-cycle')
                 break
@@ -64,6 +67,7 @@ def evaluate_crawl_completeness(pages: list[Page], source_status: dict, existing
             current = parents[current]
         if 'parent-cycle' in reasons:
             break
+        verified.update(seen)
     tree = {'nodes': [{'id': p.content_id, 'parent_id': p.parent_id, 'title': p.title,
                        'attachment_urls': [a.href for a in p.attachments],
                        'page_text_sha256': p.text_hash,
