@@ -1420,5 +1420,161 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                         self.assertEqual(len(files), 1)
                         self.assertEqual((course_root / files[0]['path']).read_bytes(), PDF)
 
+    def test_fetch_reuses_single_store_across_modes(self):
+        from blackboard import panopto_transcripts as pan
+        from blackboard.ultra_content import canonical_ultra_course_url
+
+        self.capture()
+        discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
+        recording_url = f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=11111111-1111-1111-1111-111111111111'
+        discovery_key = asset_id('panopto-discovery', discovery_url)
+        attachment_key = asset_id('attachments', URL)
+
+        def fake_download(url, dest, **_kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF)
+            return SimpleNamespace(content_disposition='', effective_url='https://cdn.example.edu/files/v1/reading.pdf')
+
+        session = SimpleNamespace(
+            transport=lambda: (MagicMock(), SimpleNamespace(
+                download=fake_download,
+                probe=lambda _url, **_kw: {'effective_url': 'https://cdn.example.edu/files/v1/reading.pdf'},
+            )),
+            runner=MagicMock(),
+            close=lambda: None,
+        )
+
+        # Prime attachment so incremental fetch exercises reuse + probe path.
+        with patch.object(pan, 'discover_course_menu_panopto_links', return_value=[]):
+            first = svc.fetch(self.root, args(kind=['attachments', 'panopto']), session, site_config=EXAMPLE_SITE)
+        self.assertEqual(first['outcome'], 'complete')
+
+        orig_init = Store.__init__
+        orig_check = Store.check
+
+        def run_counted(fn):
+            init_calls = []
+            full_check_calls = 0
+
+            def wrapped_init(store_self, *a, **kw):
+                orig_init(store_self, *a, **kw)
+                init_calls.append(store_self.writable)
+
+            def wrapped_check(store_self, *, keys=None):
+                nonlocal full_check_calls
+                if keys is None:
+                    full_check_calls += 1
+                return orig_check(store_self, keys=keys)
+
+            with patch.object(Store, '__init__', wrapped_init), patch.object(Store, 'check', wrapped_check):
+                result = fn()
+            return result, init_calls, full_check_calls
+
+        with self.subTest('incremental'):
+            with patch.object(pan, 'discover_course_menu_panopto_links', return_value=[]):
+                res, inits, full_checks = run_counted(
+                    lambda: svc.fetch(self.root, args(kind=['attachments', 'panopto']), session, site_config=EXAMPLE_SITE)
+                )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+
+        with self.subTest('dry-run'):
+            res, inits, full_checks = run_counted(
+                lambda: svc.fetch(self.root, args(kind=['attachments', 'panopto'], dry_run=True), session, site_config=EXAMPLE_SITE)
+            )
+            self.assertTrue(res['dry_run'])
+            self.assertEqual(inits, [False])
+            self.assertEqual(full_checks, 1)
+
+        with self.subTest('panopto-discovery-only-retry'):
+            discovered = [pan.PanoptoLink(recording_url, course_root=self.root, link_title='Lecture 1')]
+            with patch.object(pan, 'discover_course_menu_panopto_links', return_value=discovered):
+                res, inits, full_checks = run_counted(
+                    lambda: svc.fetch(
+                        self.root,
+                        args(kind=['panopto'], asset=[discovery_key], refresh=True),
+                        session,
+                        site_config=EXAMPLE_SITE,
+                    )
+                )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+            with Store(self.root) as db:
+                self.assertIn(asset_id('panopto', recording_url), db.registered_resources())
+
+        with self.subTest('decided-only'):
+            self.exclude([attachment_key], 'excluded for test')
+            res, inits, full_checks = run_counted(
+                lambda: svc.fetch(self.root, args(asset=[attachment_key]), session, site_config=EXAMPLE_SITE)
+            )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(res['results'][0]['status'], 'exclude')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+
+    def test_cli_fetch_loads_archive_state_and_store_once(self):
+        from blackboard.archive_repository import ArchiveState
+
+        self.capture()
+        orig_archive_init = ArchiveState.__init__
+        orig_store_init = Store.__init__
+        archive_inits = 0
+        store_inits = 0
+
+        def counted_archive_init(arch_self, *a, **kw):
+            nonlocal archive_inits
+            archive_inits += 1
+            return orig_archive_init(arch_self, *a, **kw)
+
+        def counted_store_init(store_self, *a, **kw):
+            nonlocal store_inits
+            store_inits += 1
+            return orig_store_init(store_self, *a, **kw)
+
+        output = io.StringIO()
+        with patch.object(ArchiveState, '__init__', counted_archive_init), \
+                patch.object(Store, '__init__', counted_store_init), \
+                contextlib.redirect_stdout(output):
+            code = main(['fetch', '--root', str(self.root), '--kind', 'attachments', '--dry-run'])
+        self.assertEqual(code, 0)
+        self.assertEqual(archive_inits, 1)
+        self.assertEqual(store_inits, 1)
+
+    def test_cli_sync_does_not_pass_stale_archive_state_to_fetch(self):
+        self.capture()
+        captured_kwargs = {}
+
+        def fake_fetch(root, request, session, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {'snapshot': 'new-snap', 'results': [], 'recovered': [], 'complete': True, 'outcome': 'complete'}
+
+        output = io.StringIO()
+        with patch.object(svc, 'Session'), \
+                patch.object(svc, 'capture', return_value={'snapshot': 'new-snap', 'published': True, 'outcome': 'complete'}), \
+                patch.object(svc, 'fetch', side_effect=fake_fetch) as fetch_mock, \
+                contextlib.redirect_stdout(output):
+            code = main(['sync', '_1_1', '--root', str(self.root)])
+        self.assertEqual(code, 0)
+        fetch_mock.assert_called_once()
+        self.assertIsNone(captured_kwargs.get('archive'))
+
+    def test_store_writable_flag_and_missing_tree_precedence(self):
+        with self.assertRaises(ArchiveIntegrityError):
+            Store(self.root, create=False, writable=True)
+
+        # Missing course-tree.json takes precedence over missing state.json in fetch().
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            svc.fetch(self.root, args(), None, site_config=EXAMPLE_SITE)
+        self.assertNotIn('State missing', str(ctx.exception))
+
+        # Dry-run Store enforces read-only mode even when state.json exists.
+        self.capture()
+        with Store(self.root, create=False, writable=False) as ro_db:
+            self.assertFalse(ro_db.writable)
+            with self.assertRaises(ArchiveIntegrityError):
+                ro_db.save()
+
 
 if __name__=='__main__': unittest.main()

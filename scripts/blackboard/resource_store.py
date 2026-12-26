@@ -249,10 +249,10 @@ def _needs_action(exc: BaseException) -> bool:
 
 class Store:
     """One atomic course state. Writers hold CourseLock; reads never create files."""
-    def __init__(self, root: Path, *, create=False):
+    def __init__(self, root: Path, *, create: bool = False, writable: bool | None = None):
         self.root = root.resolve()
         self.path = safe_archive_path(self.root, '_blackboard/state.json', label='course state')
-        self.writable = create
+        self.writable = create if writable is None else writable
         self._dirty = False
         self._prepared_source_hashes: dict[str, dict[Path, tuple[FileStatKey, str]]] = {}
         self._dirty_keys: set[str] = set()
