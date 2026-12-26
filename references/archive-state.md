@@ -15,6 +15,7 @@ Use current command output first, inspect `status` when facts are missing or sta
 | Restore protected access | Read [authentication](authentication.md). |
 
 - A new acquisition failure can leave partial coverage and a nonzero exit code while preserving completed files; unfinished runs recover on the next `fetch`.
+- When a non-authentication attachment revision probe fails, `fetch` reuses the local file and sets `revision_check_skipped: true` on the result row.
 - Confirmed `unavailable` resources remain in `data.gaps`, whereas `exclude` decisions appear separately in `data.excluded`.
 - Read commands and `--dry-run` previews never run recovery actions.
 - Gap entries report `asset_id`, `decision`, `reason`, `source_pages`, and `last_error` (`error_code` and `message` when available) to guide a retry, replacement, or `unavailable` decision.
@@ -40,4 +41,4 @@ Acquisition requests source-provided English captions via `yt-dlp`. Check the re
 | `caption_probe.reason: "no-requested-language"` | The source advertised tracks, but none matched English (`en` / regional variants). |
 | `status: "failed"` | Acquisition or advertised-track download failed (`video.json` is not published and the item stays in `data.gaps`). Inspect the returned error or `last_error`, fix the cause (or pass `--youtube-cookies-browser BROWSER` for gated/bot-checked videos), then retry. |
 
-After fixing a failure, retry with `fetch --root DIR --asset ID`. If the source later adds captions, recheck with `fetch --root DIR --asset ID --refresh`.
+After fixing a failure, retry with `fetch --root DIR --asset ID`. A new snapshot rechecks `no-captions` items automatically; to recheck within the same snapshot, run `fetch --root DIR --asset ID --refresh`.

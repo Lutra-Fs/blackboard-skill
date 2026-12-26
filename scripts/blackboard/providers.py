@@ -68,6 +68,11 @@ def _default_runner():
     return CommandRunner()
 
 
+def _is_html_wrapper(attachment: Any) -> bool:
+    """True for Blackboard's generated ``UNSAFE_HTML`` page that links the real document."""
+    return is_unsafe_html_attachment_name(attachment.original_filename or attachment.text)
+
+
 @dataclass
 class FetchContext:
     """Per-fetch context handed to the provider hooks.
@@ -143,7 +148,7 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
     _, fetcher = session.transport()
     target = safe_archive_path(stage, destination)
     temp = target.with_name(target.name + '.part')
-    is_unsafe_html = is_unsafe_html_attachment_name(attachment.original_filename or attachment.text)
+    is_unsafe_html = _is_html_wrapper(attachment)
     try:
         if is_unsafe_html:
             outcome = fetcher.download(
@@ -175,6 +180,28 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
     return result
 
 
+@dataclass(frozen=True)
+class AttachmentFetcher:
+    """Typed attachment download callback carrying the facts the revision probe needs.
+
+    ``html_wrapper`` marks a Blackboard ``UNSAFE_HTML`` page: the local file is the
+    document it links to, so the probed page length cannot be compared with it.
+    """
+
+    session_factory: Callable[[], Any]
+    attachment: Any
+    destination: Path
+    site: SiteConfig
+
+    @property
+    def html_wrapper(self) -> bool:
+        return _is_html_wrapper(self.attachment)
+
+    def __call__(self, stage: Path) -> dict[str, Any]:
+        return attachment_download(self.session_factory(), self.attachment, self.destination,
+                                   stage, site_config=self.site)
+
+
 class AttachmentsProvider(Provider):
     kind = 'attachments'
 
@@ -194,10 +221,7 @@ class AttachmentsProvider(Provider):
 
     def build(self, ctx, resource):
         plan = resource['source']
-        def download(stage):
-            return attachment_download(ctx.session_factory(), plan.attachment, plan.destination,
-                                       stage, site_config=ctx.site)
-        return download
+        return AttachmentFetcher(ctx.session_factory, plan.attachment, plan.destination, ctx.site)
 
 
 class ReadingListProvider(Provider):
@@ -283,6 +307,9 @@ class YouTubeProvider(Provider):
                 runner=runner,
             )
         return video
+
+
+_AUTH_TIMEOUT_SECONDS = 2.0
 
 
 class PanoptoProvider(Provider):
@@ -381,19 +408,36 @@ class PanoptoProvider(Provider):
         return [_record('panopto', url, link) for url, link in links.items()], results
 
     def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
-        """Open one Panopto recording or archived LTI tool once to mint Panopto cookies."""
+        """Open one Panopto recording or archived LTI tool once to mint Panopto cookies.
+
+        Cookies are re-read at short intervals until the navigation turns them
+        over, for at most ``_AUTH_TIMEOUT_SECONDS``; the former fixed wait was
+        paid even when the cookies were already there.
+        """
         if ctx.panopto_bootstrapped:
             return
         ctx.panopto_bootstrapped = True
         session = ctx.session_factory()
-        browser, _ = session.transport()
+        browser, fetcher = session.transport()
         tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
         target_url = tools[0]['href'] if tools else link.url
+        cookie_store = getattr(fetcher, 'cookie_store', None)
+        before = pan.panopto_cookie_header(fetcher, site_config=ctx.site)
         browser.open(target_url)
-        time.sleep(2)
         refresh = getattr(session, 'refresh_credentials', None)
-        if callable(refresh):
-            refresh()
+        deadline = time.monotonic() + _AUTH_TIMEOUT_SECONDS
+        while True:
+            if callable(refresh):
+                refresh()
+            after = pan.panopto_cookie_header(fetcher, site_config=ctx.site)
+            # Without a cookie store nothing is observable; otherwise the stale
+            # cookies must differ before the navigation counts as minted.
+            if cookie_store is None or (after and after != before):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(pan.POLL_INTERVAL_SECONDS, remaining))
 
     def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
         """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""

@@ -1,8 +1,13 @@
 from __future__ import annotations
+import contextlib
 import sys
 import tempfile
+import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0,str(SCRIPT_DIR))
 from blackboard.sync_models import Page
@@ -14,6 +19,25 @@ from blackboard import panopto_transcripts
 
 COURSE_ID = '_9007_1'
 BASE = f'https://learn.example.edu/ultra/courses/{COURSE_ID}'
+
+
+@contextlib.contextmanager
+def virtual_clock() -> Iterator[tuple[MagicMock, list[float]]]:
+    """Make ``time.sleep`` advance ``time.monotonic`` instantly.
+
+    Yields the sleep mock and the virtual clock, so a test can assert the exact
+    intervals and the total time a poll loop spent.
+    """
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    with (
+        patch.object(time, 'sleep', side_effect=sleep) as sleep_mock,
+        patch.object(time, 'monotonic', side_effect=lambda: now[0]),
+    ):
+        yield sleep_mock, now
 
 
 class BooksAndToolsStageTests(unittest.TestCase):
@@ -179,3 +203,55 @@ class BooksAndToolsStageTests(unittest.TestCase):
             self.assertEqual(len(xlsx_sha_calls), 1, f"Expected 1 xlsx sha256_file call, got {xlsx_sha_calls}")
             state_text = (root / "_blackboard/state.json").read_text(encoding="utf-8")
             self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+
+
+class LegantoResolutionTests(unittest.TestCase):
+    """resolve_leganto_list polls the launched page at short intervals; it never sleeps blind."""
+
+    LAUNCH_URL = f'{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_977_1'
+    LIST_URL = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+
+    def resolve(self, reads, **options) -> tuple:
+        """Resolve once against a browser whose page reads come from ``reads``."""
+        browser = SimpleNamespace(open=MagicMock(), eval_json=MagicMock(side_effect=list(reads)))
+        tool = reading_lists.ReadingListTool(Path.cwd(), COURSE_ID, self.LAUNCH_URL)
+        settings = {'wait_seconds': 2, 'retry_count': 2, 'site_config': EXAMPLE_SITE, **options}
+        with virtual_clock() as (sleep, clock):
+            resolved = reading_lists.resolve_leganto_list(browser, tool, **settings)
+        return resolved, browser, sleep, clock
+
+    @staticmethod
+    def launch_page() -> dict:
+        return {'url': LegantoResolutionTests.LAUNCH_URL, 'title': '', 'citationCount': 0}
+
+    def test_settled_launch_is_read_at_once_without_sleep(self) -> None:
+        resolved, browser, sleep, _clock = self.resolve(
+            [{'url': self.LIST_URL, 'title': 'Week 1 readings', 'citationCount': 3}])
+        self.assertEqual(resolved, (self.LIST_URL, 'Week 1 readings', 3))
+        browser.open.assert_called_once_with(self.LAUNCH_URL)
+        self.assertEqual(browser.eval_json.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_unsettled_launch_is_polled_at_short_intervals(self) -> None:
+        resolved, browser, sleep, _clock = self.resolve(
+            [self.launch_page(), self.launch_page(), {'url': self.LIST_URL, 'citationCount': 2}])
+        # A list page without a title falls back to the tool's own title.
+        self.assertEqual(resolved, (self.LIST_URL, 'Reading List', 2))
+        self.assertEqual(browser.eval_json.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.25])
+
+    def test_unresolved_launch_spends_the_budget_without_a_trailing_sleep(self) -> None:
+        resolved, browser, sleep, clock = self.resolve([self.launch_page()] * 40)
+        self.assertIsNone(resolved)
+        # One read per 0.25 s inside the 4 s budget (2 s x 2 retries); no sleep follows the last read.
+        self.assertEqual(clock[0], 4.0)
+        self.assertEqual(browser.eval_json.call_count, 17)
+        self.assertEqual(sleep.call_count, 16)
+
+    def test_small_wait_scales_the_budget(self) -> None:
+        resolved, browser, sleep, clock = self.resolve(
+            [self.launch_page()] * 5, wait_seconds=0.1, retry_count=1)
+        self.assertIsNone(resolved)
+        self.assertAlmostEqual(clock[0], 0.1)
+        self.assertEqual(browser.eval_json.call_count, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.1])

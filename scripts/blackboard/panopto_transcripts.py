@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,6 +25,27 @@ from .url_policy import is_blackboard_url, is_panopto_url
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
     from .safe_fetch import HttpFetcher
+
+
+POLL_INTERVAL_SECONDS = 0.25
+
+
+def poll_until(read: Callable[[], Any], *, budget: float) -> Any:
+    """Return the first non-None ``read()`` within ``budget`` seconds, else None.
+
+    The first read runs at once and later reads every ``POLL_INTERVAL_SECONDS``.
+    No sleep follows the last read, so a page that never settles costs at most
+    ``budget``.
+    """
+    deadline = time.monotonic() + budget
+    while True:
+        result = read()
+        if result is not None:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
 
 
 def captions_to_srt(captions_list: list[dict[str, Any]]) -> str:
@@ -221,6 +243,32 @@ def panopto_page_info_script() -> str:
 """
 
 
+def _links_on_page(info: dict[str, Any], *, site_config: SiteConfig) -> bool:
+    return bool(info.get("links")) or is_viewer_url(str(info.get("url") or ""), site_config=site_config)
+
+
+def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) -> list[PanoptoLink]:
+    site = site_config
+    links: dict[str, PanoptoLink] = {}
+    current_url = str(info.get("url") or "")
+    if is_viewer_url(current_url, site_config=site):
+        add_unique_link(links, PanoptoLink(
+            current_url,
+            course_root=root,
+            link_title=info.get("title"),
+            source_type="course-menu-current-viewer",
+        ), site_config=site)
+    for item in info.get("links") or []:
+        add_unique_link(links, PanoptoLink(
+            item.get("href") or "",
+            course_root=root,
+            link_title=item.get("text") or None,
+            page_title=info.get("title") or None,
+            source_type="course-menu-recordings",
+        ), site_config=site)
+    return list(links.values())
+
+
 def resolve_panopto_tool_links(
     browser: BrowserSession,
     root: Path,
@@ -230,12 +278,18 @@ def resolve_panopto_tool_links(
     retry_count: int,
     site_config: SiteConfig,
 ) -> list[PanoptoLink]:
+    """Open one LTI tool and read its recording links once the page has settled.
+
+    The first read is used as is when it already answers. Later reads are
+    polled within ``wait_seconds * retry_count``; no sleep follows the last.
+    """
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
         return []
     browser.open(tool_url)
-    time.sleep(wait_seconds)
-    info = browser.eval_json(panopto_page_info_script())
+    info: dict[str, Any] = browser.eval_json(panopto_page_info_script())
+    if _links_on_page(info, site_config=site):
+        return _page_links(info, root, site_config=site)
 
     # Blackboard wraps the LTI launch in a same-origin iframe. Navigating that
     # iframe URL as the top page lets Panopto complete the redirect and render
@@ -244,34 +298,14 @@ def resolve_panopto_tool_links(
         for iframe_src in info.get("iframes") or []:
             if is_blackboard_url(iframe_src, prefixes=("/webapps/blackboard/execute/blti/",), site_config=site) or is_panopto_url(iframe_src, site_config=site):
                 browser.goto(iframe_src)
-                time.sleep(wait_seconds)
                 break
 
-    final_info: dict[str, Any] = {}
-    for _ in range(max(1, retry_count)):
-        final_info = browser.eval_json(panopto_page_info_script())
-        if final_info.get("links") or is_viewer_url(str(final_info.get("url") or ""), site_config=site):
-            break
-        time.sleep(wait_seconds)
+    def settled() -> dict[str, Any] | None:
+        current: dict[str, Any] = browser.eval_json(panopto_page_info_script())
+        return current if _links_on_page(current, site_config=site) else None
 
-    links: dict[str, PanoptoLink] = {}
-    current_url = str(final_info.get("url") or "")
-    if is_viewer_url(current_url, site_config=site):
-        add_unique_link(links, PanoptoLink(
-            current_url,
-            course_root=root,
-            link_title=final_info.get("title"),
-            source_type="course-menu-current-viewer",
-        ), site_config=site)
-    for item in final_info.get("links") or []:
-        add_unique_link(links, PanoptoLink(
-            item.get("href") or "",
-            course_root=root,
-            link_title=item.get("text") or None,
-            page_title=final_info.get("title") or None,
-            source_type="course-menu-recordings",
-        ), site_config=site)
-    return list(links.values())
+    final_info = poll_until(settled, budget=wait_seconds * max(1, retry_count))
+    return _page_links(final_info, root, site_config=site) if final_info is not None else []
 
 
 def discover_course_menu_panopto_links(
@@ -288,10 +322,13 @@ def discover_course_menu_panopto_links(
     links: dict[str, PanoptoLink] = {}
     tools = archived_panopto_tools(pages, site_config=site)
     if not tools:
+        # The Ultra outline settles after navigation. Its menu was read once
+        # after ``wait_seconds``; it is now polled within that same budget.
         browser.open(f"{site.origin}/ultra/courses/{course_id}/outline")
-        time.sleep(wait_seconds)
-        menu = browser.eval_json(blackboard_course_menu_script(course_id))
-        tools = menu.get("panoptoTools") or []
+        tools = poll_until(
+            lambda: browser.eval_json(blackboard_course_menu_script(course_id)).get("panoptoTools") or None,
+            budget=wait_seconds,
+        ) or []
     for tool in tools:
         href = tool.get("href") or ""
         if not href:
@@ -391,12 +428,18 @@ def delivery_form_body(video_id: str, is_tid: bool, language: Any = None) -> str
     return f"deliveryId={encoded_id}&isEmbed=true&responseType=json"
 
 
+def panopto_cookie_header(fetcher: Any, *, site_config: SiteConfig) -> str:
+    """The cookies a Panopto delivery request carries, or an empty string when there are none."""
+    cookie_store = getattr(fetcher, "cookie_store", None)
+    if cookie_store is None:
+        return ""
+    return str(cookie_store.cookie_header(delivery_info_url(site_config)) or "")
+
+
 def has_panopto_cookies(fetcher: Any, *, site_config: SiteConfig) -> bool:
     """Return True when Panopto cookies are available (or no cookie store is attached)."""
     cookie_store = getattr(fetcher, "cookie_store", None)
-    if cookie_store is None:
-        return True
-    return bool(cookie_store.cookie_header(delivery_info_url(site_config)))
+    return cookie_store is None or bool(panopto_cookie_header(fetcher, site_config=site_config))
 
 
 def _is_auth_fetch_error(exc: FetchError) -> bool:

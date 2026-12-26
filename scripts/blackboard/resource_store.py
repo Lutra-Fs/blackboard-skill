@@ -12,6 +12,7 @@ import zipfile
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,20 @@ MAX_ZIP_COMPRESSION_RATIO = 100
 ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
 _ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_IN_MEMORY_TEXT_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory text/JSON reads
+
+
+_active_stage: ContextVar[Path | None] = ContextVar('active_stage', default=None)
+
+
+def is_private_stage(root: Path) -> bool:
+    return root == _active_stage.get()
+
+
+def write_stage_json(path: Path, data: Any) -> None:
+    """Only for private provider output; publish fsyncs before linking."""
+    with path.open('w', encoding='utf-8') as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+        handle.write('\n')
 
 
 def file_stat_key(path: Path) -> FileStatKey | None:
@@ -58,7 +73,11 @@ def _verify_file_sha256(
             return True
     if path.is_symlink() or not path.is_file():
         return False
-    return sha256_file(path) == expected_sha256
+    if sha256_file(path) != expected_sha256:
+        return False
+    if verified_hashes is not None and stat_key is not None and file_stat_key(path) == stat_key:
+        verified_hashes[path.resolve()] = (stat_key, expected_sha256)
+    return True
 
 
 def dumps(value):
@@ -538,7 +557,7 @@ class Store:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if target.exists():
                         registered = self._files_by_path.get(item['path'], [])
-                        if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
+                        if not self._matches_existing_target(target, item['sha256'], item['size'], registered, attempt_hashes):
                             raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
                     else:
                         if not _verify_file_sha256(source, item['sha256'], attempt_hashes):
@@ -778,10 +797,15 @@ class Store:
             return {'asset_id': key, 'status': 'skipped', 'files': outcome['paths'], 'previous_status': outcome['status']}
         return None
 
-    def _matches_existing_target(self, target: Path, expected_sha256: str, expected_size: int,
-                                 registered: list[dict[str, Any]]) -> bool:
-        """Check whether *target* matches *expected_sha256* without downloading dataless iCloud files."""
-        return matches_registered_file(target, expected_sha256, registered, expected_size=expected_size)
+    def _matches_existing_target(
+        self, target: Path, expected_sha256: str, expected_size: int,
+        registered: list[dict[str, Any]],
+        verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None,
+    ) -> bool:
+        """Check the target without downloading dataless iCloud files."""
+        return matches_registered_file(
+            target, expected_sha256, registered, expected_size=expected_size, verified_hashes=verified_hashes
+        )
 
     def prepare(
         self,
@@ -818,15 +842,18 @@ class Store:
                 any(f['sha256'] != evidence['sha256'] for f in registered)
                 or any(f['sha256'] != evidence['sha256'] for f in in_flight)
             )
-            if known_different or (target.exists() and not self._matches_existing_target(
-                target, evidence['sha256'], evidence['size'], registered
-            )):
+            use_digest_name = known_different or (target.exists() and not self._matches_existing_target(
+                target, evidence['sha256'], evidence['size'], registered, attempt_hashes
+            ))
+            if use_digest_name:
                 stem = target.stem.encode('utf-8')[:150].decode('utf-8', errors='ignore')
                 target = target.with_name(f'{stem} [{evidence["sha256"]}]{target.suffix}')
             target_rel = str(target.relative_to(self.root))
-            if target.exists():
+            if use_digest_name and target.exists():
                 target_registered = self._files_by_path.get(target_rel, [])
-                if not self._matches_existing_target(target, evidence['sha256'], evidence['size'], target_registered):
+                if not self._matches_existing_target(
+                    target, evidence['sha256'], evidence['size'], target_registered, attempt_hashes
+                ):
                     raise ArchiveIntegrityError('Content-addressed destination collision')
             if self._batch_depth > 0:
                 in_flight_target = self._batch_files_by_path.get(target_rel, [])
@@ -879,7 +906,7 @@ class Store:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     registered = self._files_by_path.get(item['path'], [])
-                    if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
+                    if not self._matches_existing_target(target, item['sha256'], item['size'], registered, attempt_hashes):
                         raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
                 else:
                     if not _verify_file_sha256(source, item['sha256'], attempt_hashes):
@@ -932,7 +959,11 @@ class Store:
         stage.mkdir(parents=True, exist_ok=False)
         record = Acquisition(attempt, stage)
         try:
-            yield record
+            token = _active_stage.set(stage)
+            try:
+                yield record
+            finally:
+                _active_stage.reset(token)
             result = record.result
             verified_evidence = result.pop(VERIFIED_EVIDENCE_KEY, None) if isinstance(result, dict) else None
             status = result.get('status', 'failed')
@@ -996,6 +1027,7 @@ class Store:
         for path in sorted(stage.rglob('*')):
             if not path.is_file() or path.name.endswith(('.part', '.tmp')) or path.name == 'manifest.json':
                 continue
+            sources.append((path, path.relative_to(stage)))
             if path.suffix.lower() in ('.json', '.md', '.vtt', '.srt'):
                 if path.stat().st_size > MAX_IN_MEMORY_TEXT_BYTES:
                     raise ArchiveIntegrityError(
@@ -1003,6 +1035,8 @@ class Store:
                     )
                 try:
                     body = path.read_text(encoding='utf-8')
+                    if str(stage) not in body:
+                        continue
                     body = body.replace(str(stage), str(self.root))
                     if path.suffix.lower() == '.json':
                         body = dumps(json.loads(body)) + '\n'
@@ -1013,7 +1047,6 @@ class Store:
                 path.write_text(body, encoding='utf-8')
                 if verified_evidence is not None:
                     verified_evidence.pop(path.resolve(), None)
-            sources.append((path, path.relative_to(stage)))
         return sources
 
     def recover(self):
@@ -1102,16 +1135,28 @@ class Store:
                                                      if k in ('id', 'snapshot', 'status', 'started_at', 'finished_at', 'error')}})
         return sorted(rows, key=lambda r: r['started_at'], reverse=True)
 
-    def files(self, *, key=None) -> list[dict[str, Any]]:
+    def files(self, key: str | None = None, *, offset: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+        rows, _ = self.files_page(key, offset=offset, limit=limit)
+        return rows
+
+    def files_page(
+        self, key: str | None = None, *, offset: int = 0, limit: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        resources = self._data['resources']
+        entries = [
+            (identity, evidence)
+            for identity, resource in resources.items() if not key or identity == key
+            for evidence in resource['files']
+        ]
+        entries.sort(key=lambda entry: (entry[1]['path'], entry[0]))
+        end = None if limit is None else offset + limit
         out = []
         verified_dirs: set[str] = set()
-        for identity, resource in self._data['resources'].items():
-            if key and identity != key:
-                continue
-            for evidence in resource['files']:
-                path = safe_archive_path(self.root, evidence['path'], root_resolved=True, verified_dirs=verified_dirs)
-                present = path.is_file()
-                out.append({**evidence, 'asset_id': identity, 'kind': resource['kind'], 'url': resource['url'],
-                            'metadata': resource.get('revision', {}), 'present': present,
-                            'status': 'available' if present else 'missing', 'absolute_path': str(path)})
-        return sorted(out, key=lambda r: (r['path'], r['asset_id']))
+        for identity, evidence in entries[offset:end]:
+            resource = resources[identity]
+            path = safe_archive_path(self.root, evidence['path'], root_resolved=True, verified_dirs=verified_dirs)
+            present = path.is_file()
+            out.append({**evidence, 'asset_id': identity, 'kind': resource['kind'], 'url': resource['url'],
+                        'metadata': resource.get('revision', {}), 'present': present,
+                        'status': 'available' if present else 'missing', 'absolute_path': str(path)})
+        return out, len(entries)

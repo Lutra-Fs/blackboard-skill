@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from .safe_fetch import HttpFetcher
 
 
+POLL_INTERVAL_SECONDS = 0.25
+
+
 def leganto_list_id(url: str, *, site_config: SiteConfig) -> str | None:
     if not is_leganto_url(url, site_config=site_config):
         return None
@@ -143,15 +146,23 @@ def resolve_leganto_list(
     retry_count: int,
     site_config: SiteConfig,
 ) -> tuple[str, str, int] | None:
+    """Open the LTI launch and read the list once the browser has settled on it.
+
+    The first read runs at once and later reads every ``POLL_INTERVAL_SECONDS``
+    within ``wait_seconds * retry_count``; no sleep follows the last read, so a
+    settled launch costs no wait and an unsettled one costs at most the budget.
+    """
     browser.open(tool.launch_url)
-    time.sleep(wait_seconds)
-    for _ in range(max(1, retry_count)):
+    deadline = time.monotonic() + wait_seconds * max(1, retry_count)
+    while True:
         info = browser.eval_json(leganto_page_info_script())
         current_url = str(info.get("url") or "")
         if leganto_list_id(current_url, site_config=site_config):
             return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
-        time.sleep(wait_seconds)
-    return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
 
 
 def export_leganto_excel(

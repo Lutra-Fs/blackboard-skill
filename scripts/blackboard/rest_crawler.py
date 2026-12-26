@@ -57,11 +57,17 @@ _ROUTE_SHELLS: tuple[tuple[str, str, str], ...] = (
 # hitting RecursionError.
 _MAX_DISCUSSION_REPLY_DEPTH = 32
 
-# Polite delay between REST calls to respect Blackboard per-developer-group
-# quotas. The crawl is session-bound and short, but bounding the rate avoids
-# bursts when a course has hundreds of content nodes. Overridable via env var
-# for testing (BB_REST_DELAY=0 eliminates it in unit tests).
-_REST_CALL_DELAY_SECONDS = float(os.environ.get("BB_REST_DELAY", "0.1"))
+# Optional minimum interval between REST calls. Disabled by default so crawls
+# do not pay a fixed per-request sleep; set BB_REST_DELAY (seconds) to opt into
+# rate limiting. When > 0, only the remaining fraction of the interval is slept.
+_REST_CALL_DELAY_SECONDS = float(os.environ.get("BB_REST_DELAY", "0"))
+
+# Bounded adaptive backoff for transient rate-limit / overload responses.
+# Only HTTP 429 and 503 are retried; 401/403/404, SessionRequired, and other
+# non-transient failures propagate immediately.
+_REST_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 503})
+_REST_MAX_RETRIES: int = 2
+_REST_RETRY_BASE_DELAY_SECONDS: float = 0.5
 
 # Conservative pagination caps for _fetch_collection to stop runaway or
 # malicious paging.nextPage loops from causing unbounded HTTP requests or
@@ -83,6 +89,7 @@ class RestCrawler:
         self.fetcher = fetcher
         self.course_id = require_blackboard_id(course_id, label="Blackboard course id")
         self.site = site_config
+        self._last_request_monotonic: float | None = None
         self.rest_status: dict[str, Any] = {
             "attempted": False,
             "pages": 0,
@@ -653,6 +660,18 @@ class RestCrawler:
             return None
         return candidate
 
+    def _throttle_rest_call(self) -> None:
+        """Enforce ``_REST_CALL_DELAY_SECONDS`` as a minimum start-to-start interval."""
+        delay = _REST_CALL_DELAY_SECONDS
+        if delay <= 0:
+            return
+        now = time.monotonic()
+        if self._last_request_monotonic is not None:
+            remaining = delay - (now - self._last_request_monotonic)
+            if remaining > 0:
+                time.sleep(remaining)
+        self._last_request_monotonic = time.monotonic()
+
     def _rest_get(self, path: str) -> Any:
         """Issue an authenticated GET to a Blackboard REST path.
 
@@ -660,20 +679,28 @@ class RestCrawler:
         set (including the ``HttpOnly`` ``BbRouter`` that ``document.cookie``
         cannot see) via the session's CDP cookie store, so the request
         authorises directly — no browser tab or in-page XHR is involved.
+        Transient HTTP 429/503 failures get a bounded exponential backoff;
+        other HTTP errors and ``SessionRequired`` are never retried.
         """
         validated_path = self._validate_rest_path(path, allow_same_origin_url=False)
         if validated_path is None:
             safe_raw = redact_urls_for_error(path) if isinstance(path, str) else path
             raise RestError(f"Invalid Blackboard REST path: {safe_raw!r}")
         url = f"{self.site.origin}{validated_path}"
-        time.sleep(_REST_CALL_DELAY_SECONDS)
-        self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0)) + 1
-        try:
-            return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
-        except FetchError as exc:
-            safe_path = stable_url(validated_path)
-            safe_exc = redact_urls_for_error(str(exc))
-            raise RestError(f"REST {safe_path} failed: {safe_exc}", http_status=exc.http_status) from exc
+        for attempt in range(_REST_MAX_RETRIES + 1):
+            self._throttle_rest_call()
+            self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0)) + 1
+            try:
+                return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
+            except FetchError as exc:
+                status = exc.http_status
+                if status not in _REST_RETRYABLE_HTTP_STATUSES or attempt >= _REST_MAX_RETRIES:
+                    safe_path = stable_url(validated_path)
+                    safe_exc = redact_urls_for_error(str(exc))
+                    raise RestError(f"REST {safe_path} failed: {safe_exc}", http_status=status) from exc
+                backoff = _REST_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+                time.sleep(backoff)
+        raise AssertionError("unreachable")
 
     def _fetch_collection(
         self,

@@ -401,27 +401,79 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     return {'path': path, 'data': result}
 
 
+_CROSS_SNAPSHOT_KINDS = frozenset(('attachments', 'external-docs', 'youtube'))
+
+
+def _reusable(db, key, kind, snapshot):
+    """The earlier success that stands in for a download, by resource kind.
+
+    Attachments, public documents and captured transcripts outlive a snapshot.
+    A transcript recorded as ``no-captions`` is read again per snapshot, because
+    captions can be generated after upload. Reading lists and Panopto change
+    within a term, so they stay bound to the snapshot that enumerated them.
+    """
+    if kind not in _CROSS_SNAPSHOT_KINDS:
+        return db.reusable(key, snapshot)
+    reusable = db.reusable(key)
+    if kind == 'youtube' and reusable and reusable['previous_status'] != 'complete':
+        reusable = db.reusable(key, snapshot)
+    return reusable
+
+
+def _local_size(db, key, paths):
+    """Registered size of the one local file an attachment published, or None."""
+    if len(paths) != 1:
+        return None
+    sizes = [row['size'] for row in db.files(key=key) if row['path'] == paths[0]]
+    return sizes[0] if len(sizes) == 1 else None
+
+
+def _revision_changed(prior, head, local_size):
+    """True when the probe shows another CDN path, or another length on the same path.
+
+    ``local_size`` is None when the probed length cannot be compared with the
+    local file: an HTML wrapper's page length, or several registered files.
+    """
+    remote = _lazy('cdn_path_key')(head.get('effective_url') or '')
+    if prior.get('cdn_path') != remote:
+        return True
+    length = head.get('content_length')
+    return local_size is not None and isinstance(length, int) and length != local_size
+
+
 def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=False, probe=None, batch_save=False):
+    """Download one resource unless an earlier success still covers it.
+
+    An attachment found reusable is confirmed against the remote first: a
+    changed CDN path or length downloads again, an unreachable remote keeps the
+    local copy, and a missing sign-in is recorded as the run's action item.
+    """
     key = asset_id(kind, url)
     info = db.decision_info(key)
     if info and info['decision'] != 'fetch':
         return {'asset_id': key, 'kind': kind, 'url': stable_url(url),
                 'status': info['decision'], 'reason': info['reason']}
     key = db.asset(kind, url, metadata, save=not batch_save)
-    reusable = None if refresh else db.reusable(key, None if kind == 'attachments' else snapshot)
+    reusable = None if refresh else _reusable(db, key, kind, snapshot)
     if reusable and kind == 'attachments' and probe is not None:
         prior = db.revision(key)
         if prior.get('checked_snapshot') != snapshot:
+            from .browser_backend import SessionRequired
             try:
                 head = probe()
-            except _acquisition_errors() as exc:
+            except SessionRequired as exc:
+                # Signing in is the user's action; record it so the run asks for it.
                 db.finish(db.start(key, snapshot), 'failed', {'error': str(exc)})
-                return {**reusable, 'status':'failed', 'error':redact_urls_for_error(str(exc)), 'needs_action': _needs_action(exc)}
+                return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)), 'needs_action': _needs_action(exc)}
+            except _acquisition_errors() as exc:
+                # An unreachable remote says nothing about the revision: keep the
+                # local copy, leave its state alone, and probe again next run.
+                return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
             if head is None:
-                db.finish(db.start(key, snapshot), 'failed', {'error': 'Remote revision check failed'})
-                return {**reusable, 'status':'failed', 'error':'Remote revision check failed; existing local files preserved'}
-            remote = _lazy('cdn_path_key')(head.get('effective_url') or '')
-            if prior.get('cdn_path') != remote:
+                return {**reusable, 'revision_check_skipped': True, 'reason': 'Remote revision check failed'}
+            # A wrapper page is probed by length but publishes the document it links to.
+            local_size = None if getattr(callback, 'html_wrapper', False) else _local_size(db, key, reusable['files'])
+            if _revision_changed(prior, head, local_size):
                 reusable = None
             else:
                 db.asset(kind, url, {'checked_snapshot': snapshot}, save=not batch_save)
@@ -480,8 +532,7 @@ def _explicit_attachment_work(request, session_factory, site):
     destination = request.out
     attachment = Attachment(destination.name, request.url, original_filename=destination.name)
     return [('attachments', request.url, {'destination': str(destination)},
-             lambda stage: providers.attachment_download(session_factory(), attachment,
-                                                         destination, stage, site_config=site))]
+             providers.AttachmentFetcher(session_factory, attachment, destination, site))]
 
 
 def _partition_selected(work, selected_ids, decided, decided_row, answered_ids=()):

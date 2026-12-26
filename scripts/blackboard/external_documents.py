@@ -14,7 +14,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from .content_rules import bucket_for_hierarchy, sha256_file
-from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
+from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key, is_private_stage, write_stage_json
 from .site_config import SiteConfig
 from .url_policy import (
     is_blackboard_url,
@@ -211,10 +211,10 @@ def download_document(
         except (ArchiveIntegrityError, ValueError) as exc:
             working.unlink(missing_ok=True)
             return {"url": doc.url, "status": "failed", "reason": f"invalid-document: {exc}"}
-        # Dedup against an existing identical file anywhere in the course root.
+        # Store starts with an empty stage and handles deduplication at publication.
         digest = evidence["sha256"]
         absolute_dest.parent.mkdir(parents=True, exist_ok=True)
-        if absolute_dest.exists() and sha256_file(absolute_dest) == digest:
+        if not is_private_stage(doc.course_root) and absolute_dest.exists() and sha256_file(absolute_dest) == digest:
             working.unlink(missing_ok=True)
             _write_source_meta(meta_path, doc, absolute_dest, digest, bucket, mime)
             return {"url": doc.url, "status": "skipped", "reason": "same-content-existing", "destination": str(absolute_dest)}
@@ -256,7 +256,8 @@ def _write_source_meta(
     mime: str,
 ) -> None:
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(meta_path, {
+    write_json = write_stage_json if is_private_stage(doc.course_root) else atomic_write_json
+    write_json(meta_path, {
         "schema_version": 1,
         "kind": "external-document-source",
         "source_url": doc.url,

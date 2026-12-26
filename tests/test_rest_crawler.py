@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import sys
 import threading
 import unittest
@@ -141,6 +142,148 @@ def _recursive_response(course_id: str, nodes: list[dict[str, Any]]) -> dict[str
             "results": nodes
         }
     }
+
+
+class RestCrawlerThrottleAndRetryTests(unittest.TestCase):
+    PATH = "/learn/api/public/v1/courses/_1_1/contents"
+
+    def _crawler(self, fetch_json: Any) -> tuple[RestCrawler, MagicMock]:
+        fetcher = MagicMock()
+        fetcher.fetch_json.side_effect = fetch_json
+        return RestCrawler(fetcher, "_1_1", site_config=EXAMPLE_SITE), fetcher
+
+    def test_default_delay_zero_never_sleeps(self) -> None:
+        crawler, fetcher = self._crawler(lambda url, **kw: {"results": []})
+        with (
+            patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.0),
+            patch.object(rest_crawler.time, "sleep") as sleep_mock,
+        ):
+            for _ in range(3):
+                self.assertEqual(crawler._rest_get(self.PATH), {"results": []})
+        sleep_mock.assert_not_called()
+        self.assertEqual(fetcher.fetch_json.call_count, 3)
+
+    def test_env_default_is_zero_when_bb_rest_delay_unset(self) -> None:
+        import subprocess
+
+        out = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, 'scripts'); "
+                "from blackboard import rest_crawler; "
+                "print(rest_crawler._REST_CALL_DELAY_SECONDS)",
+            ],
+            cwd=ROOT,
+            env={k: v for k, v in os.environ.items() if k != "BB_REST_DELAY"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(out.stdout.strip(), "0.0")
+
+    def test_positive_delay_first_call_unslept_and_compensates_remaining(self) -> None:
+        clock = {"now": 100.0}
+        sleeps: list[float] = []
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        crawler, _ = self._crawler(lambda url, **kw: {"results": []})
+        with (
+            patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.2),
+            patch.object(rest_crawler.time, "monotonic", side_effect=fake_monotonic),
+            patch.object(rest_crawler.time, "sleep", side_effect=fake_sleep),
+        ):
+            crawler._rest_get(self.PATH)  # first call: no sleep
+            clock["now"] += 0.05  # 50ms elapsed since first request
+            crawler._rest_get(self.PATH)  # sleeps remaining 0.15s
+            clock["now"] += 0.3  # more than full interval elapsed
+            crawler._rest_get(self.PATH)  # no sleep
+
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.15)
+
+    def test_429_and_503_retry_then_succeed(self) -> None:
+        for status in (429, 503):
+            with self.subTest(status=status):
+                outcomes: list[Any] = [
+                    FetchError(f"HTTP {status}", http_status=status),
+                    FetchError(f"HTTP {status}", http_status=status),
+                    {"results": [{"id": "_1_1"}]},
+                ]
+
+                def _fetch(url: str, _outcomes: list[Any] = outcomes, **kw: Any) -> Any:
+                    item = _outcomes.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                crawler, fetcher = self._crawler(_fetch)
+                with (
+                    patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.0),
+                    patch.object(rest_crawler.time, "sleep") as sleep_mock,
+                ):
+                    result = crawler._rest_get(self.PATH)
+
+                self.assertEqual(result, {"results": [{"id": "_1_1"}]})
+                self.assertEqual(fetcher.fetch_json.call_count, 3)
+                self.assertEqual(crawler.rest_status["api_calls"], 3)
+                self.assertEqual(
+                    [c.args[0] for c in sleep_mock.call_args_list],
+                    [0.5, 1.0],
+                )
+
+    def test_retry_exhaustion_raises_rest_error_with_http_status(self) -> None:
+        for status in (429, 503):
+            with self.subTest(status=status):
+                crawler, fetcher = self._crawler(
+                    lambda url, s=status, **kw: (_ for _ in ()).throw(
+                        FetchError(f"HTTP {s}", http_status=s)
+                    )
+                )
+                with (
+                    patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.0),
+                    patch.object(rest_crawler.time, "sleep") as sleep_mock,
+                ):
+                    with self.assertRaises(RestError) as ctx:
+                        crawler._rest_get(self.PATH)
+
+                self.assertEqual(ctx.exception.http_status, status)
+                self.assertEqual(fetcher.fetch_json.call_count, rest_crawler._REST_MAX_RETRIES + 1)
+                self.assertEqual(sleep_mock.call_count, rest_crawler._REST_MAX_RETRIES)
+
+    def test_non_transient_statuses_and_session_required_are_not_retried(self) -> None:
+        for status in (400, 401, 403, 404, 500, None):
+            with self.subTest(status=status):
+                crawler, fetcher = self._crawler(
+                    lambda url, s=status, **kw: (_ for _ in ()).throw(
+                        FetchError("boom", http_status=s)
+                    )
+                )
+                with (
+                    patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.0),
+                    patch.object(rest_crawler.time, "sleep") as sleep_mock,
+                ):
+                    with self.assertRaises(RestError) as ctx:
+                        crawler._rest_get(self.PATH)
+
+                self.assertEqual(ctx.exception.http_status, status)
+                self.assertEqual(fetcher.fetch_json.call_count, 1)
+                sleep_mock.assert_not_called()
+
+        crawler, fetcher = self._crawler(
+            lambda url, **kw: (_ for _ in ()).throw(SessionRequired("login required"))
+        )
+        with patch.object(rest_crawler.time, "sleep") as sleep_mock:
+            with self.assertRaises(SessionRequired):
+                crawler._rest_get(self.PATH)
+        self.assertEqual(fetcher.fetch_json.call_count, 1)
+        sleep_mock.assert_not_called()
 
 
 class RestCrawlerTests(unittest.TestCase):

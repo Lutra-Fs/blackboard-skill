@@ -166,14 +166,15 @@ def execute(args) -> tuple[dict[str, Any], int]:
             raise UsageError('--limit must be 1..10000 and --offset nonnegative')
         from .resource_store import Store
         with Store(root) as db:
+            if args.format != 'paths':
+                files, total = db.files_page(key=args.asset, offset=args.offset, limit=args.limit)
+                end = args.offset + args.limit
+                return {'files': files, 'total': total, 'next_offset': end if end < total else None}, 0
             files = db.files(key=args.asset)
-        if args.format == 'paths':
-            missing = sum(1 for f in files if not f['present'])
-            if missing:
-                print(f'{missing} registered file(s) missing on disk', file=sys.stderr)
-            return {'files': files, 'total': len(files), 'next_offset': None}, 0
-        end = args.offset + args.limit
-        return {'files': files[args.offset:end], 'total': len(files), 'next_offset': end if end < len(files) else None}, 0
+        missing = sum(1 for f in files if not f['present'])
+        if missing:
+            print(f'{missing} registered file(s) missing on disk', file=sys.stderr)
+        return {'files': files, 'total': len(files), 'next_offset': None}, 0
     from . import course_service as service
     if command == 'request':
         return service.request_get(root, args.path, site_config=args.site), 0

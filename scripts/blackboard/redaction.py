@@ -20,6 +20,7 @@ compact form, then matched against :data:`SECRET_KEY_NAMES` (exact match),
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -69,6 +70,7 @@ def _bounded_decode(value: str) -> str:
     return unicodedata.normalize("NFKC", decoded)
 
 
+@functools.lru_cache(maxsize=4096)
 def is_secret_key(value: str) -> bool:
     """True when a field/query key name marks its value as a secret.
 
@@ -262,7 +264,7 @@ def clean(value):
     :func:`redact_urls_for_error`).
     """
     if isinstance(value, dict):
-        return {k: clean(v) for k, v in value.items() if not is_secret_key(k)}
+        return {k: clean(v) for k, v in value.items() if not is_secret_key(str(k))}
     if isinstance(value, (list, tuple)):
         return [clean(v) for v in value]
     if isinstance(value, str):

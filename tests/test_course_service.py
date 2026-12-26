@@ -320,8 +320,8 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertEqual(browser.open.call_count, 1)
         self.assertEqual(browser.eval_json.call_count, 1)
         self.assertEqual(refresh_credentials.call_count, 1)
-        self.assertEqual(sleep_mock.call_count, 1)
-        self.assertEqual(sleep_mock.call_args.args, (2,))
+        # The launch had settled: the first read resolves it with no blind wait.
+        sleep_mock.assert_not_called()
         self.assertEqual(len(downloaded_urls), 2)
         self.assertTrue(any('/ris/' in u for u in downloaded_urls))
         self.assertTrue(any('/excel/' in u for u in downloaded_urls))
@@ -1977,6 +1977,248 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertFalse(ro_db.writable)
             with self.assertRaises(ArchiveIntegrityError):
                 ro_db.save()
+
+
+class MaterializeReuseTests(unittest.TestCase):
+    """materialize() reuse scope, revision-probe failures and the remote length signal."""
+    setUp = CourseTests.setUp
+    tearDown = CourseTests.tearDown
+    capture = CourseTests.capture
+
+    def test_reuse_scope_follows_resource_kind(self):
+        self.capture()
+        launch = EXAMPLE_SITE.origin + '/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
+        previous = {
+            ('youtube', 'https://www.youtube.com/watch?v=captured'): 'downloaded',
+            ('youtube', 'https://www.youtube.com/watch?v=uncaptioned'): 'no-captions',
+            ('external-docs', 'https://public.example.edu/reading.pdf'): 'downloaded',
+            ('reading-list', launch + '?export_format=ris'): 'downloaded',
+            ('panopto', EXAMPLE_SITE.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=rec-1'): 'downloaded',
+        }
+        with Store(self.root, create=True) as db:
+            for (kind, url), status in previous.items():
+                with db.acquisition(db.asset(kind, url), 'snap-1') as acq:
+                    (acq.stage / 'earlier.txt').write_text('earlier')
+                    acq.result = {'status': status}
+
+        def refetched(stage):
+            (stage / 'again.txt').write_text('again')
+            return {'status': 'downloaded'}
+
+        def statuses(snapshot, **options):
+            with Store(self.root, create=True) as db:
+                rows = [svc.materialize(db, kind, url, {}, snapshot, self.root, refetched, **options)
+                        for kind, url in previous]
+            return [row['status'] for row in rows]
+
+        self.assertEqual(statuses('snap-1'), ['skipped'] * 5)
+        # A new snapshot keeps stable kinds; the caption-less video and the
+        # term-scoped reading list and recording are read again.
+        self.assertEqual(statuses('snap-2'), ['skipped', 'downloaded', 'skipped', 'downloaded', 'downloaded'])
+        self.assertEqual(statuses('snap-2', refresh=True), ['downloaded'] * 5)
+
+    def test_uncaptioned_video_is_retried_per_snapshot_until_captured(self):
+        from blackboard import youtube_transcripts as yt
+
+        self.capture()
+        url = 'https://www.youtube.com/watch?v=abc123'
+        link = yt.YouTubeLink(url, course_root=self.root, link_title='Lecture')
+        planned = [{'asset_id': svc.asset_id('youtube', url), 'kind': 'youtube', 'url': url, 'metadata': {}}]
+        static = [{'asset_id': planned[0]['asset_id'], 'kind': 'youtube', 'url': url, 'metadata': {}, 'source': link}]
+        attempts = []
+
+        def save(link_arg, meta, **kwargs):
+            attempts.append(meta)
+            if len(attempts) < 2:
+                return {'status': 'no-captions'}
+            (link_arg.course_root / 'transcript.vtt').write_text('WEBVTT\n')
+            return {'status': 'downloaded'}
+
+        session = SimpleNamespace(login=MagicMock(), fetcher=SimpleNamespace(), runner=MagicMock(),
+                                  transport=lambda: (None, SimpleNamespace()))
+
+        def fetch():
+            return svc.fetch(self.root, args(kind=['youtube']), session)['results'][0]['status']
+
+        with patch.object(providers, 'plan_resources', return_value=static), \
+             patch.object(providers, 'plan_catalog', return_value=planned), \
+             patch.object(yt, 'fetch_video_metadata', return_value={'title': 'Lecture'}), \
+             patch.object(yt, 'save_transcripts', side_effect=save) as save_transcripts:
+            self.assertEqual(fetch(), 'no-captions')
+            self.assertEqual(fetch(), 'skipped')      # same snapshot: the verdict stands
+            self.capture()                             # new snapshot: the video is asked again
+            self.assertEqual(fetch(), 'downloaded')
+            self.assertEqual(fetch(), 'skipped')      # captured once: stable
+            self.capture()
+            self.assertEqual(fetch(), 'skipped')      # and it survives the next snapshot
+        self.assertEqual(save_transcripts.call_count, 2)
+
+    def fetched_attachment(self):
+        """A one-attachment fetch whose remote revision and failures a test controls."""
+        remote = [{'effective_url': 'https://cdn.example.com/one'}]
+
+        def probe(*a, **kw):
+            value = remote[0]
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        def download(url, dest, **kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF)
+            return SimpleNamespace(content_disposition=None, effective_url='https://cdn.example.com/one')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download), probe=MagicMock(side_effect=probe))
+        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock(), transport=lambda: (None, fetcher))
+        return remote, fetcher, lambda: svc.fetch(self.root, args(), session)
+
+    def test_unreachable_revision_probe_keeps_local_copy_and_its_state(self):
+        self.capture()
+        remote, fetcher, fetch = self.fetched_attachment()
+        key = fetch()['results'][0]['asset_id']
+        second = self.capture()['snapshot']
+        state_path = self.root / '_blackboard/state.json'
+
+        def resource():
+            with state_path.open() as f:
+                return json.load(f)['resources'][key]
+
+        before = resource()
+        for failure, reason in ((None, 'Remote revision check failed'),
+                                (FetchError('remote unreachable'), 'remote unreachable'),
+                                (OSError('connection reset'), 'connection reset')):
+            with self.subTest(failure=failure):
+                remote[0] = failure
+                result = fetch()
+                self.assertEqual(result['outcome'], 'complete', result)
+                row = result['results'][0]
+                self.assertEqual((row['status'], row['revision_check_skipped'], row['reason']),
+                                 ('skipped', True, reason))
+                self.assertEqual(row['files'], before['success']['paths'])
+                # No failed attempt and no checked_snapshot: the copy and its state are untouched.
+                self.assertEqual(resource(), before)
+        # The check stays due, so the next run probes again and records it once the remote answers.
+        self.assertEqual(fetcher.probe.call_count, 3)
+        remote[0] = {'effective_url': 'https://cdn.example.com/one'}
+        settled = fetch()
+        self.assertEqual(settled['results'][0]['status'], 'skipped')
+        self.assertNotIn('revision_check_skipped', settled['results'][0])
+        self.assertEqual(fetcher.probe.call_count, 4)
+        with Store(self.root) as db:
+            self.assertEqual(db.revision(key)['checked_snapshot'], second)
+            self.assertEqual([attempt['status'] for attempt in db.attempts()], ['complete'])
+        self.assertEqual(fetcher.download.call_count, 1)
+
+    def test_revision_probe_needing_sign_in_stays_the_run_action_item(self):
+        from blackboard.browser_backend import SessionRequired
+
+        self.capture()
+        remote, fetcher, fetch = self.fetched_attachment()
+        first = fetch()
+        key = first['results'][0]['asset_id']
+        second = self.capture()['snapshot']
+        remote[0] = SessionRequired('No browser cookies are available for this protected Blackboard request')
+        blocked = fetch()
+        self.assertEqual(blocked['outcome'], 'needs-action')
+        row = blocked['results'][0]
+        self.assertEqual((row['status'], row['needs_action']), ('failed', True))
+        self.assertEqual(row['files'], first['results'][0]['files'])
+        with Store(self.root) as db:
+            self.assertEqual([attempt['status'] for attempt in db.attempts()], ['failed', 'complete'])
+            # The failed check is not recorded as done: the earlier snapshot stays noted.
+            self.assertEqual(db.revision(key)['checked_snapshot'], first['snapshot'])
+        # After signing in, the same copy is confirmed instead of downloaded again.
+        remote[0] = {'effective_url': 'https://cdn.example.com/one'}
+        resumed = fetch()
+        self.assertEqual(resumed['outcome'], 'complete')
+        self.assertEqual(resumed['results'][0]['status'], 'skipped')
+        self.assertEqual(fetcher.download.call_count, 1)
+        with Store(self.root) as db:
+            self.assertEqual(db.revision(key)['checked_snapshot'], second)
+
+    def test_new_remote_length_downloads_again(self):
+        self.capture()
+        body, remote = [PDF], {'effective_url': 'https://cdn.example.com/one'}
+
+        def probe(*a, **kw):
+            return dict(remote)
+
+        def download(url, dest, **kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(body[0])
+            return SimpleNamespace(content_disposition=None, effective_url='https://cdn.example.com/one')
+
+        fetcher = SimpleNamespace(download=MagicMock(side_effect=download), probe=MagicMock(side_effect=probe))
+        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock(), transport=lambda: (None, fetcher))
+        fetch = lambda: svc.fetch(self.root, args(), session)
+        original = fetch()['results'][0]['files']
+        # The same CDN path with the same length, no length, or a non-integer one keeps the copy.
+        for length in (len(PDF), None, str(len(PDF)), len(PDF) + 0.5):
+            with self.subTest(length=length):
+                self.capture()
+                remote['content_length'] = length
+                unchanged = fetch()
+                self.assertEqual(unchanged['results'][0]['status'], 'skipped', unchanged)
+        self.assertEqual(fetcher.download.call_count, 1)
+        self.capture()
+        remote['content_length'] = len(PDF) + 3
+        body[0] = PDF + b'v2!'
+        changed = fetch()
+        self.assertEqual(changed['results'][0]['status'], 'downloaded', changed)
+        self.assertEqual(fetcher.download.call_count, 2)
+        self.assertNotEqual(changed['results'][0]['files'], original)
+        self.assertTrue((self.root / original[0]).is_file())
+
+    def test_html_wrapper_page_length_is_not_compared_with_its_document(self):
+        plain, wrapped = 'reading.pdf', 'UNSAFE_HTML_7.html'
+        urls = {plain: URL, wrapped: URL.replace('123_1', '124_1')}
+        published = {plain: plain, wrapped: 'slides.pdf'}
+        self.capture()
+        with Store(self.root, create=True) as db:
+            for name, url in urls.items():
+                key = db.asset('attachments', url, {'cdn_path': 'https://cdn.example.com/' + name})
+                with db.acquisition(key, 'snap-1') as acq:
+                    (acq.stage / published[name]).write_bytes(PDF)
+                    acq.result = {'status': 'downloaded', 'cdn_path': 'https://cdn.example.com/' + name}
+
+            refetched = []
+
+            def download_again(stage):
+                refetched.append(plain)
+                return {'status': 'failed', 'reason': 're-fetched'}
+
+            def fetcher_for(name):
+                attachment = Attachment(name, urls[name], original_filename=name)
+                return providers.AttachmentFetcher(lambda: None, attachment, Path('Week 1') / published[name], EXAMPLE_SITE)
+
+            def confirm(name, head, callback):
+                return svc.materialize(db, 'attachments', urls[name], {}, 'snap-2', self.root, callback, probe=lambda: head)
+
+            longer = {'effective_url': 'https://cdn.example.com/' + wrapped, 'content_length': len(PDF) + 500}
+            # The wrapper page is longer than the slides it links to; that is not a new revision.
+            row = confirm(wrapped, longer, fetcher_for(wrapped))
+            self.assertEqual(row['status'], 'skipped')
+            self.assertEqual(refetched, [])
+            self.assertEqual(db.revision(asset_id('attachments', urls[wrapped]))['checked_snapshot'], 'snap-2')
+            # For a plain attachment the same signal is a new revision.
+            row = confirm(plain, {'effective_url': 'https://cdn.example.com/' + plain, 'content_length': len(PDF) + 500}, download_again)
+            self.assertEqual((row['status'], row['result']['reason']), ('failed', 're-fetched'))
+            self.assertEqual(refetched, [plain])
+
+    def test_attachment_callbacks_report_html_wrapper(self):
+        from blackboard.attachment_plan import AttachmentPlan
+
+        ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=EXAMPLE_SITE, request=args(),
+                                     snapshot='snap', session_factory=lambda: None)
+
+        def planned(name):
+            plan = AttachmentPlan(Attachment(name, URL, original_filename=name), Path('Week 1') / name)
+            return providers.AttachmentsProvider().build(ctx, {'source': plan})
+
+        self.assertFalse(planned('reading.pdf').html_wrapper)
+        self.assertTrue(planned('UNSAFE_HTML_7.html').html_wrapper)
+        explicit = svc._explicit_attachment_work(args(url=URL, out=Path('UNSAFE_HTML_7.html')), lambda: None, EXAMPLE_SITE)
+        self.assertTrue(callable(explicit[0][3]) and explicit[0][3].html_wrapper)
 
 
 if __name__=='__main__': unittest.main()

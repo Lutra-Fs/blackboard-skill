@@ -18,6 +18,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
+from .resource_store import is_private_stage, write_stage_json
 from .url_policy import is_video_transcript_url
 
 from .sync_models import Page
@@ -351,6 +352,10 @@ def select_caption_tracks(requested: list[str], manual: list[str], automatic: li
     return tracks
 
 
+def _write_stage_text(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8", newline="")
+
+
 def save_transcripts(
     link: YouTubeLink,
     meta: dict[str, Any],
@@ -373,7 +378,10 @@ def save_transcripts(
     planned_captions = [track["language"] for track in planned_tracks]
     checked_at = utc_now_iso()
     out_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(out_dir / "source.json", {
+    staged = is_private_stage(link.course_root)
+    write_json = write_stage_json if staged else atomic_write_json
+    write_text = _write_stage_text if staged else atomic_write_text
+    write_json(out_dir / "source.json", {
         "source_url": canonical_url,
         "video_id": video_id,
         "course_root": str(link.course_root),
@@ -423,10 +431,10 @@ def save_transcripts(
         srt_path = out_dir / f"captions_{safe_language}.srt"
         json_path = out_dir / f"captions_{safe_language}.json"
         md_path = out_dir / f"transcript_{safe_language}.md"
-        atomic_write_text(vtt_path, fetched[1])
-        atomic_write_text(srt_path, captions_to_srt(captions))
-        atomic_write_json(json_path, captions)
-        atomic_write_text(md_path, captions_to_markdown(title, canonical_url, language, captions))
+        write_text(vtt_path, fetched[1])
+        write_text(srt_path, captions_to_srt(captions))
+        write_json(json_path, captions)
+        write_text(md_path, captions_to_markdown(title, canonical_url, language, captions))
         written.extend([str(vtt_path), str(srt_path), str(json_path), str(md_path)])
         captured_languages.append(language)
     status = "downloaded" if written else ("failed" if planned_captions else "no-captions")
@@ -442,7 +450,7 @@ def save_transcripts(
         "checked_at": checked_at,
         "reason": reason,
     }
-    atomic_write_json(out_dir / "video.json", summary)
+    write_json(out_dir / "video.json", summary)
     return {
         "video_id": video_id,
         "url": canonical_url,
