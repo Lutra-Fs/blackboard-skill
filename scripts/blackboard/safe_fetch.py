@@ -537,11 +537,23 @@ class HttpFetcher:
                             if decompressor is None:
                                 break
                             chunk = decompressor.unconsumed_tail
+                    if decompressor is not None and decompressor.eof:
+                        tail = decompressor.flush()
+                        if tail:
+                            if len(tail) > self.max_bytes - written:
+                                raise FetchError(
+                                    f"decoded response exceeds max bytes ({self.max_bytes})"
+                                )
+                            handle.write(tail)
+                            written += len(tail)
             except FetchError:
                 temporary.unlink(missing_ok=True)
                 raise
-            except (URLError, TimeoutError, OSError) as exc:
-                # A connection reset mid-download surfaces here, not from _open.
+            except zlib.error as exc:
+                temporary.unlink(missing_ok=True)
+                raise FetchError(f"Invalid gzip response: {exc}") from exc
+            except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                # A connection reset or truncated transfer mid-download surfaces here, not from _open.
                 temporary.unlink(missing_ok=True)
                 raise FetchError(f"HTTP transfer failed: {exc}") from exc
             except BaseException:
@@ -613,7 +625,7 @@ class HttpFetcher:
                 "content_length": None if encoded not in {"identity", ""} else content_length,
                 "content_disposition": response.headers.get("Content-Disposition"),
             }
-        except (URLError, TimeoutError, OSError):
+        except (URLError, http.client.HTTPException, TimeoutError, OSError):
             return None
         finally:
             response.close()

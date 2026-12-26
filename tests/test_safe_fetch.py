@@ -134,6 +134,21 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.get_header("Range"), "bytes=0-0")
 
+    def test_probe_returns_none_on_http_exception(self) -> None:
+        import http.client
+
+        class _TruncatedProbeResponse(_FakeResponse):
+            def read(self, n: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"", 1)
+
+        resp = _TruncatedProbeResponse(
+            status=206,
+            url="https://cdn.example.com/file",
+            headers={"Content-Length": "1", "Content-Range": "bytes 0-0/12345"},
+        )
+        fetcher = _fetcher_with_response(resp)
+        self.assertIsNone(fetcher.probe("https://example.com/start"))
+
 
 class EncodedDownloadTests(unittest.TestCase):
     def test_gzip_transfer_encoding_is_decoded_before_file_validation(self) -> None:
@@ -152,6 +167,156 @@ class EncodedDownloadTests(unittest.TestCase):
             dest = Path(tmp) / "file.pdf"
             fetcher.download("https://example.com/start", dest)
             self.assertEqual(dest.read_bytes(), body)
+
+    def test_download_corrupt_gzip_raises_fetch_error_and_removes_tmp(self) -> None:
+        resp = _FakeResponse(
+            body=b"not-valid-gzip-data",
+            status=200,
+            url="https://cdn.example.com/corrupt.pdf",
+            headers={"Content-Encoding": "gzip", "Content-Type": "application/pdf"},
+        )
+        fetcher = _fetcher_with_response(resp)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "corrupt.pdf"
+            tmp_file = dest.with_name(f".{dest.name}.tmp")
+            with self.assertRaises(FetchError) as ctx:
+                fetcher.download("https://example.com/corrupt.pdf", dest)
+            self.assertIn("Invalid gzip response", str(ctx.exception))
+            self.assertFalse(dest.exists())
+            self.assertFalse(tmp_file.exists())
+
+    def test_download_incomplete_read_raises_fetch_error_and_removes_tmp(self) -> None:
+        import http.client
+
+        class _TruncatedResponse(_FakeResponse):
+            def __init__(self) -> None:
+                super().__init__(status=200, url="https://cdn.example.com/trunc.pdf")
+                self._calls = 0
+
+            def read(self, n: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b"%PDF-1.4\n"
+                raise http.client.IncompleteRead(b"short", 94)
+
+        fetcher = _fetcher_with_response(_TruncatedResponse())
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "trunc.pdf"
+            tmp_file = dest.with_name(f".{dest.name}.tmp")
+            with self.assertRaises(FetchError) as ctx:
+                fetcher.download("https://example.com/trunc.pdf", dest)
+            self.assertIn("HTTP transfer failed", str(ctx.exception))
+            self.assertFalse(dest.exists())
+            self.assertFalse(tmp_file.exists())
+
+    def test_download_keyboard_interrupt_removes_tmp_and_reraises(self) -> None:
+        class _InterruptedResponse(_FakeResponse):
+            def __init__(self) -> None:
+                super().__init__(status=200, url="https://cdn.example.com/interrupted.pdf")
+                self._calls = 0
+
+            def read(self, n: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b"%PDF-1.4\n"
+                raise KeyboardInterrupt()
+
+        fetcher = _fetcher_with_response(_InterruptedResponse())
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "interrupted.pdf"
+            tmp_file = dest.with_name(f".{dest.name}.tmp")
+            with self.assertRaises(KeyboardInterrupt):
+                fetcher.download("https://example.com/interrupted.pdf", dest)
+            self.assertFalse(dest.exists())
+            self.assertFalse(tmp_file.exists())
+
+    def test_download_stream_errors_over_loopback_fail_cleanly_in_store_acquisition(self) -> None:
+        import http.server
+        import json
+        import threading
+        from blackboard.resource_store import Store
+
+        class _MalformedHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                if self.path == "/corrupt-gzip":
+                    body = b"not-valid-gzip-data"
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/truncated-chunked":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"64\r\nshort")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if self.path == "/probe-truncated":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"64\r\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MalformedHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{port}"
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                course_root = Path(tmp) / "course"
+                course_root.mkdir()
+                with Store(course_root, create=True) as db:
+                    for path, filename in (
+                        ("/corrupt-gzip", "corrupt.pdf"),
+                        ("/truncated-chunked", "truncated.pdf"),
+                    ):
+                        url = f"{origin}{path}"
+                        key = db.asset("attachments", url, {"destination": filename})
+                        with db.acquisition(key, "snap-1") as acq:
+                            fetcher.download(
+                                url,
+                                acq.stage / filename,
+                                url_policy=lambda u: u.startswith(origin),
+                            )
+                            acq.result = {"status": "downloaded"}
+                        self.assertEqual(acq.outcome["status"], "failed")
+
+                state_path = course_root / "_blackboard" / "state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                pending = state.get("pending", {})
+                running = [row for row in pending.values() if row.get("status") == "running"]
+                self.assertEqual(running, [])
+                self.assertEqual(list(course_root.rglob("*.tmp")), [])
+
+            # Truncated chunked probe response should return None instead of raising.
+            self.assertIsNone(
+                fetcher.probe(
+                    f"{origin}/probe-truncated",
+                    url_policy=lambda u: u.startswith(origin),
+                )
+            )
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
 
 
 class ContentDispositionParserTests(unittest.TestCase):
