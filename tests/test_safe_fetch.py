@@ -153,6 +153,89 @@ class EncodedDownloadTests(unittest.TestCase):
             fetcher.download("https://example.com/start", dest)
             self.assertEqual(dest.read_bytes(), body)
 
+    def test_gzip_download_streams_in_bounded_chunks_without_memory_spike(self) -> None:
+        """A highly compressible 64 MiB gzip payload must stream with peak memory well below 16 MiB."""
+        import http.server
+        import threading
+        import tracemalloc
+
+        raw_size = 64 * 1024 * 1024
+        compressed = gzip.compress(b"\x00" * raw_size, compresslevel=9)
+        self.assertLess(len(compressed), 128 * 1024)
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(compressed)))
+                self.end_headers()
+                self.wfile.write(compressed)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        fetcher = HttpFetcher(auth_origin=origin)
+        was_tracing = tracemalloc.is_tracing()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "doc.bin"
+                if not was_tracing:
+                    tracemalloc.start()
+                tracemalloc.reset_peak()
+                fetcher.download(f"{origin}/doc.bin", dest, url_policy=lambda u: u.startswith(origin))
+                _, peak_mem = tracemalloc.get_traced_memory()
+                self.assertEqual(dest.stat().st_size, raw_size)
+                self.assertLess(peak_mem, 16 * 1024 * 1024)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_gzip_download_enforces_exact_max_bytes_boundary(self) -> None:
+        """Exactly max_bytes succeeds (including across _CHUNK boundaries), while max_bytes + 1 raises FetchError."""
+        for limit in (1024, HttpFetcher._CHUNK, HttpFetcher._CHUNK + 17):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+                exact_raw = b"A" * limit
+                exact_gz = gzip.compress(exact_raw, compresslevel=9)
+                resp_ok = _FakeResponse(
+                    body=exact_gz,
+                    status=200,
+                    url="https://cdn.example.com/exact.bin",
+                    headers={"Content-Encoding": "gzip", "Content-Length": str(len(exact_gz))},
+                )
+                fetcher_ok = HttpFetcher(max_bytes=limit)
+                fetcher_ok._opener = MagicMock()
+                fetcher_ok._opener.open.return_value = resp_ok
+                dest_ok = Path(tmp) / "exact.bin"
+                fetcher_ok.download("https://example.com/exact.bin", dest_ok)
+                self.assertEqual(dest_ok.read_bytes(), exact_raw)
+
+                over_raw = b"A" * (limit + 1)
+                over_gz = gzip.compress(over_raw, compresslevel=9)
+                resp_over = _FakeResponse(
+                    body=over_gz,
+                    status=200,
+                    url="https://cdn.example.com/over.bin",
+                    headers={"Content-Encoding": "gzip", "Content-Length": str(len(over_gz))},
+                )
+                fetcher_over = HttpFetcher(max_bytes=limit)
+                fetcher_over._opener = MagicMock()
+                fetcher_over._opener.open.return_value = resp_over
+                dest_over = Path(tmp) / "over.bin"
+                with self.assertRaises(FetchError) as ctx:
+                    fetcher_over.download("https://example.com/over.bin", dest_over)
+                self.assertIn("max bytes", str(ctx.exception))
+                self.assertFalse(dest_over.exists())
+                self.assertFalse(dest_over.with_name(f".{dest_over.name}.tmp").exists())
+
 
 class ContentDispositionParserTests(unittest.TestCase):
     def test_filename_from_content_disposition(self) -> None:
@@ -266,6 +349,44 @@ class FetchJsonTests(unittest.TestCase):
         fetcher._opener.open.return_value = resp
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertIn("size limit", str(ctx.exception))
+
+    def test_fetch_json_gzip_enforces_exact_chunk_boundary(self) -> None:
+        """Gzip JSON at exact _CHUNK limit succeeds while _CHUNK + 1 raises FetchError."""
+        limit = HttpFetcher._CHUNK
+        prefix = b'{"pad":"'
+        suffix = b'"}'
+        exact_pad_len = limit - len(prefix) - len(suffix)
+        exact_raw = prefix + (b"A" * exact_pad_len) + suffix
+        self.assertEqual(len(exact_raw), limit)
+        exact_gz = gzip.compress(exact_raw, compresslevel=9)
+        resp_ok = _FakeResponse(
+            body=exact_gz,
+            status=200,
+            url="https://learn.example.edu/api",
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher_ok = HttpFetcher(max_bytes=limit)
+        fetcher_ok._opener = MagicMock()
+        fetcher_ok._opener.open.return_value = resp_ok
+        result = fetcher_ok.fetch_json("https://learn.example.edu/api")
+        self.assertEqual(len(result["pad"]), exact_pad_len)
+
+        over_raw = prefix + (b"A" * (exact_pad_len + 1)) + suffix
+        self.assertEqual(len(over_raw), limit + 1)
+        over_gz = gzip.compress(over_raw, compresslevel=9)
+        resp_over = _FakeResponse(
+            body=over_gz,
+            status=200,
+            url="https://learn.example.edu/api",
+            headers={"Content-Encoding": "gzip"},
+        )
+        fetcher_over = HttpFetcher(max_bytes=limit)
+        fetcher_over._opener = MagicMock()
+        fetcher_over._opener.open.return_value = resp_over
+        with self.assertRaises(FetchError) as ctx:
+            fetcher_over.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 200)
         self.assertIn("size limit", str(ctx.exception))
 
