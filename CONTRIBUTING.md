@@ -14,35 +14,27 @@ Keep each PR focused on one problem.
 
 ## Hand over the task
 
-Give the next contributor enough information to continue the work:
+Give the next contributor:
 
-1. Give the task and its acceptance conditions.
-2. Give actual and expected results.
-3. Give a minimal reproduction with synthetic data.
-4. Give the reason for the implementation choice when you supply a patch.
-5. Record verification commands, observed results, and unverified cases.
-6. Record useful failed attempts, remaining work, and related issue or commit links.
+1. Task, acceptance conditions, and related issue or commit links.
+2. Actual and expected results with a minimal synthetic reproduction.
+3. Implementation choice and tradeoff for a patch.
+4. Verification commands, observed results, unverified cases, failed attempts, and remaining work.
 
-For bugs, include the Python version, operating system, browser backend, and relevant error code.
-Report live observations separately from offline test results.
-Make the reproduction usable without access to your institution's site.
+For bugs, include Python version, OS, browser backend, and error code.
+Separate live checks from offline tests.
+Make reproductions work without institutional access.
 
 ## Supply agent context
 
 Agent-assisted contributions are welcome.
-The submitter is responsible for the task description and verification claims.
-Give the task handoff whether you used an agent or worked manually.
-
-An original task prompt or shared conversation can show the task's intent and earlier decisions.
-These materials are optional.
-Before publication, examine the selected task context and remove private information.
-Mark removed sections as `[REDACTED]`.
-Share a conversation only after the contributor confirms that the selected material can be public.
-If you omit it, put the information needed to continue work in the PR.
-
-Treat conversations as context.
-Examine their claims against current code and verification results.
-Use PR comments for new evidence, technical questions, and decisions.
+The submitter owns the handoff and verification claims.
+Task prompts and shared conversations are optional.
+Before publishing, remove private data and mark removals `[REDACTED]`.
+Before sharing a conversation, get contributor confirmation.
+If omitted, put needed context in the PR.
+Verify conversation claims against current code and tests.
+Use PR comments for new evidence and decisions.
 
 ## Expect maintainer takeover
 
