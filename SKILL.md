@@ -38,7 +38,7 @@ Subsequent `fetch --root DIR` and offline commands reuse the archive's stored si
 
 ## 2. Prepare browser access
 
-Protected requests use a signed-in `ego-browser`, `browser-use`, or `kimi-webbridge` session. Pin the backend with `--browser-backend` on `capture`/`sync`/`fetch`, or with `BLACKBOARD_BROWSER_BACKEND` for any protected command (including `request get`). Read [`references/authentication.md`](references/authentication.md) for profile/login recovery and [`references/site-configuration.md`](references/site-configuration.md) for optional services or trusted hosts.
+Protected requests use a signed-in `ego-browser` session; it is the only browser backend, so there is nothing to select. Pass `--browser-session` on `capture`/`sync`/`fetch` to name the task group (derived from the course ID by default). Read [`references/authentication.md`](references/authentication.md) for profile/login recovery and [`references/site-configuration.md`](references/site-configuration.md) for optional services or trusted hosts.
 
 ## 3. Execute and verify coverage
 

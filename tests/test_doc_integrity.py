@@ -511,7 +511,7 @@ class DocIntegrityUnitTests(unittest.TestCase):
                 "mkdir -p ../course-archive\n"
                 'python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" capture \\\n'
                 "  https://learn.example.edu/ultra/courses/_123_1/outline \\\n"
-                "  --root ../course-archive --browser-backend ego\n"
+                "  --root ../course-archive --browser-session shared\n"
                 "gitleaks dir . --redact=100\n"
                 "```\n",
                 encoding="utf-8",
@@ -525,8 +525,8 @@ class DocIntegrityUnitTests(unittest.TestCase):
                     "https://learn.example.edu/ultra/courses/_123_1/outline",
                     "--root",
                     "../course-archive",
-                    "--browser-backend",
-                    "ego",
+                    "--browser-session",
+                    "shared",
                 ),
             )
 
