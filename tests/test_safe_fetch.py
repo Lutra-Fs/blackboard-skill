@@ -84,6 +84,31 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
                 fetcher.download("https://example.com/big", dest)
             self.assertFalse(dest.exists())
 
+    def test_download_enforces_per_call_max_bytes(self) -> None:
+        """A per-call max_bytes tightens the fetcher limit without weakening self.max_bytes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "capped.html"
+            resp = _FakeResponse(body=b"x" * 200, url="https://cdn.example.com/capped.html")
+            fetcher = HttpFetcher(max_bytes=1024)
+            fetcher._opener = MagicMock()
+            fetcher._opener.open.return_value = resp
+            with self.assertRaises(FetchError):
+                fetcher.download("https://example.com/capped.html", dest, max_bytes=100)
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+            # Per-call max_bytes cannot weaken the instance-level max_bytes cap.
+            resp2 = _FakeResponse(body=b"x" * 200, url="https://cdn.example.com/capped2.html")
+            fetcher2 = HttpFetcher(max_bytes=100)
+            fetcher2._opener = MagicMock()
+            fetcher2._opener.open.return_value = resp2
+            with self.assertRaises(FetchError):
+                fetcher2.download("https://example.com/capped2.html", dest, max_bytes=1024)
+            self.assertFalse(dest.exists())
+
+            with self.assertRaises(ValueError):
+                fetcher.download("https://example.com/capped.html", dest, max_bytes=0)
+
     def test_download_rejects_redirect_to_non_public_url(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.pdf"
