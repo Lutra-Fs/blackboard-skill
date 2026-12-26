@@ -531,14 +531,15 @@ class HttpFetcher:
                                 f"response exceeds max bytes ({limit})"
                             )
                         while chunk:
-                            remaining = limit - written + 1
-                            decoded = decompressor.decompress(chunk, remaining) if decompressor is not None else chunk
+                            step_limit = min(self._CHUNK, limit - written + 1)
+                            decoded = decompressor.decompress(chunk, step_limit) if decompressor is not None else chunk
                             if len(decoded) > limit - written:
                                 raise FetchError(
                                     f"decoded response exceeds max bytes ({limit})"
                                 )
-                            handle.write(decoded)
-                            written += len(decoded)
+                            if decoded:
+                                handle.write(decoded)
+                                written += len(decoded)
                             if decompressor is None:
                                 break
                             chunk = decompressor.unconsumed_tail
@@ -648,8 +649,8 @@ class HttpFetcher:
                     if wire_bytes > limit:
                         raise FetchError("JSON response exceeds size limit", http_status=http_status)
                     while chunk:
-                        remaining = limit - decoded_bytes + 1
-                        decoded = decompressor.decompress(chunk, remaining)
+                        step_limit = min(self._CHUNK, limit - decoded_bytes + 1)
+                        decoded = decompressor.decompress(chunk, step_limit)
                         if len(decoded) > limit - decoded_bytes:
                             raise FetchError("JSON response exceeds size limit", http_status=http_status)
                         if decoded:
@@ -677,6 +678,8 @@ class HttpFetcher:
             response.close()
         try:
             return json.loads(body)
+        except RecursionError as exc:
+            raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FetchError(f"non-JSON response: {exc}", http_status=http_status) from exc
 

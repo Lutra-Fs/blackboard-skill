@@ -188,11 +188,12 @@ def execute(args) -> tuple[dict[str, Any], int]:
     def write():
         from .archive_repository import ArchiveState
         from .browser_backend import SessionRequired
-        course = args.course if command in ('capture','sync') else ArchiveState(root).existing_tree.get('course_id')
+        archive = ArchiveState(root) if command in ('capture', 'sync', 'fetch') else None
+        tree_context = archive.existing_tree if archive is not None else None
+        course = args.course if command in ('capture', 'sync') else (tree_context or {}).get('course_id')
         # fetch lazily creates a session only when a default-scope provider needs
         # authentication.  A decided-only fetch therefore does not open the
         # browser at all, including in a live (non-dry-run) invocation.
-        tree_context = ArchiveState(root).existing_tree if command in ('capture', 'sync', 'fetch') else None
         site = service.resolve_site(args.site, tree_context, course=course)
         options = BrowserOptions(browser_session=args.browser_session,
                                  browser_backend=args.browser_backend)
@@ -210,7 +211,13 @@ def execute(args) -> tuple[dict[str, Any], int]:
                                          browser_session=args.browser_session,
                                          browser_backend=args.browser_backend)
             try:
-                result = service.fetch(root, fetch_request, session, site_config=site)
+                result = service.fetch(
+                    root,
+                    fetch_request,
+                    session,
+                    site_config=site,
+                    archive=archive if command == 'fetch' else None,
+                )
             except SessionRequired as exc:
                 exc.solution = auth_solution(args, 'fetch')
                 raise

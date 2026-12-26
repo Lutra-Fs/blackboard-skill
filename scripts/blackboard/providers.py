@@ -10,6 +10,7 @@ one-off override in ``fetch`` and deliberately not a provider.
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -312,7 +313,7 @@ class PanoptoProvider(Provider):
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-panopto-origin'}
 
-    def expand(self, ctx, seeds, *, catalog, decisions):
+    def expand(self, ctx, seeds, *, catalog, decisions, db: Store | None = None):
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
         Planned links seed the recording set; a cached discovery run reuses
@@ -340,7 +341,7 @@ class PanoptoProvider(Provider):
                             'status': discovery_decision['decision'], 'reason': discovery_decision['reason']})
             need_discovery = False
         if not ctx.request.dry_run and need_discovery:
-            with Store(ctx.root, create=True) as discovery_db:
+            with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as discovery_db:
                 discovery_key = discovery_db.asset('panopto-discovery', discovery_url)
                 cached = None if ctx.request.refresh else discovery_db.reusable(discovery_key, ctx.snapshot)
                 if cached:
@@ -371,7 +372,7 @@ class PanoptoProvider(Provider):
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
             if not ctx.request.dry_run:
                 # Discovery-only retries must still expose unacquired recordings.
-                with Store(ctx.root, create=True) as inventory_db:
+                with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as inventory_db:
                     for url in links:
                         inventory_db.asset('panopto', url)
             results.append({'asset_id': discovery_key, 'kind': 'panopto-discovery',
