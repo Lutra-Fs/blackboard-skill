@@ -16,7 +16,15 @@ from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
 from .redaction import clean, redact_urls_for_error, stable_url
-from .resource_store import Store, asset_id, validate_file_signature, _acquisition_errors, _needs_action
+from .resource_store import (
+    Acquisition,
+    Store,
+    asset_id,
+    run_in_stage,
+    validate_file_signature,
+    _acquisition_errors,
+    _needs_action,
+)
 from .sync_models import Attachment
 from .site_config import SiteConfig, from_origin, site_config_from_dict
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
@@ -434,18 +442,17 @@ def _revision_changed(prior, head, local_size):
     return local_size is not None and isinstance(length, int) and length != local_size
 
 
-def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=False, probe=None, batch_save=False):
-    """Download one resource unless an earlier success still covers it.
+def _prepare_materialize(db, kind, url, metadata, snapshot, callback, *, refresh=False, probe=None, batch_save=False):
+    """Run main-thread decision, reuse, and revision-probe checks before downloading.
 
-    An attachment found reusable is confirmed against the remote first: a
-    changed CDN path or length downloads again, an unreachable remote keeps the
-    local copy, and a missing sign-in is recorded as the run's action item.
+    Returns ``(asset_key, early_row)`` where ``early_row`` is ``None`` when the
+    resource must be downloaded.
     """
     key = asset_id(kind, url)
     info = db.decision_info(key)
     if info and info['decision'] != 'fetch':
-        return {'asset_id': key, 'kind': kind, 'url': stable_url(url),
-                'status': info['decision'], 'reason': info['reason']}
+        return key, {'asset_id': key, 'kind': kind, 'url': stable_url(url),
+                     'status': info['decision'], 'reason': info['reason']}
     key = db.asset(kind, url, metadata, save=not batch_save)
     reusable = None if refresh else _reusable(db, key, kind, snapshot)
     if reusable and kind == 'attachments' and probe is not None:
@@ -457,13 +464,13 @@ def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=Fa
             except SessionRequired as exc:
                 # Signing in is the user's action; record it so the run asks for it.
                 db.finish(db.start(key, snapshot), 'failed', {'error': str(exc)})
-                return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)), 'needs_action': _needs_action(exc)}
+                return key, {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)), 'needs_action': _needs_action(exc)}
             except _acquisition_errors() as exc:
                 # An unreachable remote says nothing about the revision: keep the
                 # local copy, leave its state alone, and probe again next run.
-                return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
+                return key, {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
             if head is None:
-                return {**reusable, 'revision_check_skipped': True, 'reason': 'Remote revision check failed'}
+                return key, {**reusable, 'revision_check_skipped': True, 'reason': 'Remote revision check failed'}
             # A wrapper page is probed by length but publishes the document it links to.
             local_size = None if getattr(callback, 'html_wrapper', False) else _local_size(db, key, reusable['files'])
             if _revision_changed(prior, head, local_size):
@@ -471,7 +478,21 @@ def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=Fa
             else:
                 db.asset(kind, url, {'checked_snapshot': snapshot}, save=not batch_save)
     if reusable:
-        return reusable
+        return key, reusable
+    return key, None
+
+
+def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=False, probe=None, batch_save=False):
+    """Download one resource unless an earlier success still covers it.
+
+    An attachment found reusable is confirmed against the remote first: a
+    changed CDN path or length downloads again, an unreachable remote keeps the
+    local copy, and a missing sign-in is recorded as the run's action item.
+    """
+    key, early = _prepare_materialize(db, kind, url, metadata, snapshot, callback,
+                                      refresh=refresh, probe=probe, batch_save=batch_save)
+    if early is not None:
+        return early
     with db.acquisition(key, snapshot) as acquisition:
         acquisition.result = callback(acquisition.stage)
     return acquisition.outcome
@@ -556,6 +577,8 @@ def _partition_selected(work, selected_ids, decided, decided_row, answered_ids=(
 
 _PROBE_WORKERS = 6
 _PANOPTO_WORKERS = 4
+_DOWNLOAD_WORKERS = 6
+_CONCURRENT_DOWNLOAD_KINDS = frozenset(('attachments', 'external-docs'))
 
 
 def _prefetch_probes(db, ctx, work, registry):
@@ -660,6 +683,126 @@ def _prefetch_panopto(db, ctx, work):
             ctx.panopto_prefetched[key] = (status_tag, payload)
 
 
+def _probe_for_item(registry, prefetched, ctx, kind, url):
+    key = asset_id(kind, url)
+    if key in prefetched:
+        tag, payload = prefetched[key]
+
+        def probe_fn(_tag=tag, _payload=payload):
+            if _tag == 'err':
+                raise _payload
+            return _payload
+
+        return probe_fn
+    return registry[kind].probe(ctx, url)
+
+
+def _warm_download_transport(ctx, kind: str, warmed: set[str]) -> None:
+    """Initialize shared HTTP/cookie transports once on the main thread."""
+    if ctx is None or kind in warmed:
+        return
+    warmed.add(kind)
+    if kind == 'attachments':
+        session_factory = getattr(ctx, 'session_factory', None)
+        if callable(session_factory):
+            try:
+                session = session_factory()
+                cookies = getattr(session, 'cookies', None)
+                if cookies is not None and callable(getattr(cookies, 'cookie_header', None)):
+                    cookies.cookie_header()
+            except _acquisition_errors():
+                pass
+    elif kind == 'external-docs':
+        get_fetcher = getattr(ctx, 'get_external_fetcher', None)
+        if callable(get_fetcher):
+            get_fetcher()
+
+
+def _materialize_concurrent_run(db: Store, ctx, run, registry, prefetched) -> list[dict[str, Any]]:
+    """Download a run of HTTP-only resources concurrently while serializing Store writes."""
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    slots: dict[int, dict[str, Any]] = {}
+    active: dict[Future[dict[str, Any]], tuple[int, Acquisition]] = {}
+    active_keys: set[str] = set()
+    warmed: set[str] = set()
+    stop_submitting = False
+    first_exc: BaseException | None = None
+
+    def _drain_completed(done: set[Future[dict[str, Any]]]) -> None:
+        nonlocal stop_submitting, first_exc
+        for fut in done:
+            idx, record = active.pop(fut)
+            active_keys.discard(record.key)
+            exc: BaseException | None = None
+            try:
+                record.result = fut.result()
+            except BaseException as caught:
+                exc = caught
+            try:
+                outcome = db.finalize_acquisition(record, exc=exc)
+            except BaseException as finalize_exc:
+                if first_exc is None:
+                    first_exc = finalize_exc
+                stop_submitting = True
+            else:
+                slots[idx] = outcome
+                if outcome.get('needs_action'):
+                    stop_submitting = True
+
+    def _drain_one() -> None:
+        done, _ = wait(active.keys(), return_when=FIRST_COMPLETED)
+        _drain_completed(done)
+
+    def _drain_all() -> None:
+        while active:
+            _drain_one()
+
+    pool: ThreadPoolExecutor | None = None
+    try:
+        for idx, (k, u, m, callback) in enumerate(run):
+            if stop_submitting:
+                break
+            key = asset_id(k, u)
+            # Never submit two concurrent attempts for the same asset_id, and
+            # keep at most _DOWNLOAD_WORKERS in-flight downloads.
+            while active and (key in active_keys or len(active) >= _DOWNLOAD_WORKERS):
+                _drain_one()
+                if stop_submitting:
+                    break
+            if stop_submitting:
+                break
+            probe_fn = _probe_for_item(registry, prefetched, ctx, k, u)
+            key, early = _prepare_materialize(db, k, u, m, ctx.snapshot, callback,
+                                              refresh=ctx.request.refresh,
+                                              probe=probe_fn, batch_save=True)
+            if early is not None:
+                slots[idx] = early
+                if early.get('needs_action'):
+                    stop_submitting = True
+                    break
+                continue
+            _warm_download_transport(ctx, k, warmed)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=min(_DOWNLOAD_WORKERS, len(run)))
+            record = db.begin_acquisition(key, ctx.snapshot)
+            active_keys.add(key)
+            fut = pool.submit(run_in_stage, record.stage, callback)
+            active[fut] = (idx, record)
+    except BaseException as exc:
+        if first_exc is None:
+            first_exc = exc
+        stop_submitting = True
+    finally:
+        _drain_all()
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    if first_exc is not None:
+        raise first_exc
+    return [slots[i] for i in sorted(slots)]
+
+
 def _materialize_work(db, ctx, work, prefix):
     """Materialize until authentication fails; keep earlier resource outcomes."""
     registry = providers.REGISTRY
@@ -669,21 +812,23 @@ def _materialize_work(db, ctx, work, prefix):
     batch_ctx = db.batch() if db is not None else nullcontext()
     try:
         with batch_ctx:
-            for k, u, m, callback in work:
+            i = 0
+            while i < len(work):
                 if any(row.get('needs_action') for row in results):
                     break
+                k, u, m, callback = work[i]
+                if db is not None and k in _CONCURRENT_DOWNLOAD_KINDS:
+                    j = i + 1
+                    while j < len(work) and work[j][0] in _CONCURRENT_DOWNLOAD_KINDS:
+                        j += 1
+                    if j - i >= 2:
+                        results.extend(_materialize_concurrent_run(db, ctx, work[i:j], registry, prefetched))
+                        i = j
+                        continue
                 if k == 'panopto' and not panopto_prefetched:
                     panopto_prefetched = True
                     _prefetch_panopto(db, ctx, work)
-                key = asset_id(k, u)
-                if key in prefetched:
-                    tag, payload = prefetched[key]
-                    def probe_fn(_tag=tag, _payload=payload):
-                        if _tag == 'err':
-                            raise _payload
-                        return _payload
-                else:
-                    probe_fn = registry[k].probe(ctx, u)
+                probe_fn = _probe_for_item(registry, prefetched, ctx, k, u)
                 if db is not None:
                     row = materialize(db, k, u, m, ctx.snapshot, ctx.root, callback,
                                       refresh=ctx.request.refresh,
@@ -693,6 +838,7 @@ def _materialize_work(db, ctx, work, prefix):
                                       refresh=ctx.request.refresh,
                                       probe=probe_fn)
                 results.append(row)
+                i += 1
     finally:
         if db is not None:
             db.flush()
