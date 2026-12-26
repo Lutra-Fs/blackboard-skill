@@ -92,14 +92,18 @@ _URL_IN_TEXT = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
 _NETWORK_PATH_REF_IN_TEXT = re.compile(
     r"(?<![:/\w])//[^\s<>'\"]+"
 )
-_RELATIVE_URL_QUERY_IN_TEXT = re.compile(
-    r"(?P<path>(?<![:/\w])/(?!/)[^\s?#]*)\?[^\s#]+"
+_RELATIVE_URL_IN_TEXT = re.compile(
+    r"(?<![:/\w])/(?!/)[^\s<>'\"#)\]}]+"
 )
 _QUERY_ASSIGNMENT_IN_TEXT = re.compile(
     r"(?<![\w%.\-\[\]])(?P<key>[\w%.\-\[\]]++(?:[ \t]++[\w%.\-\[\]]++){0,2}+)[ \t]*+="
     r"(?P<value>[^&\s#]+)",
     re.UNICODE,
 )
+_AUTH_OR_COOKIE_HEADER_IN_TEXT = re.compile(
+    r"(?i)\b((?:(?:Proxy-)?Authorization|(?:Set-)?Cookie2?)[ \t]*+:[ \t]*+)([^\r\n)\]}]+)"
+)
+_BEARER_TOKEN_IN_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 
 
 def _value_contains_secret_assignment(value: str) -> bool:
@@ -110,6 +114,51 @@ def _value_contains_secret_assignment(value: str) -> bool:
         if is_secret_key(match.group("key")):
             return True
     return False
+
+
+def _redact_path(path: str) -> str:
+    safe_segments: list[str] = []
+    for raw_segment in path.split("/"):
+        segment = re.split(
+            r";|%(?:25)*3b",
+            raw_segment,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        decoded = _bounded_decode(segment)
+        if (
+            re.search(r"https?://", decoded, flags=re.IGNORECASE)
+            or re.search(r"//[^/\s]*@", decoded)
+            or _value_contains_secret_assignment(decoded)
+        ):
+            safe_segments.append("redacted")
+        else:
+            safe_segments.append(segment)
+    return "/".join(safe_segments)
+
+
+def _redact_relative_url_for_error(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if "?" in raw:
+        return _redact_path(raw.split("?", 1)[0])
+    if ";" in raw or "%3b" in raw.lower() or "%25" in raw:
+        return _redact_path(raw)
+    return raw
+
+
+def _redact_secret_assignments(text: str) -> str:
+    if "=" not in text:
+        return text
+
+    def redact_assignment(match: re.Match[str]) -> str:
+        if (
+            is_secret_key(match.group("key"))
+            or _value_contains_secret_assignment(match.group("value"))
+        ):
+            return f"{match.group('key')}=<redacted>"
+        return match.group(0)
+
+    return _QUERY_ASSIGNMENT_IN_TEXT.sub(redact_assignment, text)
 
 
 def redact_url_for_error(url: str) -> str:
@@ -127,90 +176,90 @@ def redact_url_for_error(url: str) -> str:
     except ValueError:
         port = None
     netloc = f"{host}:{port}" if port is not None else host
-    safe_segments: list[str] = []
-    for raw_segment in parsed.path.split("/"):
-        segment = re.split(
-            r";|%(?:25)*3b",
-            raw_segment,
-            maxsplit=1,
-            flags=re.IGNORECASE,
-        )[0]
-        decoded = _bounded_decode(segment)
-        if (
-            re.search(r"https?://", decoded, flags=re.IGNORECASE)
-            or re.search(r"//[^/\s]*@", decoded)
-            or _value_contains_secret_assignment(decoded)
-        ):
-            safe_segments.append("redacted")
-        else:
-            safe_segments.append(segment)
-    safe_path = "/".join(safe_segments)
+    safe_path = _redact_path(parsed.path)
     return urlunsplit((parsed.scheme, netloc, safe_path, "", ""))
 
 
 def redact_urls_for_error(text: str) -> str:
-    """Scrub URLs and secret query assignments from error text.
+    """Scrub URLs, auth/cookie headers, and secret assignments from error text.
 
     Absolute URLs keep scheme/host/path but drop queries and auth-bearing path
-    segments; bare ``key=value`` assignments whose key is in the shared
-    vocabulary are masked. Used for every backend error message.
+    segments; relative URLs strip queries and matrix parameters; auth/cookie
+    headers, Bearer tokens, and bare ``key=value`` assignments whose key is in
+    the shared vocabulary are masked. Used for backend and CLI error messages
+    (never for archived course content).
     """
     normalized = text.replace("\\/", "/")
-    redacted_urls = _URL_IN_TEXT.sub(
+    redacted = _URL_IN_TEXT.sub(
         lambda match: redact_url_for_error(match.group(0)),
         normalized,
     )
-    redacted_urls = _NETWORK_PATH_REF_IN_TEXT.sub(
+    redacted = _NETWORK_PATH_REF_IN_TEXT.sub(
         lambda match: redact_url_for_error(
             "https:" + match.group(0)
         ).removeprefix("https:"),
-        redacted_urls,
+        redacted,
     )
-    redacted_urls = _RELATIVE_URL_QUERY_IN_TEXT.sub(
-        lambda match: match.group("path"),
-        redacted_urls,
+    redacted = _RELATIVE_URL_IN_TEXT.sub(
+        _redact_relative_url_for_error,
+        redacted,
     )
-
-    if "=" not in redacted_urls:
-        return redacted_urls
-
-    def redact_assignment(match: re.Match[str]) -> str:
-        if (
-            is_secret_key(match.group("key"))
-            or _value_contains_secret_assignment(match.group("value"))
-        ):
-            return f"{match.group('key')}=<redacted>"
-        return match.group(0)
-
-    return _QUERY_ASSIGNMENT_IN_TEXT.sub(redact_assignment, redacted_urls)
+    redacted = _AUTH_OR_COOKIE_HEADER_IN_TEXT.sub(r"\1<redacted>", redacted)
+    redacted = _BEARER_TOKEN_IN_TEXT.sub("Bearer [redacted]", redacted)
+    return _redact_secret_assignments(redacted)
 
 
 # ---------------------------------------------------------------------------
 # Key-name based scrubbing for persisted values
 # ---------------------------------------------------------------------------
 
-_BEARER_TOKEN_IN_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _URL_IN_VALUE = re.compile(r'https?://[^\s<>"\x27)]+')
+_NETWORK_PATH_REF_IN_VALUE = re.compile(
+    r'(?<![:/\w])//(?:localhost|[^\s/.<>"\x27)]++(?:\.[^\s/.<>"\x27)]++)++)(?::\d++)?/[^\s<>"\x27)]*+'
+)
+_RELATIVE_URL_IN_VALUE = re.compile(
+    r'(?<![:/\w])/(?!/)[^\s<>"\x27)]+'
+)
+_RELATIVE_URL_HAS_PARAMS = re.compile(
+    r'(?:\?[^#\s]*=|(?:;|%(?:25)*3b)[^/\s]*=)',
+    re.IGNORECASE,
+)
+
+
+def _scrub_relative_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if _RELATIVE_URL_HAS_PARAMS.search(raw) or "/bbcswebdav/" in raw:
+        return stable_url(raw)
+    return raw
 
 
 def stable_url(value: str) -> str:
     """Drop transient auth parameters while preserving existing asset IDs."""
-    p = urlsplit(value)
-    if "/bbcswebdav/" in p.path or "blackboardcdn" in p.netloc:
+    try:
+        p = urlsplit(value)
+    except ValueError:
+        return "<redacted-url>"
+    safe_path = _redact_path(p.path)
+    if "/bbcswebdav/" in safe_path or "blackboardcdn" in p.netloc:
         query = ""
     else:
-        query = urlencode([(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-                           if not is_secret_key(k)])
-    return urlunsplit((p.scheme, p.netloc.split("@")[-1], p.path, query, ""))
+        query = urlencode([
+            (k, v)
+            for k, v in parse_qsl(p.query, keep_blank_values=True)
+            if not is_secret_key(k) and not _value_contains_secret_assignment(v)
+        ])
+    return urlunsplit((p.scheme, p.netloc.split("@")[-1], safe_path, query, ""))
 
 
 def clean(value):
     """Recursively drop credential-bearing keys and scrub URLs from a value.
 
     Dict keys are checked against the shared secret-key vocabulary; strings
-    have their URLs canonicalized through :func:`stable_url` and Bearer tokens
-    masked. Used before anything is persisted to archive state or printed in
-    CLI envelopes.
+    have their absolute URLs, protocol-relative URLs, and parameterized
+    relative URLs canonicalized through :func:`stable_url`, and Bearer tokens
+    masked. Used before values or archived course text are persisted to archive
+    state or printed in CLI envelopes (error strings should also pass through
+    :func:`redact_urls_for_error`).
     """
     if isinstance(value, dict):
         return {k: clean(v) for k, v in value.items() if not is_secret_key(k)}
@@ -218,5 +267,7 @@ def clean(value):
         return [clean(v) for v in value]
     if isinstance(value, str):
         text = _URL_IN_VALUE.sub(lambda m: stable_url(m[0]), value)
+        text = _NETWORK_PATH_REF_IN_VALUE.sub(lambda m: stable_url(m[0]), text)
+        text = _RELATIVE_URL_IN_VALUE.sub(_scrub_relative_url, text)
         return _BEARER_TOKEN_IN_TEXT.sub("Bearer [redacted]", text)
     return value

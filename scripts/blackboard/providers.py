@@ -39,7 +39,7 @@ from .resource_store import (
     stable_url,
     _needs_action,
 )
-from .redaction import clean
+from .redaction import redact_urls_for_error
 from .site_config import SiteConfig
 from .sync_models import Page
 from .ultra_content import canonical_ultra_course_url
@@ -367,7 +367,7 @@ class PanoptoProvider(Provider):
                     except Exception as exc:
                         discovery_db.finish(attempt, 'failed', {'error': str(exc)})
                         results.append({'asset_id': discovery_key, 'status': 'failed',
-                                        'error': clean(str(exc)),
+                                        'error': redact_urls_for_error(str(exc)),
                                         'needs_action': _needs_action(exc)})
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
             if not ctx.request.dry_run:

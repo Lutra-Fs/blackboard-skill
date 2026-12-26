@@ -21,7 +21,7 @@ from .content_rules import sha256_file
 # Redaction of persisted values (key-name and query based) lives in
 # ``redaction`` with the single shared secret-key vocabulary; this module
 # re-exports the names its callers use.
-from .redaction import clean, stable_url
+from .redaction import clean, redact_urls_for_error, stable_url
 
 
 _SHA256_RE = re.compile(r'[a-f0-9]{64}')
@@ -753,7 +753,7 @@ class Store:
                                     for i in result.get('links', [])]
             target_slot = 'success'
         else:
-            outcome['error'] = clean(str(result.get('error') or result.get('message') or result.get('reason') or status)).replace(str(self.root), '<course>')[:2000]
+            outcome['error'] = redact_urls_for_error(str(result.get('error') or result.get('message') or result.get('reason') or status)).replace(str(self.root), '<course>')[:2000]
             outcome['error_code'] = str(result.get('error_code', 'download.failed'))
             target_slot = 'failure'
         previous = resource.get(target_slot)
@@ -957,7 +957,7 @@ class Store:
                 _, row = self.attempt(attempt)
                 if row['status'] != 'prepared':
                     self.finish(attempt, 'failed', {'error': str(exc)})
-            record.outcome = {'asset_id': key, 'status': 'failed', 'error': clean(str(exc)),
+            record.outcome = {'asset_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(exc)),
                               'needs_action': _needs_action(exc)}
         except BaseException:
             if self._batch_depth == 0 and attempt in self._attempt_index:
