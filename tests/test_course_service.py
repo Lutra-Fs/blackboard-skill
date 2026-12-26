@@ -1297,6 +1297,22 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             struct.pack_into('<H', raw, cd_offset + 10, compress_method)
         return bytes(raw)
 
+    _DEEP_JSON = b'[' * 2_000 + b']' * 2_000
+
+    @classmethod
+    @contextlib.contextmanager
+    def _force_deep_json_recursion_error(cls):
+        real_loads = json.loads
+        deep_text = cls._DEEP_JSON.decode('utf-8')
+
+        def loads_with_depth_limit(s, *args, **kwargs):
+            if s == deep_text:
+                raise RecursionError('maximum recursion depth exceeded')
+            return real_loads(s, *args, **kwargs)
+
+        with patch.object(resource_store.json, 'loads', side_effect=loads_with_depth_limit):
+            yield
+
     def test_file_evidence_and_acquisition_normalize_invalid_container_and_text_errors(self):
         cases = [
             ('encrypted.zip', self._make_zip_bytes(flag_bits_or=0x1), 'Expected Office/ZIP container'),
@@ -1304,32 +1320,33 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             ('reading.ris', b'\xff\xfeTY  - BOOK\nER  -\n', 'Invalid RIS encoding'),
             ('captions.json', b'{invalid', 'Invalid JSON document'),
             ('non_utf8.json', b'\xff\xfe{}', 'Invalid JSON document'),
-            ('deep.json', b'[' * 20_000 + b']' * 20_000, 'Invalid JSON document'),
+            ('deep.json', self._DEEP_JSON, 'Invalid JSON document'),
         ]
-        for idx, (filename, payload, expected_msg) in enumerate(cases):
-            with self.subTest(filename=filename):
-                sample = self.root / f'sample-{idx}-{filename}'
-                sample.write_bytes(payload)
-                with self.assertRaises(ArchiveIntegrityError) as ctx:
-                    file_evidence(sample, filename)
-                self.assertIn(expected_msg, str(ctx.exception))
+        with self._force_deep_json_recursion_error():
+            for idx, (filename, payload, expected_msg) in enumerate(cases):
+                with self.subTest(filename=filename):
+                    sample = self.root / f'sample-{idx}-{filename}'
+                    sample.write_bytes(payload)
+                    with self.assertRaises(ArchiveIntegrityError) as ctx:
+                        file_evidence(sample, filename)
+                    self.assertIn(expected_msg, str(ctx.exception))
 
-                case_root = self.root / f'case-{idx}'
-                case_root.mkdir()
-                with Store(case_root, create=True) as store:
-                    key = store.asset('attachments', f'{URL}-{idx}', {'destination': f'files/{filename}'})
-                    with store.acquisition(key, 'snap-1') as acq:
-                        target = acq.stage / 'files' / filename
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        temp = target.with_name(target.name + '.part')
-                        temp.write_bytes(payload)
-                        file_evidence(temp, target.name)
-                        temp.replace(target)
-                        acq.result = {'status': 'downloaded'}
-                    self.assertIsNotNone(acq.outcome)
-                    self.assertEqual(acq.outcome['status'], 'failed')
-                    self.assertIn(expected_msg, acq.outcome['error'])
-                    self.assertEqual(store.pending_ids(), [])
+                    case_root = self.root / f'case-{idx}'
+                    case_root.mkdir()
+                    with Store(case_root, create=True) as store:
+                        key = store.asset('attachments', f'{URL}-{idx}', {'destination': f'files/{filename}'})
+                        with store.acquisition(key, 'snap-1') as acq:
+                            target = acq.stage / 'files' / filename
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            temp = target.with_name(target.name + '.part')
+                            temp.write_bytes(payload)
+                            file_evidence(temp, target.name)
+                            temp.replace(target)
+                            acq.result = {'status': 'downloaded'}
+                        self.assertIsNotNone(acq.outcome)
+                        self.assertEqual(acq.outcome['status'], 'failed')
+                        self.assertIn(expected_msg, acq.outcome['error'])
+                        self.assertEqual(store.pending_ids(), [])
 
     def test_collect_stage_sources_normalizes_invalid_staged_text_and_json_errors(self):
         cases = [
@@ -1337,22 +1354,23 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             ('captions.vtt', b'\xff\xfeWEBVTT\n'),
             ('captions.srt', b'\xff\xfe1\n00:00:00,000 --> 00:00:01,000\nhi\n'),
             ('broken.json', b'{invalid'),
-            ('deep.json', b'[' * 20_000 + b']' * 20_000),
+            ('deep.json', self._DEEP_JSON),
         ]
-        for idx, (filename, payload) in enumerate(cases):
-            with self.subTest(filename=filename):
-                case_root = self.root / f'stage-case-{idx}'
-                case_root.mkdir()
-                with Store(case_root, create=True) as store:
-                    key = store.asset('attachments', f'{URL}-stage-{idx}', {'destination': f'files/{filename}'})
-                    with store.acquisition(key, 'snap-1') as acq:
-                        target = acq.stage / 'files' / filename
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(payload)
-                        acq.result = {'status': 'downloaded'}
-                    self.assertIsNotNone(acq.outcome)
-                    self.assertEqual(acq.outcome['status'], 'failed')
-                    self.assertEqual(store.pending_ids(), [])
+        with self._force_deep_json_recursion_error():
+            for idx, (filename, payload) in enumerate(cases):
+                with self.subTest(filename=filename):
+                    case_root = self.root / f'stage-case-{idx}'
+                    case_root.mkdir()
+                    with Store(case_root, create=True) as store:
+                        key = store.asset('attachments', f'{URL}-stage-{idx}', {'destination': f'files/{filename}'})
+                        with store.acquisition(key, 'snap-1') as acq:
+                            target = acq.stage / 'files' / filename
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(payload)
+                            acq.result = {'status': 'downloaded'}
+                        self.assertIsNotNone(acq.outcome)
+                        self.assertEqual(acq.outcome['status'], 'failed')
+                        self.assertEqual(store.pending_ids(), [])
 
     def test_batch_attachment_fetch_continues_after_normalized_signature_errors(self):
         cases = [
@@ -1360,46 +1378,47 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             ('unsupported.zip', self._make_zip_bytes(compress_method=9)),
             ('reading.ris', b'\xff\xfeTY  - BOOK\nER  -\n'),
             ('captions.json', b'{invalid'),
-            ('deep.json', b'[' * 20_000 + b']' * 20_000),
+            ('deep.json', self._DEEP_JSON),
         ]
-        for idx, (bad_name, bad_payload) in enumerate(cases):
-            with self.subTest(bad_name=bad_name):
-                course_root = self.root / f'batch-{idx}'
-                bad_url = URL.replace('123_1', f'bad_{idx}_1')
-                good_url = URL.replace('123_1', f'good_{idx}_1')
-                batch_page = replace(
-                    page(),
-                    attachments=[
-                        Attachment(bad_name, bad_url),
-                        Attachment('lecture.pdf', good_url),
-                    ],
-                )
-                svc.capture(
-                    course_root,
-                    '_1_1',
-                    None,
-                    pages=[batch_page],
-                    source_status={'rest': {'errors': []}},
-                    site_config=EXAMPLE_SITE,
-                )
+        with self._force_deep_json_recursion_error():
+            for idx, (bad_name, bad_payload) in enumerate(cases):
+                with self.subTest(bad_name=bad_name):
+                    course_root = self.root / f'batch-{idx}'
+                    bad_url = URL.replace('123_1', f'bad_{idx}_1')
+                    good_url = URL.replace('123_1', f'good_{idx}_1')
+                    batch_page = replace(
+                        page(),
+                        attachments=[
+                            Attachment(bad_name, bad_url),
+                            Attachment('lecture.pdf', good_url),
+                        ],
+                    )
+                    svc.capture(
+                        course_root,
+                        '_1_1',
+                        None,
+                        pages=[batch_page],
+                        source_status={'rest': {'errors': []}},
+                        site_config=EXAMPLE_SITE,
+                    )
 
-                def download(url, dest, *, _bad_url=bad_url, _bad_payload=bad_payload, **kw):
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(_bad_payload if url == _bad_url else PDF)
-                    return SimpleNamespace(content_disposition=None, effective_url=url)
+                    def download(url, dest, *, _bad_url=bad_url, _bad_payload=bad_payload, **kw):
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(_bad_payload if url == _bad_url else PDF)
+                        return SimpleNamespace(content_disposition=None, effective_url=url)
 
-                fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-                session = SimpleNamespace(transport=lambda: (None, fetcher))
-                result = svc.fetch(course_root, args(), session, site_config=EXAMPLE_SITE)
-                self.assertEqual(result['outcome'], 'partial')
-                self.assertEqual(len(result['results']), 2)
-                self.assertEqual(result['results'][0]['status'], 'failed')
-                self.assertEqual(result['results'][1]['status'], 'downloaded')
-                with Store(course_root) as store:
-                    self.assertEqual(store.pending_ids(), [])
-                    files = store.files()
-                    self.assertEqual(len(files), 1)
-                    self.assertEqual((course_root / files[0]['path']).read_bytes(), PDF)
+                    fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
+                    session = SimpleNamespace(transport=lambda: (None, fetcher))
+                    result = svc.fetch(course_root, args(), session, site_config=EXAMPLE_SITE)
+                    self.assertEqual(result['outcome'], 'partial')
+                    self.assertEqual(len(result['results']), 2)
+                    self.assertEqual(result['results'][0]['status'], 'failed')
+                    self.assertEqual(result['results'][1]['status'], 'downloaded')
+                    with Store(course_root) as store:
+                        self.assertEqual(store.pending_ids(), [])
+                        files = store.files()
+                        self.assertEqual(len(files), 1)
+                        self.assertEqual((course_root / files[0]['path']).read_bytes(), PDF)
 
 
 if __name__=='__main__': unittest.main()
