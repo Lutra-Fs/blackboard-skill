@@ -1225,6 +1225,122 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(path)
 
+    def test_file_evidence_validates_epub_container(self):
+        import zipfile
+
+        valid_epub = self.root / 'book.epub'
+        with zipfile.ZipFile(valid_epub, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('mimetype', b'application/epub+zip')
+            zf.writestr('META-INF/container.xml', '<container/>')
+        ev = file_evidence(valid_epub)
+        self.assertEqual(ev['size'], valid_epub.stat().st_size)
+        self.assertEqual(ev['validation'], 'signature-container')
+
+        missing_mimetype = self.root / 'missing.epub'
+        with zipfile.ZipFile(missing_mimetype, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('META-INF/container.xml', '<container/>')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(missing_mimetype)
+
+        wrong_mimetype = self.root / 'wrong.epub'
+        with zipfile.ZipFile(wrong_mimetype, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('mimetype', b'application/octet-stream')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(wrong_mimetype)
+
+        not_a_zip = self.root / 'html.epub'
+        not_a_zip.write_text('<html>login</html>', encoding='utf-8')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(not_a_zip)
+
+    def test_validate_file_signature_rejects_encrypted_zip_office_and_epub_members(self):
+        import zipfile
+
+        def _mark_encrypted(raw: bytes) -> bytes:
+            data = bytearray(raw)
+            for sig, flag_offset in ((b'PK\x03\x04', 6), (b'PK\x01\x02', 8)):
+                pos = 0
+                while True:
+                    idx = data.find(sig, pos)
+                    if idx < 0:
+                        break
+                    data[idx + flag_offset] |= 0x01
+                    pos = idx + 4
+            return bytes(data)
+
+        cases = [
+            ('encrypted.zip', [('secret.txt', b'classified')]),
+            ('encrypted.docx', [('[Content_Types].xml', '<Types/>'), ('word/document.xml', '<w:document/>')]),
+            ('encrypted.epub', [('mimetype', b'application/epub+zip'), ('META-INF/container.xml', '<container/>')]),
+        ]
+        for filename, entries in cases:
+            with self.subTest(filename=filename):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for member_name, payload in entries:
+                        zf.writestr(member_name, payload)
+                path = self.root / filename
+                path.write_bytes(_mark_encrypted(buf.getvalue()))
+                with self.assertRaises(ArchiveIntegrityError):
+                    resource_store.validate_file_signature(path)
+
+    def test_external_document_acquisition_hashes_once_without_subprocess(self):
+        import zipfile
+        from blackboard import external_documents as ed
+        from blackboard import safe_fetch
+        from blackboard.content_rules import sha256_file as real_sha256_file
+
+        self.capture()
+        buf_docx = io.BytesIO()
+        with zipfile.ZipFile(buf_docx, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', '<Types/>')
+            zf.writestr('word/document.xml', '<w:document/>')
+        buf_epub = io.BytesIO()
+        with zipfile.ZipFile(buf_epub, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('mimetype', b'application/epub+zip')
+            zf.writestr('META-INF/container.xml', '<container/>')
+
+        docs = [
+            ('https://example.com/files/reading.pdf', PDF, '.pdf'),
+            ('https://example.com/files/notes.docx', buf_docx.getvalue(), '.docx'),
+            ('https://example.com/files/book.epub', buf_epub.getvalue(), '.epub'),
+        ]
+
+        runner = MagicMock()
+        runner.run.side_effect = AssertionError('CommandRunner.run must not be called')
+        doc_sha_calls: list[Path] = []
+
+        def counted_sha256(path):
+            p = Path(path)
+            if p.suffix.lower() != '.json':
+                doc_sha_calls.append(p)
+            return real_sha256_file(p)
+
+        for url, payload, suffix in docs:
+            doc_sha_calls.clear()
+
+            def fake_download(_self, _url, dest, *, headers=None, _payload=payload):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(_payload)
+
+            with (
+                patch.object(safe_fetch.HttpFetcher, 'download', new=fake_download),
+                patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
+                patch.object(ed, 'sha256_file', side_effect=counted_sha256),
+            ):
+                with Store(self.root, create=True) as db:
+                    key = db.asset('external-docs', url)
+                    with db.acquisition(key, 'snapshot') as acq:
+                        doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='10_Week_01')
+                        acq.result = ed.download_document(doc, runner=runner)
+                    self.assertEqual(acq.outcome['status'], 'downloaded')
+
+            self.assertEqual(len(doc_sha_calls), 1, f'Expected 1 sha256_file call for {suffix}, got {doc_sha_calls}')
+
+        runner.run.assert_not_called()
+        state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
+        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+
     def test_validate_skips_sha256_and_preserves_signature_checks(self):
         import zipfile
 

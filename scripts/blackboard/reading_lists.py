@@ -164,14 +164,18 @@ def export_leganto_excel(
     if temporary.stat().st_size <= 0:
         temporary.unlink(missing_ok=True)
         return {"status": "failed", "reason": "leganto-excel-empty"}
-    from .resource_store import file_evidence
+    from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
     try:
-        file_evidence(temporary, out_path.name)
+        evidence = file_evidence(temporary, out_path.name)
     except (RuntimeError, ValueError) as exc:
         temporary.unlink(missing_ok=True)
         return {"status": "failed", "reason": str(exc)}
     temporary.replace(out_path)
-    return {"status": "downloaded", "source_path": str(out_path)}
+    result: dict[str, Any] = {"status": "downloaded", "source_path": str(out_path)}
+    stat_key = file_stat_key(out_path)
+    if stat_key is not None:
+        result[VERIFIED_EVIDENCE_KEY] = {out_path.resolve(): (stat_key, evidence)}
+    return result
 
 
 def export_reading_list(
@@ -266,6 +270,8 @@ def export_reading_list(
     temporary.replace(out_path)
     excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
     excel_result = export_leganto_excel(fetcher, list_url, excel_path, site_config=site) if "xlsx" in formats else {"status": "not-requested"}
+    from .resource_store import VERIFIED_EVIDENCE_KEY
+    verified_evidence = excel_result.pop(VERIFIED_EVIDENCE_KEY, None)
     manifest = {
         **base,
         "captured_at": utc_now_iso(),
@@ -277,4 +283,12 @@ def export_reading_list(
         "excel_status": excel_result.get("status"),
     }
     atomic_write_json(manifest_path, manifest)
-    return {**manifest, "status": "downloaded" if excel_result.get("status") in {"downloaded", "not-requested"} else "partial", "excel": excel_result, "manifest": str(manifest_path)}
+    result: dict[str, Any] = {
+        **manifest,
+        "status": "downloaded" if excel_result.get("status") in {"downloaded", "not-requested"} else "partial",
+        "excel": excel_result,
+        "manifest": str(manifest_path),
+    }
+    if verified_evidence:
+        result[VERIFIED_EVIDENCE_KEY] = verified_evidence
+    return result
