@@ -59,6 +59,50 @@ class RedactionBehaviorTests(unittest.TestCase):
                 self.assertEqual(redact_urls_for_error(raw), expected)
 
 
+    def test_redacts_relative_urls_and_auth_or_cookie_headers_in_errors(self) -> None:
+        err = (
+            "REST /learn/api/public/v1/courses/_123_1/contents"
+            ";jsessionid=MARKER_JSESS_001?access_token=MARKER_REL_TOK_003"
+            " failed: HTTP 500 (Cookie: BbRouter=MARKER_COOKIE_004;"
+            " Authorization: Basic MARKER_BASIC_005)"
+        )
+        scrubbed = redact_urls_for_error(err)
+        for marker in (
+            "MARKER_JSESS_001",
+            "MARKER_REL_TOK_003",
+            "MARKER_COOKIE_004",
+            "MARKER_BASIC_005",
+        ):
+            self.assertNotIn(marker, scrubbed)
+        self.assertIn("/learn/api/public/v1/courses/_123_1/contents", scrubbed)
+        self.assertEqual(redact_urls_for_error(scrubbed), scrubbed)
+
+        # Relative URL with matrix param only (no query string)
+        self.assertEqual(
+            redact_urls_for_error(
+                "GET /webapps/portal%3bjsessionid=MARKER_REL_001/page failed"
+            ),
+            "GET /webapps/portal/page failed",
+        )
+
+        # Auth and cookie header variants
+        header_cases = [
+            ("Authorization: Basic MARKER_BASIC_001", "MARKER_BASIC_001"),
+            ('Authorization: Digest username="u", nonce="n", response="MARKER_DIGEST_002"', "MARKER_DIGEST_002"),
+            ("Proxy-Authorization: Basic MARKER_PROXY_003", "MARKER_PROXY_003"),
+            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_004"),
+            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_005"),
+            ("Set-Cookie: BbRouter=MARKER_SETCOOKIE_006; Path=/; HttpOnly", "MARKER_SETCOOKIE_006"),
+            ("Authorization: Bearer MARKER_BEARER_007", "MARKER_BEARER_007"),
+            ("Bearer MARKER_BEARER_008", "MARKER_BEARER_008"),
+        ]
+        for raw, marker in header_cases:
+            with self.subTest(raw=raw):
+                redacted = redact_urls_for_error(raw)
+                self.assertNotIn(marker, redacted)
+                self.assertEqual(redact_urls_for_error(redacted), redacted)
+
+
 class StableUrlAndCleanTests(unittest.TestCase):
     def test_stable_url_strips_matrix_parameters_and_encoded_semicolons(self) -> None:
         cases = [
@@ -106,24 +150,7 @@ class StableUrlAndCleanTests(unittest.TestCase):
             "https://bb.example.edu/webapps/content/view?course_id=_12345_1",
         )
 
-    def test_clean_scrubs_relative_protocol_relative_assignments_and_headers(self) -> None:
-        err = (
-            "REST /learn/api/public/v1/courses/_123_1/contents"
-            ";jsessionid=MARKER_JSESS_001?access_token=MARKER_REL_TOK_003"
-            " failed: HTTP 500 (Cookie: BbRouter=MARKER_COOKIE_004;"
-            " Authorization: Basic MARKER_BASIC_005)"
-        )
-        scrubbed = clean(err)
-        for marker in (
-            "MARKER_JSESS_001",
-            "MARKER_REL_TOK_003",
-            "MARKER_COOKIE_004",
-            "MARKER_BASIC_005",
-        ):
-            self.assertNotIn(marker, scrubbed)
-        self.assertIn("/learn/api/public/v1/courses/_123_1/contents", scrubbed)
-        self.assertEqual(clean(scrubbed), scrubbed)
-
+    def test_clean_scrubs_urls_protocol_relative_and_parameterized_relative_urls(self) -> None:
         # Protocol-relative URLs
         proto_rel = (
             "redirect //bb.example.edu/webapps/portal;jsessionid=MARKER_PROTO_001"
@@ -135,35 +162,30 @@ class StableUrlAndCleanTests(unittest.TestCase):
             "redirect //bb.example.edu/webapps/portal/page?version=2",
         )
 
-        # Relative URL with matrix param only and with benign + secret query params
+        # Relative URL with matrix param and benign + secret query params
         self.assertEqual(
             clean("GET /webapps/portal%3bjsessionid=MARKER_REL_001/page?offset=200&token=MARKER_REL_002"),
             "GET /webapps/portal/page?offset=200",
         )
 
-        # Auth and cookie header variants
-        header_cases = [
-            ("Authorization: Basic MARKER_BASIC_001", "MARKER_BASIC_001"),
-            ('Authorization: Digest username="u", nonce="n", response="MARKER_DIGEST_002"', "MARKER_DIGEST_002"),
-            ("Proxy-Authorization: Basic MARKER_PROXY_003", "MARKER_PROXY_003"),
-            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_004"),
-            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_005"),
-            ("Set-Cookie: BbRouter=MARKER_SETCOOKIE_006; Path=/; HttpOnly", "MARKER_SETCOOKIE_006"),
-            ("Authorization: Bearer MARKER_BEARER_007", "MARKER_BEARER_007"),
-        ]
-        for raw, marker in header_cases:
-            with self.subTest(raw=raw):
-                self.assertNotIn(marker, clean(raw))
-
-        # Bare key=value secret assignments
+        # Bearer tokens remain masked in clean()
         self.assertEqual(
-            clean("failed: access_token=MARKER_BARE_001 next=token%3DMARKER_BARE_002"),
-            "failed: access_token=<redacted> next=<redacted>",
+            clean("Use Bearer MARKER_BEARER_001 for the API"),
+            "Use Bearer [redacted] for the API",
         )
 
-    def test_clean_preserves_benign_text_and_assignments(self) -> None:
-        benign = "course_id=_12345_1 page=2 /courses/week-1/notes.md"
-        self.assertEqual(clean(benign), benign)
+    def test_clean_preserves_benign_lecture_and_code_text(self) -> None:
+        samples = [
+            "course_id=_12345_1 page=2 /courses/week-1/notes.md",
+            "key=value state=ready design=modular author=Smith",
+            "HTTP headers: Cookie: session cookies are sent by the browser.",
+            "HTTP headers: Authorization: clients authenticate before accessing resources.",
+            "const ratio = a /b; //comment;note",
+            "Ask about /bar? or /regex/g; in lecture 3.",
+        ]
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual(clean(text), text)
 
 
 class RedactionLinearTimeTests(unittest.TestCase):

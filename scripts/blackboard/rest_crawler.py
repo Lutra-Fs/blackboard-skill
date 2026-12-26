@@ -29,7 +29,7 @@ from .bbml import (
 )
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
-from .redaction import clean, stable_url
+from .redaction import redact_urls_for_error, stable_url
 from .safe_fetch import FetchError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
@@ -101,19 +101,19 @@ class RestCrawler:
             except SessionRequired:
                 raise
             except Exception as exc:  # pragma: no cover - defensive
-                errors.append({"phase": "announcements", "error": str(exc)})
+                errors.append({"phase": "announcements", "error": redact_urls_for_error(str(exc))})
             try:
                 pages.extend(self._calendar_pages(errors))
             except SessionRequired:
                 raise
             except Exception as exc:  # pragma: no cover - defensive
-                errors.append({"phase": "calendar", "error": str(exc)})
+                errors.append({"phase": "calendar", "error": redact_urls_for_error(str(exc))})
             try:
                 pages.extend(self._books_and_tools_pages(errors))
             except SessionRequired:
                 raise
             except Exception as exc:  # pragma: no cover - defensive
-                errors.append({"phase": "books_and_tools", "error": str(exc)})
+                errors.append({"phase": "books_and_tools", "error": redact_urls_for_error(str(exc))})
 
         # BFS the content tree.
         try:
@@ -121,7 +121,7 @@ class RestCrawler:
         except SessionRequired:
             raise
         except Exception as exc:  # pragma: no cover - defensive, see errors list
-            errors.append({"phase": "bfs", "error": str(exc)})
+            errors.append({"phase": "bfs", "error": redact_urls_for_error(str(exc))})
 
         # Discussion boards are discovered from content-tree courselink/forumlink
         # nodes (after the BFS), not from a standalone endpoint. The forum list
@@ -133,7 +133,7 @@ class RestCrawler:
             except SessionRequired:
                 raise
             except Exception as exc:  # pragma: no cover - defensive
-                errors.append({"phase": "discussions", "error": str(exc)})
+                errors.append({"phase": "discussions", "error": redact_urls_for_error(str(exc))})
 
         self.rest_status["pages"] = len(pages)
         self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0))
@@ -641,7 +641,7 @@ class RestCrawler:
         """
         validated_path = self._validate_rest_path(path, allow_same_origin_url=False)
         if validated_path is None:
-            safe_raw = clean(path) if isinstance(path, str) else path
+            safe_raw = redact_urls_for_error(path) if isinstance(path, str) else path
             raise RestError(f"Invalid Blackboard REST path: {safe_raw!r}")
         url = f"{self.site.origin}{validated_path}"
         time.sleep(_REST_CALL_DELAY_SECONDS)
@@ -650,7 +650,7 @@ class RestCrawler:
             return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
         except FetchError as exc:
             safe_path = stable_url(validated_path)
-            safe_exc = clean(str(exc))
+            safe_exc = redact_urls_for_error(str(exc))
             raise RestError(f"REST {safe_path} failed: {safe_exc}", http_status=exc.http_status) from exc
 
     def _fetch_collection(

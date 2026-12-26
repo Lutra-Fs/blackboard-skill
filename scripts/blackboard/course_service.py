@@ -13,6 +13,7 @@ from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
+from .redaction import redact_urls_for_error
 from .resource_store import Store, asset_id, clean, stable_url, validate_file_signature, _acquisition_errors, _needs_action
 from .sync_models import Attachment
 from .site_config import SiteConfig, from_origin, site_config_from_dict
@@ -413,7 +414,7 @@ def materialize(db, kind, url, metadata, snapshot, root, callback, *, refresh=Fa
                 head = probe()
             except _acquisition_errors() as exc:
                 db.finish(db.start(key, snapshot), 'failed', {'error': str(exc)})
-                return {**reusable, 'status':'failed', 'error':clean(str(exc)), 'needs_action': _needs_action(exc)}
+                return {**reusable, 'status':'failed', 'error':redact_urls_for_error(str(exc)), 'needs_action': _needs_action(exc)}
             if head is None:
                 db.finish(db.start(key, snapshot), 'failed', {'error': 'Remote revision check failed'})
                 return {**reusable, 'status':'failed', 'error':'Remote revision check failed; existing local files preserved'}

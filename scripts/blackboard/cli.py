@@ -10,7 +10,7 @@ from typing import Any
 
 from .archive_io import ArchiveIntegrityError
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError, attach_error_context
-from .redaction import clean
+from .redaction import clean, redact_urls_for_error
 
 LOCK_CONFLICT_EXIT_CODE = 75
 KINDS = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs')
@@ -301,7 +301,7 @@ def main(argv=None):
         else: code = 1
         data = {'readiness': 'damaged', 'ready': False} if isinstance(exc, ArchiveIntegrityError) and command in ('status','validate') else {}
         data = getattr(exc, 'data', data)
-        errors = [{'code': getattr(exc, 'code', exc_type_name), 'message': str(exc)}]
+        errors = [{'code': getattr(exc, 'code', exc_type_name), 'message': redact_urls_for_error(str(exc))}]
         if getattr(exc, 'solution', None):
             errors[0]['solution'] = exc.solution
         if exc_type_name == 'SessionRequired' and args is not None:
