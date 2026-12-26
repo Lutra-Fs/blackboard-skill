@@ -12,8 +12,10 @@ if str(SCRIPTS) not in sys.path:
 
 from blackboard.redaction import (
     _value_contains_secret_assignment,
+    clean,
     redact_url_for_error,
     redact_urls_for_error,
+    stable_url,
 )
 
 
@@ -57,6 +59,113 @@ class RedactionBehaviorTests(unittest.TestCase):
                 self.assertEqual(redact_urls_for_error(raw), expected)
 
 
+class StableUrlAndCleanTests(unittest.TestCase):
+    def test_stable_url_strips_matrix_parameters_and_encoded_semicolons(self) -> None:
+        cases = [
+            (
+                "https://bb.example.edu/webapps/portal;jsessionid=MARKER_JSESS_001/page",
+                "https://bb.example.edu/webapps/portal/page",
+            ),
+            (
+                "https://bb.example.edu/webapps/portal%3bjsessionid=MARKER_JSESS_001/page",
+                "https://bb.example.edu/webapps/portal/page",
+            ),
+            (
+                "https://bb.example.edu/webapps/portal%253Bjsessionid=MARKER_JSESS_001/page?version=2",
+                "https://bb.example.edu/webapps/portal/page?version=2",
+            ),
+            (
+                "https://bb.example.edu/access%20token%3DMARKER_PATH_001/file?version=2",
+                "https://bb.example.edu/redacted/file?version=2",
+            ),
+            (
+                "https://bb.example.edu/https%3A%2F%2Fevil.example%2Fsecret/file",
+                "https://bb.example.edu/redacted/file",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                result = stable_url(raw)
+                self.assertEqual(result, expected)
+                self.assertNotIn("MARKER_", result)
+
+    def test_stable_url_drops_nested_secret_queries_and_preserves_benign_params(self) -> None:
+        self.assertEqual(
+            stable_url(
+                "https://bb.example.edu/webapps/content/view"
+                "?next=access_token%3DMARKER_NESTED_002&version=2"
+            ),
+            "https://bb.example.edu/webapps/content/view?version=2",
+        )
+        self.assertEqual(
+            stable_url(
+                "https://bb.example.edu/webapps/content/view"
+                "?next=https%3A%2F%2Fbb.example.edu%2Fportal%3Bjsessionid%3DMARKER_NESTED_003"
+                "&course_id=_12345_1"
+            ),
+            "https://bb.example.edu/webapps/content/view?course_id=_12345_1",
+        )
+
+    def test_clean_scrubs_relative_protocol_relative_assignments_and_headers(self) -> None:
+        err = (
+            "REST /learn/api/public/v1/courses/_123_1/contents"
+            ";jsessionid=MARKER_JSESS_001?access_token=MARKER_REL_TOK_003"
+            " failed: HTTP 500 (Cookie: BbRouter=MARKER_COOKIE_004;"
+            " Authorization: Basic MARKER_BASIC_005)"
+        )
+        scrubbed = clean(err)
+        for marker in (
+            "MARKER_JSESS_001",
+            "MARKER_REL_TOK_003",
+            "MARKER_COOKIE_004",
+            "MARKER_BASIC_005",
+        ):
+            self.assertNotIn(marker, scrubbed)
+        self.assertIn("/learn/api/public/v1/courses/_123_1/contents", scrubbed)
+        self.assertEqual(clean(scrubbed), scrubbed)
+
+        # Protocol-relative URLs
+        proto_rel = (
+            "redirect //bb.example.edu/webapps/portal;jsessionid=MARKER_PROTO_001"
+            "/page?token=MARKER_PROTO_002&version=2"
+        )
+        scrubbed_proto = clean(proto_rel)
+        self.assertEqual(
+            scrubbed_proto,
+            "redirect //bb.example.edu/webapps/portal/page?version=2",
+        )
+
+        # Relative URL with matrix param only and with benign + secret query params
+        self.assertEqual(
+            clean("GET /webapps/portal%3bjsessionid=MARKER_REL_001/page?offset=200&token=MARKER_REL_002"),
+            "GET /webapps/portal/page?offset=200",
+        )
+
+        # Auth and cookie header variants
+        header_cases = [
+            ("Authorization: Basic MARKER_BASIC_001", "MARKER_BASIC_001"),
+            ('Authorization: Digest username="u", nonce="n", response="MARKER_DIGEST_002"', "MARKER_DIGEST_002"),
+            ("Proxy-Authorization: Basic MARKER_PROXY_003", "MARKER_PROXY_003"),
+            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_004"),
+            ("Cookie: BbRouter=MARKER_COOKIE_004; JSESSIONID=MARKER_COOKIE_005", "MARKER_COOKIE_005"),
+            ("Set-Cookie: BbRouter=MARKER_SETCOOKIE_006; Path=/; HttpOnly", "MARKER_SETCOOKIE_006"),
+            ("Authorization: Bearer MARKER_BEARER_007", "MARKER_BEARER_007"),
+        ]
+        for raw, marker in header_cases:
+            with self.subTest(raw=raw):
+                self.assertNotIn(marker, clean(raw))
+
+        # Bare key=value secret assignments
+        self.assertEqual(
+            clean("failed: access_token=MARKER_BARE_001 next=token%3DMARKER_BARE_002"),
+            "failed: access_token=<redacted> next=<redacted>",
+        )
+
+    def test_clean_preserves_benign_text_and_assignments(self) -> None:
+        benign = "course_id=_12345_1 page=2 /courses/week-1/notes.md"
+        self.assertEqual(clean(benign), benign)
+
+
 class RedactionLinearTimeTests(unittest.TestCase):
     def test_adversarial_runs_complete_in_linear_time(self) -> None:
         # Include both payloads without '=' (fast-path) and payloads with '='
@@ -73,9 +182,12 @@ class RedactionLinearTimeTests(unittest.TestCase):
             ("spaces_with_eq_2000", "a" + " " * 2000 + "page=1"),
             ("url_underscores_with_eq_2000", "https://example.com/" + "_" * 2000 + "=1"),
             ("mixed_tokens_with_eq", ("_" * 200 + " " + "-" * 200 + " ") * 5 + "page=1"),
+            ("auth_header_spaces_2000", "Authorization" + " " * 2000 + "Basic token"),
+            ("cookie_header_spaces_2000", "Cookie" + " " * 2000 + "a=1"),
+            ("relative_path_2000", "/learn/api/" + "_" * 2000 + "?page=1"),
         ]
         for name, payload in payloads:
-            with self.subTest(payload=name):
+            with self.subTest(fn="redact_urls_for_error", payload=name):
                 start = time.perf_counter()
                 result = redact_urls_for_error(payload)
                 elapsed = time.perf_counter() - start
@@ -83,6 +195,16 @@ class RedactionLinearTimeTests(unittest.TestCase):
                     elapsed,
                     0.05,
                     f"{name} took {elapsed * 1000:.2f}ms (expected linear time)",
+                )
+                self.assertIsInstance(result, str)
+            with self.subTest(fn="clean", payload=name):
+                start = time.perf_counter()
+                result = clean(payload)
+                elapsed = time.perf_counter() - start
+                self.assertLess(
+                    elapsed,
+                    0.05,
+                    f"clean({name}) took {elapsed * 1000:.2f}ms (expected linear time)",
                 )
                 self.assertIsInstance(result, str)
 

@@ -29,6 +29,7 @@ from .bbml import (
 )
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
+from .redaction import clean, stable_url
 from .safe_fetch import FetchError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
@@ -640,14 +641,17 @@ class RestCrawler:
         """
         validated_path = self._validate_rest_path(path, allow_same_origin_url=False)
         if validated_path is None:
-            raise RestError(f"Invalid Blackboard REST path: {path!r}")
+            safe_raw = clean(path) if isinstance(path, str) else path
+            raise RestError(f"Invalid Blackboard REST path: {safe_raw!r}")
         url = f"{self.site.origin}{validated_path}"
         time.sleep(_REST_CALL_DELAY_SECONDS)
         self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0)) + 1
         try:
             return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
         except FetchError as exc:
-            raise RestError(f"REST {validated_path} failed: {exc}", http_status=exc.http_status) from exc
+            safe_path = stable_url(validated_path)
+            safe_exc = clean(str(exc))
+            raise RestError(f"REST {safe_path} failed: {safe_exc}", http_status=exc.http_status) from exc
 
     def _fetch_collection(
         self,

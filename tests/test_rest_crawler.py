@@ -677,6 +677,33 @@ class RestCrawlerTests(unittest.TestCase):
                     crawler._rest_get(bad_path)
         self.assertEqual(browser.calls, [])
 
+    def test_rest_get_redacts_path_and_fetch_error_secrets(self) -> None:
+        secret_path = (
+            "/learn/api/public/v1/courses/_1_1/contents"
+            ";jsessionid=MARKER_JSESS_001?access_token=MARKER_REL_TOK_003&offset=200"
+        )
+        browser = _FakeBrowser(
+            {
+                secret_path: FetchError(
+                    "HTTP 500 (Cookie: BbRouter=MARKER_COOKIE_004; Authorization: Basic MARKER_BASIC_005)",
+                    http_status=500,
+                )
+            },
+            course_id="_1_1",
+        )
+        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        with self.assertRaises(RestError) as ctx:
+            crawler._rest_get(secret_path)
+        message = str(ctx.exception)
+        for marker in (
+            "MARKER_JSESS_001",
+            "MARKER_REL_TOK_003",
+            "MARKER_COOKIE_004",
+            "MARKER_BASIC_005",
+        ):
+            self.assertNotIn(marker, message)
+        self.assertIn("/learn/api/public/v1/courses/_1_1/contents?offset=200", message)
+
     def test_pagination_rejects_non_relative_and_cross_origin_cursors(self) -> None:
         course_id = "_1_1"
         bad_cursors = [
