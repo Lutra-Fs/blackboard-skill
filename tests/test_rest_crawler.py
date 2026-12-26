@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1111,3 +1111,207 @@ class RestCrawlerTests(unittest.TestCase):
             origin_server.server_close()
             alt_server.shutdown()
             alt_server.server_close()
+
+    def test_pagination_stops_at_max_collection_pages(self) -> None:
+        course_id = "_1_1"
+        ann_base = f"/learn/api/public/v1/courses/{course_id}/announcements"
+        responses = _recursive_response(course_id, [])
+        for idx in range(6):
+            key = ann_base if idx == 0 else f"{ann_base}?offset={idx}"
+            responses[key] = {
+                "results": [
+                    {
+                        "id": f"_a{idx}_1",
+                        "title": f"Announcement {idx}",
+                        "body": "<p>probe</p>",
+                    }
+                ],
+                "paging": {"nextPage": f"{ann_base}?offset={idx + 1}"},
+            }
+
+        with patch.object(rest_crawler, "_MAX_COLLECTION_PAGES", 3):
+            browser = _FakeBrowser(responses, course_id=course_id)
+            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            pages = crawler.crawl()
+
+        ann_calls = [c for c in browser.calls if "/announcements" in c]
+        self.assertEqual(len(ann_calls), 3)
+        ann_pages = [p for p in pages if p.node_type == "announcement"]
+        self.assertEqual(len(ann_pages), 3)
+        self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+        self.assertEqual(crawler.rest_status.get("truncated_at_page"), 4)
+        self.assertTrue(
+            any(
+                e.get("phase") == "announcements-page-4" and "page limit" in str(e.get("error", ""))
+                for e in crawler.rest_status["errors"]
+            ),
+            crawler.rest_status["errors"],
+        )
+
+        # Exact boundary: 3 pages with no nextPage on page 3 does not truncate.
+        exact_responses = _recursive_response(course_id, [])
+        for idx in range(3):
+            key = ann_base if idx == 0 else f"{ann_base}?offset={idx}"
+            entry: dict[str, Any] = {
+                "results": [
+                    {
+                        "id": f"_a{idx}_1",
+                        "title": f"Announcement {idx}",
+                        "body": "<p>probe</p>",
+                    }
+                ],
+            }
+            if idx < 2:
+                entry["paging"] = {"nextPage": f"{ann_base}?offset={idx + 1}"}
+            exact_responses[key] = entry
+
+        with patch.object(rest_crawler, "_MAX_COLLECTION_PAGES", 3):
+            browser = _FakeBrowser(exact_responses, course_id=course_id)
+            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            pages = crawler.crawl()
+
+        self.assertEqual(len([p for p in pages if p.node_type == "announcement"]), 3)
+        self.assertNotIn("pagination_truncated", crawler.rest_status)
+        self.assertEqual(crawler.rest_status["errors"], [])
+
+    def test_pagination_stops_at_max_collection_items(self) -> None:
+        course_id = "_1_1"
+        ann_base = f"/learn/api/public/v1/courses/{course_id}/announcements"
+        responses = _recursive_response(course_id, [])
+        responses[ann_base] = {
+            "results": [
+                {"id": f"_a{i}_1", "title": f"Ann {i}", "body": "<p>body</p>"}
+                for i in range(3)
+            ],
+            "paging": {"nextPage": f"{ann_base}?offset=3"},
+        }
+        responses[f"{ann_base}?offset=3"] = {
+            "results": [
+                {"id": f"_a{i}_1", "title": f"Ann {i}", "body": "<p>body</p>"}
+                for i in range(3, 6)
+            ],
+            "paging": {"nextPage": f"{ann_base}?offset=6"},
+        }
+
+        with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 5):
+            browser = _FakeBrowser(responses, course_id=course_id)
+            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            pages = crawler.crawl()
+
+        ann_calls = [c for c in browser.calls if "/announcements" in c]
+        self.assertEqual(len(ann_calls), 2)
+        ann_pages = [p for p in pages if p.node_type == "announcement"]
+        self.assertEqual(len(ann_pages), 3)
+        self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+        self.assertEqual(crawler.rest_status.get("truncated_at_page"), 2)
+        self.assertTrue(
+            any(
+                e.get("phase") == "announcements-page-2" and "item limit" in str(e.get("error", ""))
+                for e in crawler.rest_status["errors"]
+            ),
+            crawler.rest_status["errors"],
+        )
+
+        # Single-page overflow on page 1 also truncates without appending items.
+        with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 2):
+            browser = _FakeBrowser(responses, course_id=course_id)
+            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            pages = crawler.crawl()
+
+        self.assertEqual([p for p in pages if p.node_type == "announcement"], [])
+        self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+        self.assertEqual(crawler.rest_status.get("truncated_at_page"), 1)
+        self.assertTrue(
+            any(
+                e.get("phase") == "announcements-page-1" and "item limit" in str(e.get("error", ""))
+                for e in crawler.rest_status["errors"]
+            ),
+            crawler.rest_status["errors"],
+        )
+
+        # Exact boundary: 3 + 2 == 5 items with no further pages does not truncate.
+        exact_responses = _recursive_response(course_id, [])
+        exact_responses[ann_base] = {
+            "results": [
+                {"id": f"_a{i}_1", "title": f"Ann {i}", "body": "<p>body</p>"}
+                for i in range(3)
+            ],
+            "paging": {"nextPage": f"{ann_base}?offset=3"},
+        }
+        exact_responses[f"{ann_base}?offset=3"] = {
+            "results": [
+                {"id": f"_a{i}_1", "title": f"Ann {i}", "body": "<p>body</p>"}
+                for i in range(3, 5)
+            ],
+        }
+        with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 5):
+            browser = _FakeBrowser(exact_responses, course_id=course_id)
+            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            pages = crawler.crawl()
+
+        self.assertEqual(len([p for p in pages if p.node_type == "announcement"]), 5)
+        self.assertNotIn("pagination_truncated", crawler.rest_status)
+        self.assertEqual(crawler.rest_status["errors"], [])
+
+    def test_pagination_page_limit_local_http_probe(self) -> None:
+        announcement_requests = 0
+
+        class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                nonlocal announcement_requests
+                if self.path.startswith("/learn/api/public/v1/courses/_1_1/announcements"):
+                    n = announcement_requests
+                    announcement_requests += 1
+                    payload: dict[str, Any] = {
+                        "results": [
+                            {
+                                "id": f"_ann_{n}_1",
+                                "title": f"Announcement {n}",
+                                "body": "<p>probe</p>",
+                            }
+                        ],
+                    }
+                    if n < 1200:
+                        payload["paging"] = {
+                            "nextPage": f"/learn/api/public/v1/courses/_1_1/announcements?offset={n + 1}"
+                        }
+                else:
+                    payload = {"results": []}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            site = SiteConfig(origin=f"http://127.0.0.1:{port}")
+            fake_browser = MagicMock()
+            fake_browser.cookies.return_value = [
+                {"name": "BbRouter", "value": "probe-token", "domain": "127.0.0.1", "path": "/", "httpOnly": True, "secure": False},
+            ]
+            cookie_store = CookieStore(fake_browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookie_store, auth_origin=site.origin, site_config=site)
+            with patch.object(rest_crawler, "_REST_CALL_DELAY_SECONDS", 0.0):
+                crawler = RestCrawler(fetcher, "_1_1", site_config=site)
+                pages = crawler.crawl()
+
+            self.assertTrue(crawler.rest_status.get("pagination_truncated"))
+            self.assertEqual(crawler.rest_status.get("truncated_at_page"), rest_crawler._MAX_COLLECTION_PAGES + 1)
+            self.assertLessEqual(announcement_requests, rest_crawler._MAX_COLLECTION_PAGES)
+            self.assertEqual(announcement_requests, rest_crawler._MAX_COLLECTION_PAGES)
+            self.assertEqual(
+                len([p for p in pages if p.node_type == "announcement"]),
+                rest_crawler._MAX_COLLECTION_PAGES,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()

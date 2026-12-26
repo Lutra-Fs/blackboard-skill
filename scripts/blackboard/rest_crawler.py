@@ -62,6 +62,12 @@ _MAX_DISCUSSION_REPLY_DEPTH = 32
 # for testing (BB_REST_DELAY=0 eliminates it in unit tests).
 _REST_CALL_DELAY_SECONDS = float(os.environ.get("BB_REST_DELAY", "0.1"))
 
+# Conservative pagination caps for _fetch_collection to stop runaway or
+# malicious paging.nextPage loops from causing unbounded HTTP requests or
+# memory growth while still accommodating large Blackboard courses.
+_MAX_COLLECTION_PAGES: int = 500
+_MAX_COLLECTION_ITEMS: int = 50_000
+
 
 class RestCrawler:
     """Enumerate a Blackboard Ultra course tree via the REST contents API.
@@ -697,6 +703,14 @@ class RestCrawler:
         page = 0
         visited: set[str] = set()
         while next_path:
+            if page >= _MAX_COLLECTION_PAGES:
+                errors.append({
+                    "phase": f"{phase}-page-{page + 1}",
+                    "error": f"pagination page limit exceeded ({_MAX_COLLECTION_PAGES} pages)",
+                })
+                self.rest_status["pagination_truncated"] = True
+                self.rest_status["truncated_at_page"] = page + 1
+                break
             normalized_path = self._validate_rest_path(next_path, allow_same_origin_url=True)
             if normalized_path is None or normalized_path in visited:
                 errors.append({"phase": phase, "error": "invalid or repeated pagination cursor"})
@@ -751,6 +765,14 @@ class RestCrawler:
             if any(not isinstance(item, dict) for item in page_results):
                 errors.append({"phase":f"{phase}-page-{page}","error":"non-object collection item"})
                 self.rest_status["pagination_truncated"] = True
+                break
+            if len(results) + len(page_results) > _MAX_COLLECTION_ITEMS:
+                errors.append({
+                    "phase": f"{phase}-page-{page}",
+                    "error": f"pagination item limit exceeded ({_MAX_COLLECTION_ITEMS} items)",
+                })
+                self.rest_status["pagination_truncated"] = True
+                self.rest_status["truncated_at_page"] = page
                 break
             results.extend(page_results)
             paging = payload.get("paging")
