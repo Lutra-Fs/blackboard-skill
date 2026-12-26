@@ -17,9 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import cli
 from blackboard import course_service as service
 from blackboard import site_config
-from blackboard.safe_fetch import HttpFetcher, FetchError, _LimitedRedirectHandler
+from blackboard.safe_fetch import HttpFetcher, FetchError, _LimitedRedirectHandler, _allowed_target
 from blackboard.sync_models import Page
-from blackboard.url_policy import is_blackboard_url
+from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, is_trusted_attachment_source_url
 
 
 class SiteEntryTests(unittest.TestCase):
@@ -187,6 +187,93 @@ class SiteEntryTests(unittest.TestCase):
         viewer = site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=123&unused=1'
         self.assertEqual(canonical_viewer_url(viewer, site_config=site),
                          site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=123')
+        self.assertTrue(_allowed_target(list_url, is_safe_public_https_url, site.origin, site))
+        self.assertTrue(_allowed_target(viewer, is_safe_public_https_url, site.origin, site))
+
+    def test_https_site_rejects_cleartext_http_on_trusted_hosts_and_suffixes(self):
+        site = site_config.SiteConfig(
+            origin='https://learn.internal',
+            trusted_hosts=('files.internal', '127.0.0.1'),
+            trusted_host_suffixes=('example.edu',),
+        )
+        cleartext_urls = (
+            'http://files.internal/reading.json',
+            'http://127.0.0.1:8080/syllabus.pdf',
+            'http://files.example.edu/syllabus.pdf',
+        )
+        https_urls = (
+            'https://files.internal/reading.json',
+            'https://files.example.edu/syllabus.pdf',
+        )
+        for url in https_urls:
+            with self.subTest(allowed=url):
+                self.assertTrue(is_trusted_attachment_source_url(url, site_config=site))
+                self.assertTrue(_allowed_target(url, is_safe_public_https_url, site.origin, site))
+
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
+        fetcher._opener = MagicMock()
+        handler = _LimitedRedirectHandler(auth_origin=site.origin, site_config=site)
+        origin_request = Request(site.url('/bbcswebdav/xid-123_1'))
+
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / 'file.bin'
+            for url in cleartext_urls:
+                with self.subTest(rejected=url):
+                    self.assertFalse(is_trusted_attachment_source_url(url, site_config=site))
+                    self.assertFalse(_allowed_target(url, is_safe_public_https_url, site.origin, site))
+                    with self.assertRaises(FetchError):
+                        fetcher.fetch_json(url)
+                    with self.assertRaises(FetchError):
+                        fetcher.download(url, dest)
+                    self.assertIsNone(fetcher.probe(url))
+                    with self.assertRaises(FetchError):
+                        fetcher._pooled_open(Request(url), timeout=5, url_policy=is_safe_public_https_url)
+                    with self.assertRaises(FetchError):
+                        handler.redirect_request(origin_request, None, 302, '', {}, url)
+            fetcher._opener.open.assert_not_called()
+
+    def test_pooled_open_rejects_redirect_downgrade_to_cleartext_trusted_host(self):
+        site = site_config.SiteConfig(
+            origin='https://learn.internal',
+            trusted_hosts=('files.internal',),
+            trusted_host_suffixes=('example.edu',),
+        )
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
+        redirect_response = MagicMock(
+            status=302,
+            reason='Found',
+            headers={'Location': 'http://files.example.edu/syllabus.pdf'},
+            will_close=True,
+            length=0,
+        )
+        fake_conn = MagicMock()
+        fake_conn.getresponse.return_value = redirect_response
+        with patch.object(fetcher._pool, 'checkout', return_value=(fake_conn, False)) as checkout:
+            with self.assertRaises(FetchError) as error:
+                fetcher._pooled_open(
+                    Request('https://learn.internal/bbcswebdav/xid-123_1'),
+                    timeout=5,
+                    url_policy=is_safe_public_https_url,
+                )
+            self.assertIn('Redirect target rejected', str(error.exception))
+            self.assertEqual(checkout.call_count, 1)
+
+    def test_http_origin_allows_http_trusted_hosts_and_suffixes(self):
+        site = site_config.SiteConfig(
+            origin='http://learn.local:8080',
+            trusted_hosts=('files.local',),
+            trusted_host_suffixes=('local.test',),
+        )
+        for url in (
+            'http://learn.local:8080/bbcswebdav/xid-1',
+            'http://files.local/syllabus.pdf',
+            'http://cdn.local.test/syllabus.pdf',
+            'https://files.local/syllabus.pdf',
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(is_trusted_attachment_source_url(url, site_config=site))
+                self.assertTrue(_allowed_target(url, is_safe_public_https_url, site.origin, site))
+        self.assertFalse(is_trusted_attachment_source_url('https://learn.local:8080/bbcswebdav/xid-1', site_config=site))
 
 
 if __name__ == '__main__':

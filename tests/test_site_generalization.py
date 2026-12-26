@@ -26,10 +26,10 @@ from blackboard.site_config import SiteConfig
 from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Attachment, Page
 from blackboard.ultra_content import canonical_ultra_course_url, parse_course_id
-from blackboard.url_policy import is_blackboard_url, is_trusted_attachment_source_url
+from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, is_trusted_attachment_source_url
 from blackboard.content_rules import MAX_EMBEDDED_HTML_BYTES, embedded_html_linked_download
 from blackboard.providers import attachment_download
-from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.safe_fetch import FetchError, HttpFetcher, _allowed_target
 
 
 CUSTOM = SiteConfig(
@@ -368,6 +368,86 @@ class SiteGeneralizationTests(unittest.TestCase):
         self.assertNotIn("host=1", store.cookie_header("https://blackboard.example.edu/ultra"))
         self.assertNotIn("host=1", store.cookie_header("https://other.example.edu/learn/api"))
         self.assertIn("domain=2", store.cookie_header("https://other.example.edu/learn/api"))
+
+    def test_https_site_blocks_cleartext_http_trusted_attachment_end_to_end(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received_requests: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                received_requests.append(self.path)
+                payload = b"%PDF-1.4\nfixture\n%%EOF\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            site = SiteConfig(
+                origin="https://bb.example.edu",
+                trusted_hosts=("127.0.0.1",),
+                trusted_host_suffixes=("example.edu",),
+            )
+            self.assertFalse(is_trusted_attachment_source_url("http://files.example.edu/syllabus.pdf", site_config=site))
+            self.assertFalse(
+                _allowed_target(
+                    "http://files.example.edu/syllabus.pdf",
+                    is_safe_public_https_url,
+                    site.origin,
+                    site,
+                )
+            )
+            cleartext_url = f"http://127.0.0.1:{port}/syllabus.pdf"
+            self.assertFalse(is_trusted_attachment_source_url(cleartext_url, site_config=site))
+            self.assertFalse(_allowed_target(cleartext_url, is_safe_public_https_url, site.origin, site))
+
+            page = Page(
+                "_1_1",
+                "Week 1",
+                None,
+                None,
+                0,
+                ["Week 1"],
+                f"{site.origin}/ultra/courses/_1_1/outline",
+                "Source evidence",
+                [Attachment("syllabus.pdf", cleartext_url, original_filename="syllabus.pdf")],
+            )
+            with tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                svc.capture(root, "_1_1", None, site_config=site, pages=[page], source_status={"rest": {}})
+                fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
+                try:
+                    session = SimpleNamespace(transport=lambda: (None, fetcher))
+                    result = svc.fetch(root, FetchRequest(kinds=("attachments",)), session)
+                    self.assertEqual(received_requests, [])
+                    self.assertEqual(result["results"], [])
+                    # Direct attachment_download also refuses the cleartext URL.
+                    with self.assertRaises(ArchiveIntegrityError):
+                        attachment_download(
+                            session,
+                            page.attachments[0],
+                            Path("00_Admin/syllabus.pdf"),
+                            root / "stage",
+                            site_config=site,
+                        )
+                    self.assertEqual(received_requests, [])
+                finally:
+                    fetcher.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
