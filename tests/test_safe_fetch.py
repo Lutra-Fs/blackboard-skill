@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,23 @@ from blackboard.safe_fetch import (
     _LimitedRedirectHandler,
     filename_from_content_disposition,
 )
+
+
+def _deeply_nested_json_bytes() -> bytes:
+    """Return a JSON payload deep enough to trigger RecursionError on this runtime.
+
+    Python 3.14 replaced the fixed C recursion limit with C-stack size checking,
+    so 10,000 nested arrays fit on an 8 MiB stack while 200,000+ reliably overflow it.
+    """
+    depth = 200_000
+    while depth <= 4_000_000:
+        payload = ("[" * depth + "]" * depth).encode("ascii")
+        try:
+            json.loads(payload)
+        except RecursionError:
+            return payload
+        depth *= 2
+    raise AssertionError("json.loads did not raise RecursionError within depth bound")
 
 
 class _FakeResponse:
@@ -183,7 +201,7 @@ class FetchJsonTests(unittest.TestCase):
         self.assertIn("non-JSON", str(ctx.exception))
 
     def test_fetch_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
-        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+        nested = _deeply_nested_json_bytes()
         cases = [
             ("identity", nested, {"Content-Type": "application/json"}),
             ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
@@ -878,7 +896,7 @@ class PostFormJsonTests(unittest.TestCase):
         from blackboard.panopto_transcripts import _is_auth_fetch_error
 
         endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+        nested = _deeply_nested_json_bytes()
         cases = [
             ("identity", nested, {"Content-Type": "application/json"}),
             ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
@@ -907,7 +925,7 @@ class PostFormJsonTests(unittest.TestCase):
         import threading
         from blackboard.resource_store import Store
 
-        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+        nested = _deeply_nested_json_bytes()
 
         class _NestedHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
