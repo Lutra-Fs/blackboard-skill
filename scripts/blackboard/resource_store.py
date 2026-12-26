@@ -10,7 +10,7 @@ import stat
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -48,6 +48,15 @@ _active_stage: ContextVar[Path | None] = ContextVar('active_stage', default=None
 
 def is_private_stage(root: Path) -> bool:
     return root == _active_stage.get()
+
+
+def run_in_stage(stage: Path, callback: Callable[[Path], Any]) -> Any:
+    """Invoke *callback(stage)* with *stage* bound as the active private stage."""
+    token = _active_stage.set(stage)
+    try:
+        return callback(stage)
+    finally:
+        _active_stage.reset(token)
 
 
 def write_stage_json(path: Path, data: Any) -> None:
@@ -287,9 +296,10 @@ class Acquisition:
     caller to return.
     """
 
-    def __init__(self, attempt: str, stage: Path):
+    def __init__(self, attempt: str, stage: Path, key: str = ''):
         self.attempt = attempt
         self.stage = stage
+        self.key = key
         self.result: dict[str, Any]
         self.outcome: dict[str, Any] | None = None
 
@@ -932,32 +942,29 @@ class Store:
         finally:
             self._prepared_source_hashes.pop(attempt, None)
 
-    @contextmanager
-    def acquisition(self, key: str, snapshot: str) -> Iterator[Acquisition]:
-        """Run one provider download as a prepare/publish transaction.
+    def begin_acquisition(self, key: str, snapshot: str) -> Acquisition:
+        """Start an acquisition attempt and create its isolated staging directory.
 
-        Creates a fresh per-attempt staging directory and yields an
-        :class:`Acquisition`. The caller writes provider files into
-        ``acquisition.stage`` and stores the provider's result dict in
-        ``acquisition.result``. On clean exit the staged files are collected
-        (provider-embedded staging paths rewritten to course-relative
-        finals), the exact publication intent is persisted with ``prepare()``,
-        and ``publish()`` links the files into the course. A failed provider
-        status, a provider error, or a file-less success finishes the attempt
-        'failed'; an unexpected exception propagates after cleanup, leaving
-        the running attempt to ``recover()``. A prepared attempt keeps its
-        staging directory so ``recover()`` can settle it.
+        Must be called on the main thread before any provider work begins.
         """
         attempt = self.start(key, snapshot, save=False)
         stage = self._stage_path(attempt)
         stage.mkdir(parents=True, exist_ok=False)
-        record = Acquisition(attempt, stage)
+        return Acquisition(attempt, stage, key=key)
+
+    def finalize_acquisition(self, record: Acquisition, *, exc: BaseException | None = None) -> dict[str, Any]:
+        """Collect, prepare, publish/finish, and clean up a started acquisition.
+
+        Must be called on the main thread. When *exc* is provided it is handled
+        through the same error/cleanup path as exceptions raised during
+        preparation or publication.
+        """
+        attempt = record.attempt
+        stage = record.stage
+        key = record.key
         try:
-            token = _active_stage.set(stage)
-            try:
-                yield record
-            finally:
-                _active_stage.reset(token)
+            if exc is not None:
+                raise exc
             result = record.result
             verified_evidence = result.pop(VERIFIED_EVIDENCE_KEY, None) if isinstance(result, dict) else None
             status = result.get('status', 'failed')
@@ -974,16 +981,16 @@ class Store:
                              result=report, verified_evidence=verified_evidence)
                 published = self.publish(attempt)
                 record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
-        except _acquisition_errors() as exc:
-            if exc is self._last_batch_flush_exc:
+        except _acquisition_errors() as err:
+            if err is self._last_batch_flush_exc:
                 self._last_batch_flush_exc = None
                 raise
             if attempt in self._attempt_index:
                 _, row = self.attempt(attempt)
                 if row['status'] != 'prepared':
-                    self.finish(attempt, 'failed', {'error': str(exc)})
-            record.outcome = {'asset_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(exc)),
-                              'needs_action': _needs_action(exc)}
+                    self.finish(attempt, 'failed', {'error': str(err)})
+            record.outcome = {'asset_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(err)),
+                              'needs_action': _needs_action(err)}
         except BaseException:
             if self._batch_depth == 0 and attempt in self._attempt_index:
                 _, row = self.attempt(attempt)
@@ -995,6 +1002,35 @@ class Store:
             if row is None or row['status'] != 'prepared':
                 if stage.parent.exists():
                     shutil.rmtree(stage.parent)
+        assert record.outcome is not None
+        return record.outcome
+
+    @contextmanager
+    def acquisition(self, key: str, snapshot: str) -> Iterator[Acquisition]:
+        """Run one provider download as a prepare/publish transaction.
+
+        Creates a fresh per-attempt staging directory and yields an
+        :class:`Acquisition`. The caller writes provider files into
+        ``acquisition.stage`` and stores the provider's result dict in
+        ``acquisition.result``. On clean exit the staged files are collected
+        (provider-embedded staging paths rewritten to course-relative
+        finals), the exact publication intent is persisted with ``prepare()``,
+        and ``publish()`` links the files into the course. A failed provider
+        status, a provider error, or a file-less success finishes the attempt
+        'failed'; an unexpected exception propagates after cleanup, leaving
+        the running attempt to ``recover()``. A prepared attempt keeps its
+        staging directory so ``recover()`` can settle it.
+        """
+        record = self.begin_acquisition(key, snapshot)
+        exc: BaseException | None = None
+        token = _active_stage.set(record.stage)
+        try:
+            yield record
+        except BaseException as caught:
+            exc = caught
+        finally:
+            _active_stage.reset(token)
+        self.finalize_acquisition(record, exc=exc)
 
     def _stage_path(self, attempt: str) -> Path:
         return safe_archive_path(self.root, Path('_blackboard/staging') / attempt / self.root.name)

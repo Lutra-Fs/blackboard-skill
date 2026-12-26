@@ -2193,4 +2193,338 @@ class MaterializeReuseTests(unittest.TestCase):
         self.assertTrue(callable(explicit[0][3]) and explicit[0][3].html_wrapper)
 
 
+class ConcurrentDownloadTests(unittest.TestCase):
+    setUp = CourseTests.setUp
+    tearDown = CourseTests.tearDown
+    capture = CourseTests.capture
+
+    def _capture_attachments(self, count: int, *, same_name: bool = False):
+        urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/xid-{i}_1' for i in range(count)]
+        attachments = [
+            Attachment(
+                'slides.pdf' if same_name else f'doc_{i:02d}.pdf',
+                url,
+                original_filename='slides.pdf' if same_name else f'doc_{i:02d}.pdf',
+            )
+            for i, url in enumerate(urls)
+        ]
+        p = Page(
+            '_1_1', 'Week 1', None, None, 0, ['Week 1'],
+            f'{EXAMPLE_SITE.origin}/ultra/courses/_1_1/outline',
+            'Notes', attachments, [], [], [],
+        )
+        captured = self.capture([p])
+        return captured['snapshot'], urls
+
+    def test_attachments_download_concurrently_with_barrier(self):
+        import threading
+
+        count = 4
+        _snap, urls = self._capture_attachments(count)
+        barrier = threading.Barrier(count, timeout=5)
+        worker_threads: set[int] = set()
+        lock = threading.Lock()
+        main_tid = threading.get_ident()
+
+        def download(url, dest, **kw):
+            with lock:
+                worker_threads.add(threading.get_ident())
+            barrier.wait()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF + url.encode())
+            return SimpleNamespace(content_disposition=None, effective_url=url)
+
+        fetcher = SimpleNamespace(download=download)
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+
+        # Verify through svc.fetch (full integration path).
+        res = svc.fetch(self.root, args(), session)
+        self.assertTrue(res['complete'], res)
+        self.assertEqual(len(res['results']), count)
+        self.assertTrue(all(r['status'] == 'downloaded' for r in res['results']))
+        self.assertEqual(len(worker_threads), count)
+        self.assertNotIn(main_tid, worker_threads)
+        with Store(self.root) as db:
+            self.assertEqual(db.pending_ids(), [])
+            self.assertEqual(len(db.files()), count)
+
+    def test_external_docs_download_concurrently_with_private_stage(self):
+        import threading
+
+        snap = self.capture()['snapshot']
+        count = 3
+        barrier = threading.Barrier(count, timeout=5)
+        private_stage_flags: list[bool] = []
+        fetcher_created_on: list[int] = []
+        lock = threading.Lock()
+        main_tid = threading.get_ident()
+
+        class FakeCtx:
+            def __init__(self, root: Path):
+                self.root = root
+                self.snapshot = snap
+                self.request = args(kind=['external-docs'])
+                self.external_fetcher = None
+
+            def get_external_fetcher(self):
+                if self.external_fetcher is None:
+                    fetcher_created_on.append(threading.get_ident())
+                    self.external_fetcher = object()
+                return self.external_fetcher
+
+        ctx = FakeCtx(self.root)
+
+        def make_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                barrier.wait()
+                is_priv = resource_store.is_private_stage(stage)
+                _ = ctx.get_external_fetcher()
+                with lock:
+                    private_stage_flags.append(is_priv)
+                out = stage / 'Week 1' / f'ext_{idx}.pdf'
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(PDF + f'ext-{idx}'.encode())
+                return {'status': 'downloaded'}
+            return cb
+
+        work = [
+            ('external-docs', f'https://docs.example.org/file_{i}.pdf', {}, make_cb(i))
+            for i in range(count)
+        ]
+        with Store(self.root, create=True) as db:
+            results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+        self.assertFalse(failed)
+        self.assertEqual(outcome, 'complete')
+        self.assertEqual(len(results), count)
+        self.assertEqual(private_stage_flags, [True] * count)
+        self.assertEqual(fetcher_created_on, [main_tid])
+
+    def test_concurrent_downloads_preserve_original_work_order(self):
+        import threading
+
+        count = 4
+        _snap, urls = self._capture_attachments(count)
+        # Force reverse completion order: 3 -> 2 -> 1 -> 0.
+        release = [threading.Event() for _ in range(count)]
+        release[-1].set()
+        completion_order: list[int] = []
+        lock = threading.Lock()
+
+        def download(url, dest, **kw):
+            idx = urls.index(url)
+            self.assertTrue(release[idx].wait(timeout=5))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF + f'item-{idx}'.encode())
+            with lock:
+                completion_order.append(idx)
+            if idx > 0:
+                release[idx - 1].set()
+            return SimpleNamespace(content_disposition=None, effective_url=url)
+
+        fetcher = SimpleNamespace(download=download)
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        res = svc.fetch(self.root, args(), session)
+        self.assertTrue(res['complete'], res)
+        self.assertEqual(completion_order, [3, 2, 1, 0])
+        expected_ids = [asset_id('attachments', u) for u in urls]
+        self.assertEqual([r['asset_id'] for r in res['results']], expected_ids)
+
+    def test_concurrent_filename_collision_disambiguates_on_main_thread(self):
+        import threading
+
+        _snap, urls = self._capture_attachments(2, same_name=True)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def download(url, dest, **kw):
+            idx = urls.index(url)
+            barrier.wait()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF + f'different-content-{idx}'.encode())
+            return SimpleNamespace(content_disposition=None, effective_url=url)
+
+        fetcher = SimpleNamespace(download=download)
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        res = svc.fetch(self.root, args(), session)
+        self.assertTrue(res['complete'], res)
+        published_paths = [r['files'][0] for r in res['results']]
+        self.assertEqual(len(set(published_paths)), 2)
+        self.assertTrue(any(p.endswith('slides.pdf') for p in published_paths))
+        self.assertTrue(any('[' in p and p.endswith('].pdf') for p in published_paths))
+        bodies = {(self.root / p).read_bytes() for p in published_paths}
+        self.assertEqual(bodies, {PDF + b'different-content-0', PDF + b'different-content-1'})
+
+    def test_concurrent_needs_action_stops_submitting_and_drains_cleanly(self):
+        import threading
+        import time
+        from blackboard.browser_backend import SessionRequired
+
+        count = 10
+        _snap, urls = self._capture_attachments(count)
+        started: list[int] = []
+        lock = threading.Lock()
+        first_wave_ready = threading.Barrier(svc._DOWNLOAD_WORKERS, timeout=5)
+        auth_failed = threading.Event()
+
+        def download(url, dest, **kw):
+            idx = urls.index(url)
+            with lock:
+                started.append(idx)
+            if idx < svc._DOWNLOAD_WORKERS:
+                first_wave_ready.wait()
+            if idx == 0:
+                auth_failed.set()
+                raise SessionRequired('sign in required')
+            auth_failed.wait(timeout=5)
+            time.sleep(0.05)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF + f'ok-{idx}'.encode())
+            return SimpleNamespace(content_disposition=None, effective_url=url)
+
+        fetcher = SimpleNamespace(download=download)
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        res = svc.fetch(self.root, args(), session)
+        self.assertEqual(res['outcome'], 'needs-action')
+        self.assertFalse(res['complete'])
+        # Only the first active wave (6 items) was submitted; items 6..9 were never started.
+        self.assertEqual(sorted(started), list(range(svc._DOWNLOAD_WORKERS)))
+        self.assertEqual(len(res['results']), svc._DOWNLOAD_WORKERS)
+        self.assertEqual(res['results'][0]['status'], 'failed')
+        self.assertTrue(res['results'][0]['needs_action'])
+        self.assertTrue(all(r['status'] == 'downloaded' for r in res['results'][1:]))
+        with Store(self.root) as db:
+            self.assertEqual(db.pending_ids(), [])
+        staging_root = self.root / '_blackboard/staging'
+        self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
+
+    def test_concurrent_unexpected_error_drains_active_futures_without_leaking_staging(self):
+        import threading
+
+        snap, urls = self._capture_attachments(4)
+        barrier = threading.Barrier(4, timeout=5)
+        completed_siblings: list[int] = []
+        lock = threading.Lock()
+
+        def make_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                barrier.wait()
+                if idx == 1:
+                    raise RuntimeError('unexpected worker crash')
+                out = stage / f'file_{idx}.pdf'
+                out.write_bytes(PDF + f'ok-{idx}'.encode())
+                with lock:
+                    completed_siblings.append(idx)
+                return {'status': 'downloaded'}
+            return cb
+
+        ctx = SimpleNamespace(
+            root=self.root,
+            snapshot=snap,
+            request=args(),
+            session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
+        )
+        work = [('attachments', u, {}, make_cb(i)) for i, u in enumerate(urls)]
+        with Store(self.root, create=True) as db:
+            with self.assertRaisesRegex(RuntimeError, 'unexpected worker crash'):
+                svc._materialize_work(db, ctx, work, [])
+        # All sibling futures finished and were finalized; staging dirs were cleaned up.
+        self.assertEqual(sorted(completed_siblings), [0, 2, 3])
+        staging_root = self.root / '_blackboard/staging'
+        self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
+
+    def test_concurrent_duplicate_asset_id_never_runs_simultaneously(self):
+        snap, urls = self._capture_attachments(2)
+        dup_url = urls[0]
+        calls = 0
+
+        def cb(stage: Path) -> dict:
+            nonlocal calls
+            calls += 1
+            out = stage / 'dup.pdf'
+            out.write_bytes(PDF)
+            return {'status': 'downloaded', 'cdn_path': 'https://cdn.example.com/dup'}
+
+        ctx = SimpleNamespace(
+            root=self.root,
+            snapshot=snap,
+            request=args(),
+            session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
+        )
+        work = [
+            ('attachments', dup_url, {}, cb),
+            ('attachments', dup_url, {}, cb),
+        ]
+        with Store(self.root, create=True) as db:
+            results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+        self.assertFalse(failed)
+        self.assertEqual(outcome, 'complete')
+        self.assertEqual(calls, 1)
+        self.assertEqual([r['status'] for r in results], ['downloaded', 'skipped'])
+
+    def test_browser_backed_providers_stay_sequential(self):
+        import threading
+
+        snap = self.capture()['snapshot']
+        main_tid = threading.get_ident()
+        for kind in ('reading-list', 'panopto', 'youtube'):
+            with self.subTest(kind=kind):
+                active = 0
+                max_active = 0
+                threads_seen: set[int] = set()
+
+                def make_cb(idx: int):
+                    def cb(stage: Path) -> dict:
+                        nonlocal active, max_active
+                        active += 1
+                        max_active = max(max_active, active)
+                        threads_seen.add(threading.get_ident())
+                        try:
+                            out = stage / f'{kind}_{idx}.txt'
+                            out.write_text('ok', encoding='utf-8')
+                            return {'status': 'downloaded'}
+                        finally:
+                            active -= 1
+                    return cb
+
+                ctx = SimpleNamespace(
+                    root=self.root,
+                    snapshot=snap,
+                    request=args(kind=[kind]),
+                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
+                    panopto_prefetched={},
+                )
+                work = [
+                    (kind, f'https://example.org/{kind}/{i}', {}, make_cb(i))
+                    for i in range(3)
+                ]
+                with Store(self.root, create=True) as db:
+                    results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+                self.assertFalse(failed)
+                self.assertEqual(outcome, 'complete')
+                self.assertEqual(len(results), 3)
+                self.assertEqual(max_active, 1)
+                self.assertEqual(threads_seen, {main_tid})
+
+    def test_begin_and_finalize_acquisition_lifecycle(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            k1 = db.asset('attachments', URL)
+            rec1 = db.begin_acquisition(k1, 'snap')
+            self.assertEqual(db.pending_ids(), [k1])
+            self.assertTrue(rec1.stage.is_dir())
+            (rec1.stage / 'ok.pdf').write_bytes(PDF)
+            rec1.result = {'status': 'downloaded'}
+            outcome1 = db.finalize_acquisition(rec1)
+            self.assertEqual(outcome1['status'], 'downloaded')
+            self.assertEqual(db.pending_ids(), [])
+            self.assertFalse(rec1.stage.parent.exists())
+
+            k2 = db.asset('attachments', URL + '?v=2')
+            rec2 = db.begin_acquisition(k2, 'snap')
+            outcome2 = db.finalize_acquisition(rec2, exc=FetchError('boom'))
+            self.assertEqual(outcome2['status'], 'failed')
+            self.assertIn('boom', outcome2['error'])
+            self.assertEqual(db.pending_ids(), [])
+            self.assertFalse(rec2.stage.parent.exists())
+
+
 if __name__=='__main__': unittest.main()
