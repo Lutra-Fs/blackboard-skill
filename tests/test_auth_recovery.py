@@ -145,8 +145,7 @@ def test_mixed_failure_keeps_auth_priority_and_stops_later_resources(tmp_path):
 def test_sync_error_solution_selects_existing_command_and_preserves_scope(tmp_path, boundary, recovery):
     output = io.StringIO()
     argv = ['sync', '_1_1', '--site', EXAMPLE_SITE.origin, '--root', str(tmp_path / 'course space'), '--kind', 'attachments',
-            '--asset', 'attachments:fixture', '--browser-session', 'shared session',
-            '--browser-backend', 'ego', '--refresh']
+            '--asset', 'attachments:fixture', '--browser-session', 'shared session', '--refresh']
     (tmp_path / 'course space').mkdir()
     with patch.object(service, 'Session'), \
             patch.object(service, 'capture', return_value={'outcome': 'complete'}), \
@@ -159,7 +158,7 @@ def test_sync_error_solution_selects_existing_command_and_preserves_scope(tmp_pa
     command = shlex.split(error['solution'].splitlines()[1])
     assert command[2] == recovery
     parsed = cli.build_parser().parse_args(command[2:])
-    assert parsed.browser_session == 'shared session' and parsed.browser_backend == 'ego'
+    assert parsed.browser_session == 'shared session' and not hasattr(parsed, 'browser_backend')
     assert parsed.root == tmp_path / 'course space'
     assert parsed.asset == ['attachments:fixture'] and parsed.kind == ['attachments']
     assert not parsed.refresh

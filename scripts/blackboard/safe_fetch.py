@@ -18,7 +18,7 @@ except ModuleNotFoundError as exc:  # offline commands never load this module
     raise ModuleNotFoundError(f"Network acquisition needs httpx. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
 from .fetch_errors import FetchError
-from .url_policy import is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
+from .url_policy import is_resolved_public_https_url, is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
 from .browser_backend import SessionRequired
 
 
@@ -38,7 +38,12 @@ def _allowed_target(url, policy, auth_origin, site):
         _at_origin(url, auth_origin) or bool(site and (
             any(site.matches_origin(url, origin) for origin in site.cookie_origins())
             or is_trusted_attachment_source_url(url, site_config=site))))
-    if not (is_safe_public_https_url(url) or selected):
+    # Selected targets (the site origin, its integration origins, configured
+    # trusted attachment hosts) honour the operator's SiteConfig even when it
+    # names an internal or plain-HTTP host. Everything else — CDN redirect hops,
+    # external documents — must be a public HTTPS URL whose DNS answers are
+    # public too, so a hostname cannot rebind to loopback/private/link-local.
+    if not (selected or is_resolved_public_https_url(url)):
         return False
     return policy(url) or (selected and policy is is_safe_public_https_url)
 

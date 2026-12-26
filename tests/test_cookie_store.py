@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sys
 import threading
 import time
@@ -15,11 +14,10 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-# Keep standalone (`python3 tests/test_cookie_store.py`) runs offline: any
-# BrowserSession constructed here pins to the kimi transport (no probes, no
-# CLIs). Cookie fetches are intercepted at the resolved-session seam — a
-# FakeBrowser double or a patched backend impl — so no transport I/O happens.
-os.environ.setdefault("BLACKBOARD_BROWSER_BACKEND", "kimi")
+# Keep standalone (`python3 tests/test_cookie_store.py`) runs offline: a
+# BrowserSession never launches anything at construction, and cookie fetches
+# are intercepted at the session seam — a FakeBrowser double or a patched
+# ego impl — so no transport I/O happens.
 
 from blackboard import browser_backend
 from blackboard import course_service as svc
@@ -35,7 +33,7 @@ EXAMPLE_DOMAINS = EXAMPLE_SITE.cookie_origins()
 class FakeBrowser:
     """Minimal resolved-session double: records cookie fetches, never does I/O."""
 
-    def __init__(self, cookies=None, error=None, backend="kimi", delay=0.0):
+    def __init__(self, cookies=None, error=None, backend="ego", delay=0.0):
         self.backend = backend
         self.session = "blackboard-sync"
         self.fetched_urls: list[list[str]] = []
@@ -98,13 +96,13 @@ class CookieStoreTests(unittest.TestCase):
 
     def test_fetch_wraps_backend_failure_with_backend_name(self) -> None:
         browser = FakeBrowser(
-            error=RuntimeError("kimi-webbridge daemon unreachable at http://127.0.0.1:10086/command: refused"),
-            backend="kimi",
+            error=RuntimeError("ego-browser cookie fetch failed: could not launch /fake/ego-browser: refused"),
+            backend="ego",
         )
         with self.assertRaises(RuntimeError) as ctx:
             CookieStore(browser, domains=EXAMPLE_DOMAINS).cookie_header()
-        self.assertIn("unreachable", str(ctx.exception))
-        self.assertIn("cookie fetch via kimi backend failed", str(ctx.exception))
+        self.assertIn("refused", str(ctx.exception))
+        self.assertIn("cookie fetch via ego backend failed", str(ctx.exception))
 
     def test_multi_domain_passes_all_urls_to_backend(self) -> None:
         domains = (
@@ -407,19 +405,19 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
         self.assertIsNone(store._cached)
 
 class SameBackendInvariantTests(unittest.TestCase):
-    """Cookies always come from the browser the session resolved — never another one."""
+    """Cookies always come from the browser the session owns — there is no other one."""
 
     def test_service_session_store_reads_through_the_session_browser(self) -> None:
-        session = svc.Session("_1_", BrowserOptions(browser_backend="kimi"), site_config=EXAMPLE_SITE)
+        session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE)
         self.assertIs(session.cookies._browser, session.browser)
-        self.assertEqual(session.browser.backend, "kimi")
-        with patch.object(browser_backend._KimiImpl, "cookies",
-                          return_value=[{"name": "BbRouter", "value": "x"}]) as kimi_cookies, \
-                patch.object(browser_backend._EgoImpl, "cookies",
-                             side_effect=AssertionError("ego must not be asked for cookies")):
+        self.assertEqual(session.browser.backend, "ego")
+        with patch.object(browser_backend._EgoImpl, "cookies",
+                          return_value=[{"name": "BbRouter", "value": "x"}]) as ego_cookies, \
+                patch.object(browser_backend._EgoImpl, "open",
+                             side_effect=AssertionError("reading cookies must not navigate")):
             header = session.cookies.cookie_header()
         self.assertIn("BbRouter=x", header)
-        kimi_cookies.assert_called_once()
+        ego_cookies.assert_called_once()
 
 
 if __name__ == "__main__":

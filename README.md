@@ -40,7 +40,7 @@ Install a browser tool separately.
 | Requirement | Use |
 |---|---|
 | `uv` | Run `uv run scripts/blackboard_cli.py`. It resolves Python 3.11+ and the declared dependencies (`httpx`, `yt-dlp`, `filelock`) into a cached environment on first use. |
-| `ego-browser`, `browser-use`, or `kimi-webbridge` | Send protected requests through a signed-in browser. |
+| `ego-browser` | Send protected requests through a signed-in browser. |
 
 Without `uv`, use Python 3.11 or later on macOS or Linux and install `requirements-dev.txt` into a virtualenv.
 The CLI declares its runtime dependencies in `scripts/blackboard_cli.py` (PEP 723); `requirements-dev.txt` mirrors them for pip.
@@ -60,14 +60,14 @@ Make the archive outside the repository:
 mkdir -p ../course-archive
 uv run scripts/blackboard_cli.py capture \
   https://learn.example.edu/ultra/courses/_123_1/outline \
-  --root ../course-archive --browser-backend ego
+  --root ../course-archive
 ```
 
 When capture publishes a full snapshot, get its linked resources:
 
 ```bash
 uv run scripts/blackboard_cli.py fetch \
-  --root ../course-archive --browser-backend ego
+  --root ../course-archive
 ```
 
 Examine the archive without a browser:

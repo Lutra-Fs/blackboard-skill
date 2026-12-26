@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -837,6 +837,153 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             sink.close()
+
+
+class DnsRebindingTests(unittest.TestCase):
+    """A public-looking hostname whose DNS answers are not public is refused before any socket opens.
+
+    The redirect chain (bbcswebdav → CDN) is where an attacker-controlled host
+    would appear; the resolver seam is patched so no real DNS is consulted.
+    """
+
+    REBINDING_HOST = "cdn.rebind.example.edu"
+    NON_PUBLIC_ANSWERS = ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1")
+
+    def _resolves_to(self, answer: str):
+        import ipaddress
+        return patch("blackboard.url_policy._resolve_host_ips", return_value={ipaddress.ip_address(answer)})
+
+    def test_download_probe_and_json_to_rebinding_hostname_are_rejected_before_connect(self) -> None:
+        sink = _CountingTcpListener()
+        fetcher = HttpFetcher()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                for answer in self.NON_PUBLIC_ANSWERS:
+                    url = f"https://{self.REBINDING_HOST}:{sink.port}/canary.pdf"
+                    with self.subTest(answer=answer), self._resolves_to(answer):
+                        with self.assertRaises(FetchError) as ctx:
+                            fetcher.download(url, Path(tmp) / "canary.pdf")
+                        self.assertIn("rejected by HTTPS origin policy", str(ctx.exception))
+                        with self.assertRaises(FetchError) as ctx:
+                            fetcher.fetch_json(url)
+                        self.assertIn("rejected by HTTPS origin policy", str(ctx.exception))
+                        with self.assertRaises(FetchError) as ctx:
+                            fetcher.post_form_json(url, "a=1")
+                        self.assertIn("rejected by HTTPS origin policy", str(ctx.exception))
+                        self.assertIsNone(fetcher.probe(url))
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertEqual(sink.connections, 0)
+        finally:
+            fetcher.close()
+            sink.close()
+
+    def test_redirect_hop_to_rebinding_hostname_is_rejected_before_connect(self) -> None:
+        import http.server
+        import threading
+
+        sink = _CountingTcpListener()
+        redirect_location = [f"https://{self.REBINDING_HOST}:{sink.port}/canary.pdf"]
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", redirect_location[0])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            for answer in self.NON_PUBLIC_ANSWERS:
+                with self.subTest(answer=answer), self._resolves_to(answer):
+                    with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FetchError) as ctx:
+                        fetcher.download(f"{origin}/go", Path(tmp) / "out.pdf")
+                    self.assertIn("Redirect target rejected before dispatch", str(ctx.exception))
+                    with self.assertRaises(FetchError) as ctx:
+                        fetcher.fetch_json(f"{origin}/go")
+                    self.assertIn("Redirect target rejected before dispatch", str(ctx.exception))
+                    self.assertIsNone(fetcher.probe(f"{origin}/go"))
+                    # Offline variant: the hop is refused outright, so no request for the target is produced.
+                    mock = ScriptedTransport(mock_response(302, headers={"Location": redirect_location[0]}))
+                    with self.assertRaises(FetchError):
+                        HttpFetcher(auth_origin=origin, transport=mock.transport).fetch_json(f"{origin}/go")
+                    self.assertEqual([str(request.url) for request in mock.requests], [f"{origin}/go"])
+            self.assertEqual(sink.connections, 0)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+            sink.close()
+
+    def test_public_answers_allow_the_hop_and_resolve_once_per_hop(self) -> None:
+        import ipaddress
+
+        redirect = ScriptedTransport(
+            mock_response(302, headers={"Location": f"https://{self.REBINDING_HOST}/final.pdf"}),
+            mock_response(200, body=b"x", headers={"Content-Length": "1"}),
+        )
+        fetcher = HttpFetcher(transport=redirect.transport)
+        resolver = patch("blackboard.url_policy._resolve_host_ips",
+                         return_value={ipaddress.ip_address("93.184.216.34")})
+        with tempfile.TemporaryDirectory() as tmp, resolver as resolve:
+            outcome = fetcher.download("https://origin.example.edu/go", Path(tmp) / "final.pdf")
+        self.assertEqual(outcome.effective_url, f"https://{self.REBINDING_HOST}/final.pdf")
+        # download() checks the initial target itself and again inside _open(),
+        # then every redirect hop: two resolutions of the origin, one of the hop.
+        self.assertEqual(resolve.call_count, 3)
+        self.assertEqual(resolve.call_args_list[0].args, ("origin.example.edu", 443))
+        self.assertEqual(resolve.call_args_list[1].args, ("origin.example.edu", 443))
+        self.assertEqual(resolve.call_args_list[2].args, (self.REBINDING_HOST, 443))
+
+    def test_explicit_site_configuration_is_the_trust_anchor_and_is_never_resolved(self) -> None:
+        # An operator's SiteConfig (origin, integration origins, trusted hosts) may
+        # legitimately name an internal or plain-HTTP host; those targets bypass the
+        # public-DNS check entirely so internal deployments keep working.
+        from blackboard.site_config import SiteConfig
+
+        site = SiteConfig(
+            origin="https://blackboard.example.edu",
+            trusted_hosts=("files.example.edu",),
+            leganto_origin="http://leganto.example.edu:8080",
+        )
+        targets = [
+            "https://blackboard.example.edu/ultra/courses/_1_1",
+            "https://blackboard.example.edu/bbcswebdav/xid-1",
+            "https://files.example.edu/course/guide.pdf",
+            "http://leganto.example.edu:8080/leganto/nui/lists/1",
+        ]
+        for url in targets:
+            with self.subTest(url=url), \
+                    patch("blackboard.url_policy._resolve_host_ips",
+                          side_effect=AssertionError("explicitly configured hosts must not be resolved")):
+                mock = ScriptedTransport(mock_response(200, body=b"{}", headers={"Content-Length": "2"}))
+                fetcher = HttpFetcher(site_config=site, transport=mock.transport)
+                self.assertEqual(fetcher.fetch_json(url), {})
+                self.assertEqual([str(request.url) for request in mock.requests], [url])
+
+    def test_unconfigured_hostname_on_the_same_site_still_needs_public_dns(self) -> None:
+        # The SiteConfig above does not list this host: it is an external target and
+        # must pass the resolver check even though a site is configured.
+        from blackboard.site_config import SiteConfig
+
+        site = SiteConfig(origin="https://blackboard.example.edu", trusted_hosts=("files.example.edu",))
+        mock = ScriptedTransport(mock_response(200, body=b"{}", headers={"Content-Length": "2"}))
+        fetcher = HttpFetcher(site_config=site, transport=mock.transport)
+        with self._resolves_to("10.0.0.1"), self.assertRaises(FetchError):
+            fetcher.fetch_json(f"https://{self.REBINDING_HOST}/doc.pdf")
+        self.assertEqual(mock.requests, [])
+        with tempfile.TemporaryDirectory() as tmp, self._resolves_to("169.254.169.254"), \
+                self.assertRaises(FetchError):
+            fetcher.download(f"https://{self.REBINDING_HOST}/doc.pdf", Path(tmp) / "doc.pdf")
+        self.assertEqual(mock.requests, [])
 
 
 class PostFormJsonTests(unittest.TestCase):

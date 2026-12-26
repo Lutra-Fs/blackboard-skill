@@ -288,7 +288,7 @@ class SiteGeneralizationTests(unittest.TestCase):
     def test_custom_session_profile_includes_origin_port(self):
         fake_browser = MagicMock()
         fake_browser.session = "custom-session"
-        fake_browser.backend = "kimi"
+        fake_browser.backend = "ego"
         fake_browser.open.return_value = "tab"
         fake_browser.eval_text.return_value = PORT_SITE.origin + "/ultra"
         with patch.object(svc, "BrowserSession", return_value=fake_browser) as browser_ctor:
@@ -357,7 +357,7 @@ class SiteGeneralizationTests(unittest.TestCase):
     def test_cookie_filter_honors_host_only_and_path(self):
         # No fetch happens: the cached set is seeded directly, so the browser
         # argument is only the resolved-session the store delegates to.
-        store = CookieStore(SimpleNamespace(backend="kimi"), domains=(CUSTOM.origin,))
+        store = CookieStore(SimpleNamespace(backend="ego"), domains=(CUSTOM.origin,))
         store._cached = [
             {"name": "host", "value": "1", "domain": "blackboard.example.edu", "hostOnly": True, "path": "/learn"},
             {"name": "domain", "value": "2", "domain": ".example.edu", "hostOnly": False, "path": "/"},

@@ -177,10 +177,11 @@ class FsyncDirectoryTests(unittest.TestCase):
 
     def test_no_op_without_directory_fsync_support(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, mock.patch("os.fsync") as fsync:
+            temp_path = Path(temp_dir)
             with mock.patch.object(os, "O_DIRECTORY", 0, create=True):
-                archive_io.fsync_directory(Path(temp_dir))
+                archive_io.fsync_directory(temp_path)
             with mock.patch.object(archive_io.os, "name", "nt"):
-                archive_io.fsync_directory(Path(temp_dir))
+                archive_io.fsync_directory(temp_path)
             fsync.assert_not_called()
 
 

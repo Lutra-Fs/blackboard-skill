@@ -14,6 +14,24 @@ class ArchiveIntegrityError(RuntimeError):
     """Raised when persisted archive state cannot be trusted safely."""
 
 
+# C0 controls (NUL through US), DEL, and the Unicode BiDi control characters
+# (LRM/RLM, LRE/RLE/LRO/RLO/PDF, and the LRI/RLI/FSI/PDI isolates). None of
+# these may ever reach a path: NUL makes the OS reject ``open()`` with
+# ``ValueError: embedded null byte``, CR/LF/TAB never belong in a name, and
+# BiDi controls let a server-supplied name disguise its extension.
+_UNSAFE_FILENAME_CHARS = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def strip_unsafe_filename_chars(text: str) -> str:
+    """Remove control characters and BiDi controls from a server-supplied name.
+
+    Shared by :func:`safe_artifact_name` and
+    :func:`content_rules.safe_filename` so every upstream string that becomes a
+    path component is sanitised through one definition.
+    """
+    return _UNSAFE_FILENAME_CHARS.sub("", str(text or ""))
+
+
 def as_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
@@ -41,7 +59,8 @@ def fsync_directory(path: Path) -> None:
 
 
 def safe_artifact_name(text: str, *, fallback: str = "artifact") -> str:
-    value = re.sub(r"[\\/:*?\"<>|]+", " - ", str(text or ""))
+    value = strip_unsafe_filename_chars(str(text or ""))
+    value = re.sub(r"[\\/:*?\"<>|]+", " - ", value)
     value = re.sub(r"\s+", " ", value).strip().strip(".")
     return value or fallback
 
@@ -184,6 +203,8 @@ def safe_archive_path(
     """Resolve an archive-relative path while rejecting traversal and symlink escapes."""
     root_path = root if (root_resolved and isinstance(root, Path)) else Path(root).expanduser().resolve()
     raw = relative if isinstance(relative, Path) else Path(relative)
+    if _UNSAFE_FILENAME_CHARS.search(os.fspath(raw)):
+        raise ArchiveIntegrityError(f"Invalid {label}: control characters are not allowed: {relative!s}")
     parts = raw.parts
     if raw.is_absolute() or not parts or raw == Path("."):
         raise ArchiveIntegrityError(f"Invalid {label}: {relative!s}")
