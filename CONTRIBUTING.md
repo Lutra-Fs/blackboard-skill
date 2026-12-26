@@ -82,12 +82,7 @@ Keep credentials, cookies, meeting access links, real course content, and person
 Replace private URLs and local paths before you share command output.
 Examine prompts, attachments, and conversation links as well as patches.
 
-Before publication, scan the working tree and all Git refs:
-
-```bash
-gitleaks dir . --redact=100
-gitleaks git . --log-opts="--all --reflog --full-history" --redact=100
-```
+CI runs `gitleaks` automatically on pushes and pull requests in [.github/workflows/tests.yml](.github/workflows/tests.yml).
 
 Examine personal information and course content separately.
 A secret scanner does not detect every private detail.
