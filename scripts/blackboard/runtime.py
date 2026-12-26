@@ -3,8 +3,8 @@
 Both subprocess entry points live on :class:`CommandRunner`: the raising
 :meth:`CommandRunner.run` used by downloader/provider code (yt-dlp, ``file``,
 helpers in external_documents/youtube_transcripts) and the
-non-raising :meth:`CommandRunner.run_cli` used by the CLI browser backends in
-:mod:`browser_backend` (ego-browser, browser-use). Launch and
+non-raising :meth:`CommandRunner.run_cli` used by the ego-browser backend in
+:mod:`browser_backend`. Launch and
 timeout failures become ordinary values or exceptions at this one boundary,
 and child environments are sanitized here once (:func:`_clean_child_env`) so
 external interpreters never inherit this project's ``PYTHONPATH``/``PYTHONHOME``.
@@ -47,7 +47,7 @@ def _clean_child_env() -> dict[str, str]:
 
 
 class CommandRunner:
-    """Single subprocess boundary used by every downloader entry point and CLI backend."""
+    """Single subprocess boundary used by every downloader entry point and the browser backend."""
 
     def run(
         self,
@@ -78,7 +78,7 @@ class CommandRunner:
         """Run one CLI command without raising.
 
         Launch failures and timeouts become result rows (returncode 127/124)
-        instead of exceptions, so the CLI browser backends can report a
+        instead of exceptions, so the browser backend can report a
         missing binary or a hung tool as an ordinary backend error.
         """
         try:

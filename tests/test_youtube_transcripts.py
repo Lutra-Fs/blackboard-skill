@@ -355,6 +355,84 @@ class YtdlpResolutionTests(unittest.TestCase):
         self.assertIn("uv run --upgrade scripts/blackboard_cli.py", str(ctx.exception))
 
 
+class CookiesBrowserValidationTests(unittest.TestCase):
+    """``--youtube-cookies-browser`` is checked against an explicit allowlist at the CLI edge."""
+
+    ALLOWED = ("brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale")
+
+    def test_allowlisted_browsers_with_and_without_a_profile_pass_through_unchanged(self) -> None:
+        for browser in self.ALLOWED:
+            with self.subTest(browser=browser):
+                self.assertEqual(yt.validate_cookies_browser(browser), browser)
+                self.assertEqual(yt.validate_cookies_browser(f"{browser}:Profile 1"), f"{browser}:Profile 1")
+                self.assertEqual(yt.validate_cookies_browser(f"{browser}:default-release_2"), f"{browser}:default-release_2")
+        self.assertEqual(yt.validate_cookies_browser("Firefox"), "Firefox")
+        self.assertEqual(yt.validate_cookies_browser("  chrome:Default  "), "chrome:Default")
+
+    def test_none_means_not_requested(self) -> None:
+        self.assertIsNone(yt.validate_cookies_browser(None))
+
+    def test_unknown_browsers_and_malformed_values_are_rejected(self) -> None:
+        rejected = [
+            "netscape", "chrome64", "", " ", ":Default", "chrome:", "chrome:Profile 1:extra",
+            "chrome+gnomekeyring", "chrome:Default::container", "chrome/profile", "chrome\\Profile",
+            "chromium --user-data-dir=/tmp/x", "chrome;rm -rf /", "chrome$(id)",
+        ]
+        for value in rejected:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                yt.validate_cookies_browser(value)
+
+    def test_path_traversal_and_flag_injection_profiles_are_rejected(self) -> None:
+        for profile in ("../../etc", "..", "Profile/../..", "./Default", "-profile-directory=/tmp",
+                        "--user-data-dir=x", "-flag", "-", ".", " ", "..."):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                yt.validate_cookies_browser(f"chrome:{profile}")
+
+    def test_value_is_a_single_argv_element_for_ytdlp(self) -> None:
+        cmd = yt._ytdlp_base("chrome:Profile 1", "https://www.youtube.com/watch?v=x")
+        # The base command ends with the flag pair: callers append the URL, so the
+        # value can never be split into extra yt-dlp arguments.
+        self.assertEqual(cmd[-2:], ["--cookies-from-browser", "chrome:Profile 1"])
+        self.assertEqual(cmd.count("chrome:Profile 1"), 1)
+        self.assertEqual(yt._ytdlp_base(None, "https://www.youtube.com/watch?v=x")[-1], "--no-playlist")
+
+    def test_cli_rejects_a_bad_value_as_invalid_input_before_any_archive_work(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        from blackboard import cli
+        from blackboard import course_service as service
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(service, "fetch", side_effect=AssertionError("fetch must not run")) as fetch:
+            for value in ("netscape", "chrome:../../etc", "chrome:--flag", "chrome:-flag", "chrome+keyring"):
+                with self.subTest(value=value), contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = cli.main(["fetch", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
+                                     "--youtube-cookies-browser", value])
+                self.assertEqual(code, 2)
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["status"], "failed")
+                self.assertEqual(payload["errors"][0]["code"], "invalid-input")
+                self.assertIn("youtube-cookies-browser", payload["errors"][0]["message"])
+            fetch.assert_not_called()
+
+    def test_cli_passes_a_valid_value_to_the_fetch_request(self) -> None:
+        import contextlib
+        import io
+
+        from blackboard import cli
+        from blackboard import course_service as service
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(service, "fetch", return_value={"outcome": "complete"}) as fetch, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["fetch", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
+                             "--youtube-cookies-browser", "firefox:Profile 1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(fetch.call_args.args[1].youtube_cookies_browser, "firefox:Profile 1")
+
+
 class TrackSelectionTests(unittest.TestCase):
     VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n"
 

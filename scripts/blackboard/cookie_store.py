@@ -1,13 +1,12 @@
-"""Blackboard cookie cache + RFC 6265 origin filtering over one resolved browser.
+"""Blackboard cookie cache + RFC 6265 origin filtering over one browser session.
 
 ``document.cookie`` cannot see ``HttpOnly`` cookies used by Blackboard REST
-and attachment sessions. :class:`CookieStore` therefore reads cookies through the
-backend its :class:`browser_backend.BrowserSession` already resolved
-(ego-browser, browser-use, and the kimi-webbridge daemon all expose CDP
-cookie access) and has no transport logic of its
-own. Navigation and cookies consequently always come from the same browser:
-there is no backend parameter to forget, and a fetch failure is a
-single-backend failure, never a silent switch to another browser's cookie jar.
+and attachment sessions. :class:`CookieStore` therefore reads cookies through
+the :class:`browser_backend.BrowserSession` it was constructed with (the
+ego-browser page's CDP ``Network.getCookies``) and has no transport logic of
+its own. Navigation and cookies consequently always come from the same browser,
+and a fetch failure is a single-backend failure, never a silent switch to
+another browser's cookie jar.
 
 This module's single responsibility is cookie lifecycle: cache the raw
 CDP-style cookie set for ``max_age_seconds``, and filter it per request by
@@ -140,11 +139,10 @@ class CookieStore:
         return "; ".join(pairs)
 
     def _fetch_raw(self) -> list[dict[str, Any]]:
-        """Fetch raw CDP-style cookies through the session's resolved backend.
+        """Fetch raw CDP-style cookies through the session's ego-browser backend.
 
-        The backend was fixed when the owning ``BrowserSession`` was
-        constructed. An empty cookie set is a valid read result; transport
-        failures surface as browser dependencies, not authentication failures.
+        An empty cookie set is a valid read result; transport failures surface
+        as browser dependencies, not authentication failures.
         """
         try:
             return self._browser.cookies(list(self.domains))

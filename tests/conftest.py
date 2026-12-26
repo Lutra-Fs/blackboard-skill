@@ -8,11 +8,10 @@ serves no purpose against fake fetchers.
 The env var is set before any test module imports ``rest_crawler``, so the
 module-level constant reads 0.0 at import time.
 
-``BLACKBOARD_BROWSER_BACKEND=kimi`` pins the browser-backend chain to the
-kimi-webbridge transport for the whole suite, so ``BrowserSession``/
-``CookieStore`` construction never probes (or launches) the ego-browser,
-or browser-use CLIs. Tests that exercise chain resolution
-override this with ``patch.dict``.
+An autouse session fixture stubs ``url_policy._resolve_host_ips`` so the
+public-URL DNS check (``is_resolved_public_https_url``) answers every hostname
+with a public address instead of hitting the resolver: the suite must stay
+offline and deterministic. Tests about that check override the stub locally.
 
 An autouse session fixture guards ``socket.socket.connect`` and
 ``socket.socket.connect_ex`` so tests cannot open outbound non-loopback network
@@ -21,6 +20,7 @@ connections. Unix domain sockets (``AF_UNIX``) and loopback hosts
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 from collections.abc import Iterator
@@ -29,10 +29,18 @@ from typing import Any
 import pytest
 
 os.environ.setdefault("BB_REST_DELAY", "0")
-os.environ["BLACKBOARD_BROWSER_BACKEND"] = "kimi"
 
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AF_UNIX = getattr(socket, "AF_UNIX", None)
+
+# A real, globally routable address (not a documentation range, which Python's
+# ``ipaddress`` classifies as private) so stubbed names pass the public check.
+_STUB_PUBLIC_IP = ipaddress.ip_address("93.184.216.34")
+
+
+def _stub_resolve_host_ips(host: str, port: int) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Offline stand-in for ``socket.getaddrinfo``: every hostname is public."""
+    return {_STUB_PUBLIC_IP}
 
 
 def _check_allowed_socket_address(sock: socket.socket, address: Any) -> None:
@@ -45,6 +53,14 @@ def _check_allowed_socket_address(sock: socket.socket, address: Any) -> None:
     raise RuntimeError(
         f"Blocked non-loopback socket connection to {address!r} during offline tests"
     )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _offline_dns() -> Iterator[None]:
+    """Keep the public-URL DNS check offline: no test resolves a real hostname."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("blackboard.url_policy._resolve_host_ips", _stub_resolve_host_ips)
+        yield
 
 
 @pytest.fixture(autouse=True, scope="session")

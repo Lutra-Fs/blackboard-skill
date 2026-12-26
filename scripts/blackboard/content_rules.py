@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from .archive_io import strip_unsafe_filename_chars
 from .site_config import SiteConfig
 from .url_policy import is_trusted_attachment_source_url
 
@@ -43,6 +44,7 @@ def sha256_file(path: Path) -> str:
 
 def safe_filename(name: str | None, href: str) -> str:
     candidate = normalize_inline(name) or Path(urlparse(href).path).name or "blackboard-file"
+    candidate = strip_unsafe_filename_chars(candidate)
     candidate = re.sub(r"^Preview File\s+", "", candidate, flags=re.IGNORECASE)
     candidate = re.sub(r"[\\/:*?\"<>|]+", " - ", candidate)
     candidate = re.sub(r"\s+", " ", candidate).strip().strip(".")

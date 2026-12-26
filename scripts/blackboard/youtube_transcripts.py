@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import importlib.util
@@ -163,6 +162,40 @@ def _ytdlp_base(cookies_browser: str | None, canonical_url: str) -> list[str]:
     if cookies_browser:
         cmd.extend(["--cookies-from-browser", cookies_browser])
     return cmd
+
+
+#: Browsers yt-dlp may read cookies from; anything else is a caller mistake.
+COOKIES_BROWSERS: frozenset[str] = frozenset({
+    "brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale",
+})
+# ``BROWSER`` or ``BROWSER:profile``. The profile is a bare name (letters,
+# digits, space, dot, underscore, hyphen) so it can never carry a path
+# separator or a yt-dlp flag; keyring/container syntax is not accepted.
+_COOKIES_BROWSER = re.compile(r"(?P<browser>[A-Za-z]+)(?::(?P<profile>[A-Za-z0-9._ -]+))?")
+
+
+def validate_cookies_browser(value: str | None) -> str | None:
+    """Validate a ``--youtube-cookies-browser`` value, returning it unchanged.
+
+    Accepts an allowlisted browser name, optionally ``:profile``. Raises
+    ``ValueError`` for an unknown browser, a profile containing ``..`` (path
+    traversal), a profile starting with ``-`` (flag-shaped), a profile with no
+    letters or digits, or any other character outside ``[A-Za-z0-9._ -]``.
+    ``None`` passes through as "not requested".
+    """
+    if value is None:
+        return None
+    text = value.strip()
+    match = _COOKIES_BROWSER.fullmatch(text)
+    if match is None or match.group("browser").casefold() not in COOKIES_BROWSERS:
+        allowed = ", ".join(sorted(COOKIES_BROWSERS))
+        raise ValueError(f"youtube-cookies-browser must be one of: {allowed} (optionally BROWSER:profile)")
+    profile = match.group("profile")
+    if profile is not None and (
+        profile.startswith("-") or ".." in profile or not re.search(r"[A-Za-z0-9]", profile)
+    ):
+        raise ValueError("youtube-cookies-browser profile must be a bare profile name without path traversal or flags")
+    return text
 
 
 def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, runner: CommandRunner | None = None) -> dict[str, Any]:

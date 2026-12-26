@@ -177,9 +177,27 @@ class SiteEntryTests(unittest.TestCase):
             self.assertEqual(code, 4)
             self.assertEqual(payload['errors'][0]['code'], 'blackboard.browser_session_required')
 
-    def test_legacy_auth_label_is_read_without_school_specific_routing(self):
-        site = site_config.site_config_from_dict({'origin': 'https://learn.internal', 'auth_mode': 'wsu'})
-        self.assertEqual(site.auth_mode, 'browser-session')
+    def test_only_browser_session_auth_mode_is_accepted(self):
+        # The school-specific legacy label is no longer an alias: a config (or a
+        # published tree) naming it is rejected instead of silently rerouted.
+        self.assertEqual(site_config.site_config_from_dict(
+            {'origin': 'https://learn.internal', 'auth_mode': 'browser-session'}).auth_mode, 'browser-session')
+        self.assertEqual(site_config.from_origin('https://learn.internal').auth_mode, 'browser-session')
+        for rejected in ('wsu', 'WSU', 'browser_session', 'password'):
+            with self.subTest(auth_mode=rejected):
+                with self.assertRaises(ValueError):
+                    site_config.site_config_from_dict({'origin': 'https://learn.internal', 'auth_mode': rejected})
+                with self.assertRaises(ValueError):
+                    site_config.SiteConfig(origin='https://learn.internal', auth_mode=rejected)
+
+    def test_published_tree_with_legacy_auth_label_fails_closed(self):
+        from blackboard.archive_io import ArchiveIntegrityError
+        tree = {'site_config': {'origin': 'https://learn.internal', 'auth_mode': 'wsu'}}
+        with self.assertRaises(ArchiveIntegrityError):
+            service.resolve_site(None, tree)
+        # An explicit site still overrides the stored tree.
+        explicit = site_config.from_origin('https://learn.internal')
+        self.assertIs(service.resolve_site(explicit, tree), explicit)
 
     def test_explicit_internal_integrations_preserve_scheme_and_port(self):
         from blackboard.reading_lists import leganto_ris_export_target, leganto_excel_export_url

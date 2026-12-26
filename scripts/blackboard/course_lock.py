@@ -15,21 +15,7 @@ except ModuleNotFoundError as exc:  # offline read-only commands never load this
     raise ModuleNotFoundError(f"Archive writer locks need filelock. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
 from .archive_io import atomic_write_json, safe_archive_path, utc_now_iso
-
-
-LOCK_CONFLICT_EXIT_CODE = 75
-
-
-class LockBusyError(RuntimeError):
-    """Raised when another writer currently owns a course archive lock."""
-
-    def __init__(self, root: Path, owner: dict[str, Any] | None = None) -> None:
-        self.root = Path(root)
-        self.owner = owner or {}
-        operation = self.owner.get("operation") or "another operation"
-        pid = self.owner.get("pid")
-        holder = f" (pid {pid})" if isinstance(pid, int) else ""
-        super().__init__(f"Course archive is locked by {operation}{holder}: {self.root}")
+from .cli_requests import LockBusyError
 
 
 class CourseLock(AbstractContextManager["CourseLock"]):
