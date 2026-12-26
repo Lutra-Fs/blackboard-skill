@@ -864,6 +864,220 @@ class AcquisitionTransactionTests(unittest.TestCase):
             self.assertEqual(db.attempt(attempt)[1]['status'], 'complete')
             self.assertIn('a.pdf', db._files_by_path)
 
+    def test_batched_50_acquisitions_bounds_state_writes_and_deduplicates_dir_fsyncs(self):
+        self.capture()
+        real_write = resource_store.atomic_write_json
+        real_open = resource_store.os.open
+        real_close = resource_store.os.close
+        real_fsync = resource_store.os.fsync
+        dir_fsync_paths: list[Path] = []
+        opened_dirs: dict[int, Path] = {}
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            p = Path(path)
+            if p.is_dir():
+                opened_dirs[fd] = p
+            return fd
+
+        def tracking_close(fd):
+            opened_dirs.pop(fd, None)
+            return real_close(fd)
+
+        def tracking_fsync(fd):
+            if fd in opened_dirs:
+                dir_fsync_paths.append(opened_dirs[fd])
+            return real_fsync(fd)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/batch-{i:02d}.pdf', save=False)
+                for i in range(50)
+            ]
+            db.flush()
+            with (
+                patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock,
+                patch('blackboard.resource_store.os.open', side_effect=tracking_open),
+                patch('blackboard.resource_store.os.close', side_effect=tracking_close),
+                patch('blackboard.resource_store.os.fsync', side_effect=tracking_fsync),
+            ):
+                outcomes = []
+                with db.batch(flush_every=32):
+                    for i, key in enumerate(keys):
+                        subdir = f'Week {i % 2 + 1}'
+                        with db.acquisition(key, 'snap') as acq:
+                            target_dir = acq.stage / subdir
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                            (target_dir / f'batch-{i:02d}.pdf').write_bytes(PDF)
+                            acq.result = {'status': 'downloaded'}
+                        # Acquisition.outcome must be populated immediately after exiting acquisition().
+                        self.assertEqual(acq.outcome['status'], 'downloaded')
+                        self.assertEqual(acq.outcome['files'], [f'{subdir}/batch-{i:02d}.pdf'])
+                        outcomes.append(acq.outcome)
+
+            # 50 resources with flush_every=32 => 2 chunks => 2 * 2 = 4 atomic_write_json calls.
+            self.assertLessEqual(write_mock.call_count, 4)
+            # 2 chunks * 2 unique target subdirectories = 4 directory fsyncs (not 50).
+            target_dir_fsyncs = [p for p in dir_fsync_paths if p.name.startswith('Week ')]
+            self.assertEqual(len(target_dir_fsyncs), 4)
+            self.assertEqual(len(outcomes), 50)
+            self.assertEqual(db.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(db.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'Week {i % 2 + 1}' / f'batch-{i:02d}.pdf').is_file())
+            staging_root = self.root / '_blackboard/staging'
+            self.assertEqual(list(staging_root.iterdir()) if staging_root.exists() else [], [])
+
+    def test_batch_reentrant_and_handles_duplicate_keys_and_in_flight_paths(self):
+        self.capture()
+        pdf_alt = b'%PDF-1.4\n1 0 obj << /Type /Catalog /Alt 1 >> endobj\n%%EOF\n'
+        real_write = resource_store.atomic_write_json
+        with Store(self.root, create=True) as db:
+            k1 = db.asset('attachments', 'https://learn.example.edu/dup-1.pdf', save=False)
+            k2 = db.asset('attachments', 'https://learn.example.edu/dup-2.pdf', save=False)
+            k3 = db.asset('attachments', 'https://learn.example.edu/dup-3.pdf', save=False)
+            db.flush()
+            with patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock:
+                with db.batch(flush_every=32):
+                    with db.batch(flush_every=32):
+                        with db.acquisition(k1, 'snap') as acq1:
+                            (acq1.stage / 'shared.pdf').write_bytes(PDF)
+                            acq1.result = {'status': 'downloaded'}
+                        # Inner batch exit must not flush prematurely.
+                    self.assertEqual(write_mock.call_count, 0)
+                    # Different content targeting same in-flight path gets collision-safe name without early flush.
+                    with db.acquisition(k2, 'snap') as acq2:
+                        (acq2.stage / 'shared.pdf').write_bytes(pdf_alt)
+                        acq2.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 0)
+                    self.assertNotEqual(acq1.outcome['files'], acq2.outcome['files'])
+                    self.assertTrue(acq2.outcome['files'][0].startswith('shared ['))
+                    # Same content targeting same in-flight path triggers path-dependency flush first.
+                    with db.acquisition(k3, 'snap') as acq3:
+                        (acq3.stage / 'shared.pdf').write_bytes(PDF)
+                        acq3.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 2)
+                    self.assertEqual(acq3.outcome['files'], ['shared.pdf'])
+                    # Duplicate key k3 triggers flush before starting new attempt.
+                    with db.acquisition(k3, 'snap2') as acq3b:
+                        (acq3b.stage / 'shared.pdf').write_bytes(PDF)
+                        acq3b.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 4)
+                # Final outer exit flushes acq3b.
+                self.assertEqual(write_mock.call_count, 6)
+            for key in (k1, k2, k3):
+                self.assertTrue(db.reusable(key))
+                for rel in db.success(key)['paths']:
+                    self.assertTrue((self.root / rel).is_file())
+
+    def test_batch_phase_a_prepare_save_failure_rolls_back_and_leaves_targets_untouched(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-a-{i}.pdf', save=False)
+                for i in range(4)
+            ]
+            db.flush()
+            with patch('blackboard.resource_store.atomic_write_json', side_effect=OSError('phase A disk full')):
+                with self.assertRaisesRegex(OSError, 'phase A disk full'):
+                    with db.batch(flush_every=4):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-a-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded'}
+            # Targets must remain untouched and in-memory state rolled back to disk.
+            for i, key in enumerate(keys):
+                self.assertFalse((self.root / f'phase-a-{i}.pdf').exists())
+                self.assertFalse(db.reusable(key, 'snap'))
+            self.assertEqual(db.pending_ids(), [])
+        with Store(self.root, create=True) as fresh:
+            self.assertEqual(fresh.recover(), [])
+            self.assertEqual(fresh.pending_ids(), [])
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
+    def test_batch_phase_b_mid_link_failure_recovers_all_prepared_resources(self):
+        self.capture()
+        real_link = resource_store.os.link
+        link_calls = 0
+
+        def fail_on_third_link(src, dst):
+            nonlocal link_calls
+            link_calls += 1
+            if link_calls == 3:
+                raise OSError('simulated mid-Phase B link failure')
+            return real_link(src, dst)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-b-{i}.pdf', save=False)
+                for i in range(5)
+            ]
+            db.flush()
+            attempts = []
+            with patch('blackboard.resource_store.os.link', side_effect=fail_on_third_link):
+                with self.assertRaisesRegex(OSError, 'simulated mid-Phase B link failure'):
+                    with db.batch(flush_every=5):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-b-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded', 'cdn_path': f'https://cdn.example.com/b-{i}?token=sec'}
+                                attempts.append(acq.attempt)
+            # All 5 prepared staging dirs must survive so recover() can settle them.
+            self.assertEqual(db.prepared_attempt_count(), 5)
+            for attempt in attempts:
+                self.assertTrue((self.root / '_blackboard/staging' / attempt).exists())
+
+        with Store(self.root, create=True) as fresh:
+            recovered = fresh.recover()
+            self.assertEqual(set(recovered), set(attempts))
+            self.assertEqual(fresh.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(fresh.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'phase-b-{i}.pdf').is_file())
+                self.assertEqual(fresh.revision(key), {'cdn_path': f'https://cdn.example.com/b-{i}', 'checked_snapshot': 'snap'})
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
+    def test_batch_phase_c_commit_failure_recovers_all_prepared_resources(self):
+        self.capture()
+        real_write = resource_store.atomic_write_json
+
+        def fail_phase_c_commit(path, data):
+            if isinstance(data, dict) and any(
+                'success' in r and 'pending' not in r
+                for r in data.get('resources', {}).values()
+            ):
+                raise OSError('simulated Phase C commit failure')
+            real_write(path, data)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-c-{i}.pdf', save=False)
+                for i in range(4)
+            ]
+            db.flush()
+            attempts = []
+            with patch('blackboard.resource_store.atomic_write_json', side_effect=fail_phase_c_commit):
+                with self.assertRaisesRegex(OSError, 'simulated Phase C commit failure'):
+                    with db.batch(flush_every=4):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-c-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded'}
+                                attempts.append(acq.attempt)
+            # In-memory state rolled back to Phase A prepared state, staging dirs kept.
+            self.assertEqual(db.prepared_attempt_count(), 4)
+            for attempt in attempts:
+                self.assertTrue((self.root / '_blackboard/staging' / attempt).exists())
+
+        with Store(self.root, create=True) as fresh:
+            recovered = fresh.recover()
+            self.assertEqual(set(recovered), set(attempts))
+            self.assertEqual(fresh.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(fresh.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'phase-c-{i}.pdf').is_file())
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
 
 class ResourceDecisionOfflineTests(unittest.TestCase):
     setUp = CourseTests.setUp
