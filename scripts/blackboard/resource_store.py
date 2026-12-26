@@ -213,7 +213,7 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
                 _validate_zip_container(z, size, prefix=prefix)
         except ArchiveIntegrityError:
             raise
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
             raise ArchiveIntegrityError('Expected Office/ZIP container') from exc
     elif name.endswith('.epub'):
         try:
@@ -227,7 +227,7 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
                     raise ArchiveIntegrityError('Expected EPUB mimetype entry')
         except ArchiveIntegrityError:
             raise
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
             raise ArchiveIntegrityError('Expected EPUB container') from exc
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
@@ -238,7 +238,7 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
             raise ArchiveIntegrityError(f'JSON file exceeds size limit ({MAX_IN_MEMORY_TEXT_BYTES} bytes)')
         try:
             json.loads(path.read_text(encoding='utf-8'))  # Lists are valid caption documents.
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ArchiveIntegrityError('Invalid JSON document') from exc
     elif head.lstrip().lower().startswith((b'<!doctype html', b'<html')) and not name.endswith(('.html', '.htm')):
         raise ArchiveIntegrityError('Unexpected HTML response')
@@ -1008,7 +1008,7 @@ class Store:
                         body = dumps(json.loads(body)) + '\n'
                     else:
                         body = clean(body)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                     raise ArchiveIntegrityError(f'Invalid staged text/JSON file: {path.name}') from exc
                 path.write_text(body, encoding='utf-8')
                 if verified_evidence is not None:
