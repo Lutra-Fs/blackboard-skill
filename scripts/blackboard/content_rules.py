@@ -49,6 +49,9 @@ def safe_filename(name: str | None, href: str) -> str:
     return candidate or "blackboard-file"
 
 
+MAX_EMBEDDED_HTML_BYTES = 1024 * 1024
+
+
 def is_unsafe_html_attachment_name(name: str | None) -> bool:
     return bool(re.search(r"\bUNSAFE_HTML_\d+\.html$", normalize_inline(name), re.IGNORECASE))
 
@@ -75,9 +78,15 @@ def embedded_html_linked_download(path: Path, *, site_config: SiteConfig) -> tup
     the same policy that authorizes the follow-up download.
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.stat().st_size > MAX_EMBEDDED_HTML_BYTES:
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_EMBEDDED_HTML_BYTES + 1)
     except OSError:
         return None
+    if len(raw) > MAX_EMBEDDED_HTML_BYTES:
+        return None
+    text = raw.decode("utf-8", errors="replace")
     if not any(marker in text for marker in ("bb-embedded-html", "lt-ultra-iframe", "lt-ultra-aoc-embed")):
         return None
 

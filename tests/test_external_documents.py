@@ -107,6 +107,164 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("destination", result)
 
 
+def _zip_bytes(entries: list[tuple[str, bytes | str]], *, encrypted: bool = False) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in entries:
+            zf.writestr(name, payload)
+    raw = buf.getvalue()
+    if not encrypted:
+        return raw
+    data = bytearray(raw)
+    for sig, flag_offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        pos = 0
+        while True:
+            idx = data.find(sig, pos)
+            if idx < 0:
+                break
+            data[idx + flag_offset] |= 0x01
+            pos = idx + 4
+    return bytes(data)
+
+
+class DownloadValidationTests(unittest.TestCase):
+    def test_valid_pdf_docx_epub_download_without_subprocess_and_emit_verified_evidence(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from blackboard import resource_store, safe_fetch
+
+        valid_cases = [
+            (
+                "https://example.com/files/guide.pdf",
+                b"%PDF-1.4\nhello world\n%%EOF\n",
+                "application/pdf",
+            ),
+            (
+                "https://example.com/files/notes.docx",
+                _zip_bytes([("[Content_Types].xml", "<Types/>"), ("word/document.xml", "<w:document/>")]),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "https://example.com/files/book.epub",
+                _zip_bytes([("mimetype", b"application/epub+zip\n"), ("META-INF/container.xml", "<container/>")]),
+                "application/epub+zip",
+            ),
+        ]
+        for url, payload, expected_mime in valid_cases:
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
+                course_root = Path(tmpdir)
+                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
+                runner = MagicMock()
+                runner.run.side_effect = AssertionError("CommandRunner.run must not be called")
+
+                def fake_download(_self, _url, dest, *, headers=None):
+                    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                    Path(dest).write_bytes(payload)
+
+                with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
+                    result = ed.download_document(doc, runner=runner)
+
+                runner.run.assert_not_called()
+                self.assertEqual(result["status"], "downloaded")
+                self.assertEqual(result["mime"], expected_mime)
+                dest_path = Path(result["destination"])
+                self.assertTrue(dest_path.is_file())
+                verified = result.get(resource_store.VERIFIED_EVIDENCE_KEY)
+                self.assertIsInstance(verified, dict)
+                assert isinstance(verified, dict)
+                self.assertEqual(set(verified.keys()), {dest_path.resolve()})
+                stat_key, evidence = verified[dest_path.resolve()]
+                self.assertEqual(stat_key, resource_store.file_stat_key(dest_path))
+                self.assertEqual(evidence["sha256"], result["sha256"])
+                self.assertEqual(evidence["size"], len(payload))
+
+    def test_download_document_allows_omitting_runner(self) -> None:
+        from unittest.mock import patch
+        from blackboard import safe_fetch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            doc = ed.ExternalDoc(
+                "https://example.com/files/guide.pdf",
+                course_root=Path(tmpdir),
+                normalized_bucket="12_Week_02",
+            )
+
+            def fake_download(_self, _url, dest, *, headers=None):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"%PDF-1.4\nok\n%%EOF\n")
+
+            with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
+                result = ed.download_document(doc)
+            self.assertEqual(result["status"], "downloaded")
+
+    def test_rejects_html_login_wall_invalid_epub_and_unsupported_suffix(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from blackboard import safe_fetch
+
+        invalid_cases = [
+            ("https://example.com/login.pdf", b"<!DOCTYPE html><html><body>Sign in</body></html>"),
+            ("https://example.com/no-mimetype.epub", _zip_bytes([("META-INF/container.xml", "<container/>")])),
+            ("https://example.com/wrong-mimetype.epub", _zip_bytes([("mimetype", b"application/zip")])),
+            ("https://example.com/not-a-zip.epub", b"plain text pretending to be epub"),
+            (
+                "https://example.com/encrypted.docx",
+                _zip_bytes([("[Content_Types].xml", "<Types/>"), ("word/document.xml", "<w:document/>")], encrypted=True),
+            ),
+            (
+                "https://example.com/encrypted.epub",
+                _zip_bytes([("mimetype", b"application/epub+zip"), ("META-INF/container.xml", "<container/>")], encrypted=True),
+            ),
+            ("https://example.com/archive.txt", b"hello"),
+        ]
+        for url, payload in invalid_cases:
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
+                course_root = Path(tmpdir)
+                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
+                runner = MagicMock()
+                runner.run.side_effect = AssertionError("CommandRunner.run must not be called")
+
+                def fake_download(_self, _url, dest, *, headers=None):
+                    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                    Path(dest).write_bytes(payload)
+
+                with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
+                    result = ed.download_document(doc, runner=runner)
+
+                runner.run.assert_not_called()
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(list(course_root.rglob("*.part")), [])
+
+    def test_same_content_existing_skips_without_overwriting(self) -> None:
+        from unittest.mock import patch
+        from blackboard import safe_fetch
+
+        payload = b"%PDF-1.4\nexisting\n%%EOF\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            course_root = Path(tmpdir)
+            dest = course_root / "12_Week_02" / "guide.pdf"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+            orig_ino = dest.stat().st_ino
+            doc = ed.ExternalDoc(
+                "https://example.com/files/guide.pdf",
+                course_root=course_root,
+                normalized_bucket="12_Week_02",
+            )
+
+            def fake_download(_self, _url, target, *, headers=None):
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                Path(target).write_bytes(payload)
+
+            with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
+                result = ed.download_document(doc)
+
+            self.assertEqual(result["status"], "skipped")
+            self.assertEqual(result["reason"], "same-content-existing")
+            self.assertEqual(dest.stat().st_ino, orig_ino)
+
+
 class FetcherLifecycleTests(unittest.TestCase):
     PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
 
