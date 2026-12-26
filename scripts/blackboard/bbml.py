@@ -7,8 +7,8 @@ attachment download URLs live in ordinary ``<a href=".../bbcswebdav/...">``
 anchors. This module converts a BBML body string into the ``(body_text,
 attachments)`` pair that :class:`sync_models.Page` consumes.
 
-The parser is standard-library only (see SKILL.md: the runtime is stdlib-only)
-and mirrors the ``_EmbeddedHtmlDownloadParser`` pattern in ``content_rules.py``.
+The parser uses only the Python standard library and mirrors the
+``_EmbeddedHtmlDownloadParser`` pattern in ``content_rules.py``.
 """
 
 from __future__ import annotations
