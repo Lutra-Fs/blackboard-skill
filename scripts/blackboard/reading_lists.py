@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from . import resource_store
 from .archive_io import (
     atomic_write_json,
     safe_artifact_name,
@@ -57,13 +58,25 @@ def leganto_excel_export_url(list_url: str, *, site_config: SiteConfig) -> str |
     )
 
 
-def ris_entry_count(path: Path) -> int:
+def ris_entry_count(path: Path, *, max_bytes: int | None = None) -> int:
+    limit = resource_store.MAX_IN_MEMORY_TEXT_BYTES if max_bytes is None else max_bytes
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        if path.stat().st_size > limit:
+            return 0
+        starts = 0
+        ends = 0
+        total_chars = 0
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                total_chars += len(line)
+                if total_chars > limit:
+                    return 0
+                if line.startswith("TY  - "):
+                    starts += 1
+                elif line.startswith("ER  -") and line[5:].strip() == "":
+                    ends += 1
     except OSError:
         return 0
-    starts = len(re.findall(r"(?m)^TY  - ", text))
-    ends = len(re.findall(r"(?m)^ER  -\s*$", text))
     return starts if starts > 0 and starts == ends else 0
 
 

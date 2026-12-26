@@ -32,6 +32,7 @@ MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_COMPRESSION_RATIO = 100
 ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
 _ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+MAX_IN_MEMORY_TEXT_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory text/JSON reads
 
 
 def file_stat_key(path: Path) -> FileStatKey | None:
@@ -162,6 +163,32 @@ def _validate_zip_container(
                     )
 
 
+def _validate_ris_file(path: Path, size: int, *, max_bytes: int | None = None) -> None:
+    """Stream-validate RIS markers without loading the entire file into memory."""
+    limit = MAX_IN_MEMORY_TEXT_BYTES if max_bytes is None else max_bytes
+    if size > limit:
+        raise ArchiveIntegrityError(f'RIS file exceeds size limit ({limit} bytes)')
+    has_ty = False
+    has_er = False
+    total_chars = 0
+    try:
+        with path.open('r', encoding='utf-8-sig') as f:
+            for line in f:
+                total_chars += len(line)
+                if total_chars > limit:
+                    raise ArchiveIntegrityError(f'RIS file exceeds size limit ({limit} bytes)')
+                if not has_ty and line.startswith('TY  - '):
+                    has_ty = True
+                if not has_er and line.startswith('ER  -'):
+                    has_er = True
+                if has_ty and has_er:
+                    return
+    except UnicodeDecodeError as exc:
+        raise ArchiveIntegrityError('Invalid RIS records') from exc
+    if not (has_ty and has_er):
+        raise ArchiveIntegrityError('Invalid RIS records')
+
+
 def validate_file_signature(path: Path, expected_name: str | None = None) -> int:
     """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
     name = (expected_name or path.name).lower()
@@ -205,11 +232,14 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
     elif name.endswith('.ris'):
-        body = path.read_text(encoding='utf-8-sig')
-        if not re.search(r'^TY  - ', body, re.MULTILINE) or not re.search(r'^ER  -', body, re.MULTILINE):
-            raise ArchiveIntegrityError('Invalid RIS records')
+        _validate_ris_file(path, size)
     elif name.endswith('.json'):
-        json.loads(path.read_text())  # Lists are valid caption documents.
+        if size > MAX_IN_MEMORY_TEXT_BYTES:
+            raise ArchiveIntegrityError(f'JSON file exceeds size limit ({MAX_IN_MEMORY_TEXT_BYTES} bytes)')
+        try:
+            json.loads(path.read_text(encoding='utf-8'))  # Lists are valid caption documents.
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ArchiveIntegrityError('Invalid JSON document') from exc
     elif head.lstrip().lower().startswith((b'<!doctype html', b'<html')) and not name.endswith(('.html', '.htm')):
         raise ArchiveIntegrityError('Unexpected HTML response')
     return size
@@ -967,12 +997,19 @@ class Store:
             if not path.is_file() or path.name.endswith(('.part', '.tmp')) or path.name == 'manifest.json':
                 continue
             if path.suffix.lower() in ('.json', '.md', '.vtt', '.srt'):
-                body = path.read_text(encoding='utf-8')
-                body = body.replace(str(stage), str(self.root))
-                if path.suffix.lower() == '.json':
-                    body = dumps(json.loads(body)) + '\n'
-                else:
-                    body = clean(body)
+                if path.stat().st_size > MAX_IN_MEMORY_TEXT_BYTES:
+                    raise ArchiveIntegrityError(
+                        f'Staged text/JSON file exceeds size limit ({MAX_IN_MEMORY_TEXT_BYTES} bytes): {path.name}'
+                    )
+                try:
+                    body = path.read_text(encoding='utf-8')
+                    body = body.replace(str(stage), str(self.root))
+                    if path.suffix.lower() == '.json':
+                        body = dumps(json.loads(body)) + '\n'
+                    else:
+                        body = clean(body)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ArchiveIntegrityError(f'Invalid staged text/JSON file: {path.name}') from exc
                 path.write_text(body, encoding='utf-8')
                 if verified_evidence is not None:
                     verified_evidence.pop(path.resolve(), None)

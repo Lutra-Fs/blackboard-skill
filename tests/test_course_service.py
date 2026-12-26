@@ -1607,6 +1607,74 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             damaged['issues'],
         )
 
+    def test_validate_file_signature_rejects_oversized_and_malformed_json_and_ris(self):
+        json_path = self.root / 'captions.json'
+        json_path.write_text('[{"text": "hello"}]', encoding='utf-8')
+        self.assertEqual(
+            resource_store.validate_file_signature(json_path, 'captions.json'),
+            json_path.stat().st_size,
+        )
+
+        with patch.object(resource_store, 'MAX_IN_MEMORY_TEXT_BYTES', 8), self.assertRaises(ArchiveIntegrityError) as ctx:
+            resource_store.validate_file_signature(json_path, 'captions.json')
+        self.assertIn('size limit', str(ctx.exception).lower())
+
+        bad_json = self.root / 'broken.json'
+        bad_json.write_text('{not valid json', encoding='utf-8')
+        with self.assertRaises(ArchiveIntegrityError):
+            resource_store.validate_file_signature(bad_json, 'broken.json')
+
+        bad_utf8_json = self.root / 'bad_utf8.json'
+        bad_utf8_json.write_bytes(b'\xff\xfe{}')
+        with self.assertRaises(ArchiveIntegrityError):
+            resource_store.validate_file_signature(bad_utf8_json, 'bad_utf8.json')
+
+        bom_crlf_ris = self.root / 'reading.ris'
+        bom_crlf_ris.write_bytes(b'\xef\xbb\xbfTY  - BOOK\r\nTI  - Example\r\nER  - \r\n')
+        self.assertEqual(
+            resource_store.validate_file_signature(bom_crlf_ris, 'reading.ris'),
+            bom_crlf_ris.stat().st_size,
+        )
+
+        with patch.object(resource_store, 'MAX_IN_MEMORY_TEXT_BYTES', 8), self.assertRaises(ArchiveIntegrityError) as ctx:
+            resource_store.validate_file_signature(bom_crlf_ris, 'reading.ris')
+        self.assertIn('size limit', str(ctx.exception).lower())
+
+        bad_utf8_ris = self.root / 'bad_utf8.ris'
+        bad_utf8_ris.write_bytes(b'\xff\xfeTY  - BOOK\nER  -\n')
+        with self.assertRaises(ArchiveIntegrityError):
+            resource_store.validate_file_signature(bad_utf8_ris, 'bad_utf8.ris')
+
+    def test_acquisition_rejects_oversized_staged_text_and_json_files(self):
+        self.capture([page(attachments=False)])
+        with Store(self.root, create=True) as db:
+            for ext, payload in [
+                ('.json', '{"items": ["hello world"]}'),
+                ('.md', '# Heading\nSome markdown content\n'),
+                ('.vtt', 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n'),
+                ('.srt', '1\n00:00:00,000 --> 00:00:01,000\nHello\n'),
+            ]:
+                with self.subTest(ext=ext):
+                    key = db.asset('attachments', f'{URL}/oversized{ext}')
+                    with patch.object(resource_store, 'MAX_IN_MEMORY_TEXT_BYTES', 8):
+                        with db.acquisition(key, 'snap-1') as acq:
+                            (acq.stage / f'oversized{ext}').write_text(payload, encoding='utf-8')
+                            acq.result = {'status': 'downloaded'}
+                    self.assertEqual(acq.outcome['status'], 'failed')
+                    self.assertIn('size limit', acq.outcome['error'].lower())
+
+    def test_ris_entry_count_streams_bom_crlf_and_enforces_size_limit(self):
+        from blackboard import reading_lists
+
+        ris_path = self.root / 'list.ris'
+        ris_path.write_bytes(
+            b'\xef\xbb\xbfTY  - BOOK\r\nTI  - One\r\nER  -  \r\nTY  - JOUR\r\nTI  - Two\r\nER  -\r\n'
+        )
+        self.assertEqual(reading_lists.ris_entry_count(ris_path), 2)
+
+        with patch.object(resource_store, 'MAX_IN_MEMORY_TEXT_BYTES', 16):
+            self.assertEqual(reading_lists.ris_entry_count(ris_path), 0)
+
     def test_fetch_reuses_single_store_across_modes(self):
         from blackboard import panopto_transcripts as pan
         from blackboard.ultra_content import canonical_ultra_course_url
