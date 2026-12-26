@@ -9,11 +9,18 @@ from pathlib import Path
 from typing import Any
 
 from .archive_io import ArchiveIntegrityError
-from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError, attach_error_context
+from .cli_requests import (
+    CLI_PATH,
+    FetchRequest,
+    BrowserOptions,
+    KINDS,
+    LOCK_CONFLICT_EXIT_CODE,
+    LockBusyError,
+    UsageError,
+    attach_error_context,
+)
 from .redaction import clean, redact_urls_for_error
 
-LOCK_CONFLICT_EXIT_CODE = 75
-KINDS = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs')
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -26,14 +33,14 @@ Choose an operation for the task; inspection and change review are on demand.
 local    read archived pages/files when sufficient; archive inspection is offline
 acquire  capture (pages only), sync (pages + files), fetch (fill existing gaps)
 inspect  status (coverage + gaps), files (paged inventory), validate (integrity + coverage)
+request  get (raw read-only JSON path through the browser session cookie chain)
 change   diff (review facts), apply PLAN.json (reviewed decisions/file disposition)
 
 Complete against the requested scope: metadata publication is not file acquisition.
-Protected network requests use an externally authenticated browser session.
+Protected network requests use an externally authenticated ego-browser session.
 
 exit codes: 0 command complete | 1 failed/partial | 2 invalid input | 3 blocked integrity
             | 4 dependency/session action | {LOCK_CONFLICT_EXIT_CODE} writer-lock busy | 130 interrupted
-browser: BLACKBOARD_BROWSER_BACKEND or --browser-backend selects the authenticated backend
 """
 
 
@@ -79,9 +86,7 @@ def build_parser():
                              help='Preview the capture phase only; the fetch phase is not previewed')
         if name in ('capture','sync','fetch'):
             sub.add_argument('--browser-session',
-                             help='Browser session (task-space) name; course commands derive it from the course ID')
-            sub.add_argument('--browser-backend',
-                             help='Pin the browser backend: ego, browser-use, kimi, auto, or a comma-separated priority list')
+                             help='ego-browser task-space name; course commands derive it from the course ID')
         if name in ('sync','fetch'):
             sub.add_argument('--kind', choices=KINDS, action='append', help='Restrict resource kinds; repeatable; default is all')
             sub.add_argument('--asset', action='append', help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
@@ -120,10 +125,12 @@ EXIT_BY_OUTCOME = {'complete': 0, 'partial': 1, 'blocked': 3, 'needs-action': 4,
 
 def execute(args) -> tuple[dict[str, Any], int]:
     command = args.command
-    requested_backend = getattr(args, 'browser_backend', None)
-    if requested_backend:
-        from .browser_backend import effective_backend_chain
-        effective_backend_chain(requested_backend)
+    if getattr(args, 'youtube_cookies_browser', None) is not None:
+        from .youtube_transcripts import validate_cookies_browser
+        try:
+            args.youtube_cookies_browser = validate_cookies_browser(args.youtube_cookies_browser)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
     origin = getattr(args, 'site', None)
     try:
         if origin:
@@ -196,8 +203,7 @@ def execute(args) -> tuple[dict[str, Any], int]:
         # authentication.  A decided-only fetch therefore does not open the
         # browser at all, including in a live (non-dry-run) invocation.
         site = service.resolve_site(args.site, tree_context, course=course)
-        options = BrowserOptions(browser_session=args.browser_session,
-                                 browser_backend=args.browser_backend)
+        options = BrowserOptions(browser_session=args.browser_session)
         session = None if command == 'fetch' else service.Session(service.resolve_course(course, site), options, site_config=site)
         try:
             if command in ('capture','sync'):
@@ -209,8 +215,7 @@ def execute(args) -> tuple[dict[str, Any], int]:
                                          url=args.url, out=args.out,
                                          refresh=args.refresh, dry_run=args.dry_run,
                                          youtube_cookies_browser=args.youtube_cookies_browser,
-                                         browser_session=args.browser_session,
-                                         browser_backend=args.browser_backend)
+                                         browser_session=args.browser_session)
             try:
                 result = service.fetch(
                     root,
@@ -254,7 +259,7 @@ def recovery_invocation(args, recovery_command=None):
     if getattr(args, 'site', None) and not getattr(args, 'site_config', None):
         site = args.site.origin if hasattr(args.site, 'origin') else args.site
         argv.extend(['--site', site])
-    for name in ('root', 'site_config', 'browser_session', 'browser_backend'):
+    for name in ('root', 'site_config', 'browser_session'):
         value = getattr(args, name, None)
         if value is not None:
             if name in ('root', 'site_config'):
@@ -300,19 +305,23 @@ def main(argv=None):
         solution = getattr(exc, 'solution', None) or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
         data, code, errors = getattr(exc, 'data', {}), 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
     except Exception as exc:
+        # Both live in ``browser_backend`` (stdlib-only, but kept out of this
+        # module's import-time graph by test_cli_import_stays_lazy); either one
+        # can only be in flight once that module has already been loaded.
+        from .browser_backend import BrowserUnavailable, SessionRequired
         exc_type_name = type(exc).__name__
-        if exc_type_name == 'LockBusyError': code = LOCK_CONFLICT_EXIT_CODE
+        if isinstance(exc, LockBusyError): code = LOCK_CONFLICT_EXIT_CODE
         elif isinstance(exc, ArchiveIntegrityError): code = 3
         elif isinstance(exc, (UsageError, argparse.ArgumentError)): code = 2
-        elif exc_type_name == 'BrowserUnavailable': code = 4
-        elif exc_type_name == 'SessionRequired': code = 4 if getattr(exc, 'retryable', False) else 1
+        elif isinstance(exc, BrowserUnavailable): code = 4
+        elif isinstance(exc, SessionRequired): code = 4 if getattr(exc, 'retryable', False) else 1
         else: code = 1
         data = {'readiness': 'damaged', 'ready': False} if isinstance(exc, ArchiveIntegrityError) and command in ('status','validate') else {}
         data = getattr(exc, 'data', data)
         errors = [{'code': getattr(exc, 'code', exc_type_name), 'message': redact_urls_for_error(str(exc))}]
         if getattr(exc, 'solution', None):
             errors[0]['solution'] = exc.solution
-        if exc_type_name == 'SessionRequired' and args is not None:
+        if isinstance(exc, SessionRequired) and args is not None:
             errors[0]['solution'] = getattr(exc, 'solution', None) or auth_solution(args)
     payload = clean({'schema_version': 2, 'command': command, 'ok': code == 0,
                      'status': 'complete' if code == 0 else {3:'blocked',4:'needs-action',LOCK_CONFLICT_EXIT_CODE:'locked',130:'interrupted'}.get(code,'failed'),

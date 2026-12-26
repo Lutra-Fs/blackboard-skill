@@ -15,14 +15,12 @@ from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
-from .redaction import redact_urls_for_error
+from .redaction import clean, redact_urls_for_error, stable_url
 from .resource_store import (
     Acquisition,
     Store,
     asset_id,
-    clean,
     run_in_stage,
-    stable_url,
     validate_file_signature,
     _acquisition_errors,
     _needs_action,
@@ -94,9 +92,6 @@ def resolve_course(value, site_config: SiteConfig):
         raise UsageError(str(exc)) from exc
 
 
-KINDS = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs')
-
-
 def _site_origin_mismatch(tree, site) -> bool:
     """True when a published tree's origin disagrees with the effective site."""
     origin = str(tree.get('site_origin') or '')
@@ -114,11 +109,9 @@ class Session:
         self.site = site_config
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
-        self.browser = _lazy('BrowserSession')(session=options.browser_session or default_session,
-                                               backend=options.browser_backend)
+        self.browser = _lazy('BrowserSession')(session=options.browser_session or default_session)
         # Same-browser invariant by construction: the store reads cookies
-        # through the very session object that navigates, so there is no
-        # backend parameter to keep in sync.
+        # through the very session object that navigates.
         self.cookies = _lazy('CookieStore')(self.browser, domains=self.site.cookie_origins())
         self.fetcher = _lazy('HttpFetcher')(cookie_store=self.cookies, auth_origin=self.site.origin,
                                             site_config=self.site)
@@ -393,10 +386,8 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     if not str(path).startswith('/'):
         path = '/' + str(path)
     url = site.origin.rstrip('/') + path
-    # One short-lived resolved session per call: cookies come from the same
-    # chain BrowserSession resolves (pinned/env-aware, never re-implemented
-    # here). This command cleans up its own task group afterward; cookies
-    # remain in the browser profile.
+    # One short-lived session per call. This command cleans up its own task
+    # group afterward; cookies remain in the browser profile.
     browser = _lazy('BrowserSession')(session='blackboard-request')
     fetcher = None
     try:
@@ -912,8 +903,7 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
             nonlocal session, owns_session
             if session is None:
                 session = Session(resolve_course(tree['course_id'], site),
-                                  BrowserOptions(browser_session=request.browser_session,
-                                                 browser_backend=request.browser_backend), site_config=site)
+                                  BrowserOptions(browser_session=request.browser_session), site_config=site)
                 owns_session = True
             return session
 

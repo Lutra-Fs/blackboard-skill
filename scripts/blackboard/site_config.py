@@ -60,11 +60,8 @@ class SiteConfig:
 
     def __post_init__(self) -> None:
         origin = _normalise_origin(self.origin)
-        if self.auth_mode not in {"browser-session", "wsu"}:
+        if self.auth_mode != "browser-session":
             raise ValueError("auth_mode must be 'browser-session'")
-        # Older archives used this label for the same cookie transport.
-        if self.auth_mode == "wsu":
-            object.__setattr__(self, "auth_mode", "browser-session")
         if not isinstance(self.ultra_supported, bool):
             raise ValueError("ultra_supported must be boolean")
         if not isinstance(self.trusted_hosts, (tuple, list)) or not isinstance(self.trusted_host_suffixes, (tuple, list)):

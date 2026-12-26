@@ -173,8 +173,6 @@ class BrowserLeaseTests(unittest.TestCase):
     def test_borrowed_session_is_not_closed(self) -> None:
         # A non-owning (borrowed) session must not send a close command for
         # the underlying tab when close() is called.
-        with mock.patch.object(browser_backend._KimiImpl, "close", side_effect=AssertionError("borrowed tab must not be closed")):
-            session = browser_backend.BrowserSession(
-                session="fixture", backend="kimi", borrowed=True
-            )
+        with mock.patch.object(browser_backend._EgoImpl, "close", side_effect=AssertionError("borrowed tab must not be closed")):
+            session = browser_backend.BrowserSession(session="fixture", borrowed=True)
             session.close()  # must not raise or close the tab
