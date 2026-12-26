@@ -182,6 +182,27 @@ class FetchJsonTests(unittest.TestCase):
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertIn("non-JSON", str(ctx.exception))
 
+    def test_fetch_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
+        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+        cases = [
+            ("identity", nested, {"Content-Type": "application/json"}),
+            ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
+        ]
+        for label, body, headers in cases:
+            with self.subTest(encoding=label):
+                resp = _FakeResponse(
+                    body=body,
+                    status=200,
+                    url="https://learn.example.edu/api",
+                    headers=headers,
+                )
+                fetcher = _fetcher_with_response(resp)
+                with self.assertRaises(FetchError) as ctx:
+                    fetcher.fetch_json("https://learn.example.edu/api")
+                self.assertEqual(ctx.exception.http_status, 200)
+                self.assertIn("nesting depth", str(ctx.exception))
+                self.assertNotIn("non-JSON response", str(ctx.exception))
+
     def test_fetch_json_raises_on_http_error_with_status(self) -> None:
         from urllib.error import HTTPError
         fetcher = HttpFetcher()
@@ -848,6 +869,99 @@ class PostFormJsonTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(seen_headers, ["gzip", "gzip"])
             self.assertEqual(sum(len(v) for v in fetcher._pool._idle.values()), 1)
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_post_form_json_raises_fetch_error_on_deeply_nested_json_without_auth_retry(self) -> None:
+        from blackboard.panopto_transcripts import _is_auth_fetch_error
+
+        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+        cases = [
+            ("identity", nested, {"Content-Type": "application/json"}),
+            ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
+        ]
+        for label, body, headers in cases:
+            with self.subTest(encoding=label):
+                resp = _FakeResponse(
+                    body=body,
+                    status=200,
+                    url=endpoint,
+                    headers=headers,
+                )
+                fetcher = _fetcher_with_response(resp)
+                with self.assertRaises(FetchError) as ctx:
+                    fetcher.post_form_json(
+                        endpoint,
+                        "deliveryId=test",
+                        url_policy=lambda u: True,
+                    )
+                self.assertEqual(ctx.exception.http_status, 200)
+                self.assertIn("nesting depth", str(ctx.exception))
+                self.assertFalse(_is_auth_fetch_error(ctx.exception))
+
+    def test_deeply_nested_json_loopback_and_store_acquisition_isolation(self) -> None:
+        import http.server
+        import threading
+        from blackboard.resource_store import Store
+
+        nested = ("[" * 10000 + "]" * 10000).encode("ascii")
+
+        class _NestedHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _send_nested(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(nested)))
+                self.end_headers()
+                self.wfile.write(nested)
+
+            def do_GET(self) -> None:
+                self._send_nested()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    _ = self.rfile.read(length)
+                self._send_nested()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NestedHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{port}"
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            courses_url = f"{origin}/learn/api/public/v1/courses"
+            delivery_url = f"{origin}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+            allow_origin = lambda u: u.startswith(origin)
+
+            with self.assertRaises(FetchError) as get_ctx:
+                fetcher.fetch_json(courses_url, url_policy=allow_origin)
+            self.assertEqual(get_ctx.exception.http_status, 200)
+            self.assertIn("nesting depth", str(get_ctx.exception))
+
+            with self.assertRaises(FetchError) as post_ctx:
+                fetcher.post_form_json(delivery_url, "deliveryId=test", url_policy=allow_origin)
+            self.assertEqual(post_ctx.exception.http_status, 200)
+            self.assertIn("nesting depth", str(post_ctx.exception))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                with Store(Path(tmp), create=True) as db:
+                    key = db.asset("panopto", delivery_url)
+                    with db.acquisition(key, "snapshot") as acq:
+                        fetcher.post_form_json(delivery_url, "deliveryId=test", url_policy=allow_origin)
+                    self.assertIsNotNone(acq.outcome)
+                    assert acq.outcome is not None
+                    self.assertEqual(acq.outcome["status"], "failed")
+                    self.assertIn("nesting depth", acq.outcome["error"])
+                    self.assertEqual(db.attempts()[0]["status"], "failed")
         finally:
             fetcher.close()
             server.shutdown()

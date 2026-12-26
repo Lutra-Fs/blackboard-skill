@@ -672,6 +672,8 @@ class HttpFetcher:
             response.close()
         try:
             return json.loads(body)
+        except RecursionError as exc:
+            raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FetchError(f"non-JSON response: {exc}", http_status=http_status) from exc
 
