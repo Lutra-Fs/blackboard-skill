@@ -1,5 +1,6 @@
 """Capture/publish and materialize are separate, idempotent operations."""
 from __future__ import annotations
+import contextlib
 import os
 import shlex
 import sys
@@ -451,15 +452,16 @@ def _decided_only_result(snapshot, request, results, *, recovered=None, pending_
     return payload
 
 
-def _offline_fetch_plan(root, state, tree, site, expected_identity):
+def _offline_fetch_plan(root, state, tree, site, expected_identity, *, db: Store | None = None, pages=None):
     """Verified pages plus the pre-recovery offline inventory.
 
     Read before any recovery, discovery or session activity: this is what
     makes a decided-only request a genuinely offline skip.
     """
-    pages = verify_snapshot(state, tree, verify_page_files=False)
+    if pages is None:
+        pages = verify_snapshot(state, tree, verify_page_files=False)
     snapshot = tree.get('generation_id') or 'legacy'
-    with Store(root) as planning_db:
+    with (contextlib.nullcontext(db) if db is not None else Store(root)) as planning_db:
         _verify_state_identity(planning_db, expected_identity)
         resources = providers.plan_resources(root, state, tree, pages, site)
         planned = providers.plan_catalog(root, state, tree, pages, site, resources=resources)
@@ -663,108 +665,114 @@ def _dry_run_result(snapshot, pending_ids, kinds, discovery_skips, decided_work,
             'dynamic_discovery_pending': providers.PANOPTO.kind in kinds and not discovery_skips}
 
 
-def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | None = None):
+def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | None = None,
+          archive: ArchiveState | None = None, db: Store | None = None):
     root = root.resolve()
-    state = ArchiveState(root)
+    state = archive if archive is not None else ArchiveState(root)
     tree = state.existing_tree
     site = resolve_site(site_config, tree)
     if _site_origin_mismatch(tree, site):
         raise ArchiveIntegrityError('Site origin does not match existing archive')
     expected_identity = {'origin': site.origin, 'course_id': str(tree.get('course_id') or '')}
-    # Check the mutable state identity before recovery or any provider/session
-    # work. A mismatched archive must never be allowed to settle pending files.
-    pages, snapshot, resources, planned, catalog, decided, pending_ids = _offline_fetch_plan(root, state, tree, site, expected_identity)
-    def finish(result):
-        inventory = _coverage(root, tree, pages, planned)
-        if request.dry_run and inventory['pending_file_cleanup']:
-            result.update(complete=False, outcome='blocked')
-        return {**result, 'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded']}
-    selected_ids = list(dict.fromkeys(request.assets or []))
-    unknown_selected = [key for key in selected_ids if key not in catalog]
-    if unknown_selected:
-        raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(unknown_selected))
-    def decided_row(key):
-        return _decided_row(catalog, decided, key)
-    # A decided-only request is answered before recovery or any session work;
-    # with unrelated pending attempts it is deferred until after recovery.
-    explicit_key = asset_id('attachments', request.url) if request.url else None
-    decided_only = ([explicit_key] if explicit_key in decided else
-                    selected_ids if selected_ids and all(key in decided for key in selected_ids) else [])
-    if decided_only and not pending_ids and not Store(root).cleanup_pending():
-        return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only]))
-    owns_session = False
+    # Verify the published course tree before opening mutable state so missing
+    # or corrupt course-tree errors keep precedence over missing-state errors.
+    pages = verify_snapshot(state, tree, verify_page_files=False)
+    store_ctx = (contextlib.nullcontext(db) if db is not None
+                 else Store(root, create=False, writable=not request.dry_run))
+    with store_ctx as store:
+        # Check the mutable state identity before recovery or any provider/session
+        # work. A mismatched archive must never be allowed to settle pending files.
+        pages, snapshot, resources, planned, catalog, decided, pending_ids = _offline_fetch_plan(
+            root, state, tree, site, expected_identity, db=store, pages=pages)
+        def finish(result):
+            inventory = _coverage(root, tree, pages, planned, db=store)
+            if request.dry_run and inventory['pending_file_cleanup']:
+                result.update(complete=False, outcome='blocked')
+            return {**result, 'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded']}
+        selected_ids = list(dict.fromkeys(request.assets or []))
+        unknown_selected = [key for key in selected_ids if key not in catalog]
+        if unknown_selected:
+            raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(unknown_selected))
+        def decided_row(key):
+            return _decided_row(catalog, decided, key)
+        # A decided-only request is answered before recovery or any session work;
+        # with unrelated pending attempts it is deferred until after recovery.
+        explicit_key = asset_id('attachments', request.url) if request.url else None
+        decided_only = ([explicit_key] if explicit_key in decided else
+                        selected_ids if selected_ids and all(key in decided for key in selected_ids) else [])
+        if decided_only and not pending_ids and not store.cleanup_pending():
+            return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only]))
+        owns_session = False
 
-    def session_for():
-        """Construct browser/cookie transports only when a provider needs them."""
-        nonlocal session, owns_session
-        if session is None:
-            session = Session(resolve_course(tree['course_id'], site),
-                              BrowserOptions(browser_session=request.browser_session,
-                                             browser_backend=request.browser_backend), site_config=site)
-            owns_session = True
-        return session
+        def session_for():
+            """Construct browser/cookie transports only when a provider needs them."""
+            nonlocal session, owns_session
+            if session is None:
+                session = Session(resolve_course(tree['course_id'], site),
+                                  BrowserOptions(browser_session=request.browser_session,
+                                                 browser_backend=request.browser_backend), site_config=site)
+                owns_session = True
+            return session
 
-    ctx = providers.FetchContext(root=root, tree=tree, site=site, request=request,
-                                 snapshot=snapshot, pages=pages, session_factory=session_for)
-    registry = providers.REGISTRY
-    recovered = []
-    if not request.dry_run:
-        with Store(root, create=True) as recovery_db:
-            recovered = recovery_db.recover()
-        # ``recover`` settles every pending resource before any provider work.
-        pending_ids = []
-    if decided_only:
-        return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only],
-                                          recovered=recovered, pending_ids=pending_ids))
-    try:
-        kinds = providers.requested_kinds(request)
-        planned_resources = [item for item in resources if item['kind'] in kinds]
-        static_resources = [item for item in planned_resources if registry[item['kind']].configured(ctx)]
-        work: list[tuple[str, str, dict[str, Any], Callable[[Path], dict[str, Any]]]] = []
-        evidenced_kinds = {providers.resource_kind(item['asset_id']) for item in planned}
-        discovery_skips = [provider.unconfigured_notice(ctx) for kind, provider in registry.items()
-                           if kind in kinds and not provider.configured(ctx)
-                           and (kind in (request.kinds or ()) or kind in evidenced_kinds)]
-        for row in discovery_skips:
-            if row['asset_id'] in decided:
-                row.update(status=decided[row['asset_id']]['decision'], reason=decided[row['asset_id']]['reason'])
-        discovery_failures = []
-        if request.url:
-            work.extend(_explicit_attachment_work(request, session_for, site))
-        else:
-            if providers.PANOPTO.kind in kinds and providers.PANOPTO.configured(ctx):
-                recordings, discovery = providers.PANOPTO.expand(
-                    ctx, [item for item in static_resources if item['kind'] == providers.PANOPTO.kind],
-                    catalog=catalog, decisions=decided)
-                static_resources = [item for item in static_resources if item['kind'] != providers.PANOPTO.kind] + recordings
-                discovery_failures = [row for row in discovery if row['status'] == 'failed']
-                discovery_skips.extend(row for row in discovery if row['status'] != 'failed')
-        if any(row.get('needs_action') for row in discovery_failures):
-            # Discovery may not have enumerated selected dynamic assets yet.
-            work, decided_work = [], []
-        else:
-            if not request.url:
-                work.extend((item['kind'], item['url'], item['metadata'], registry[item['kind']].build(ctx, item))
-                            for item in static_resources)
-            answered_ids = [row['asset_id'] for row in discovery_skips + discovery_failures]
-            work, decided_work = _partition_selected(work, selected_ids, decided, decided_row, answered_ids)
-        if request.dry_run:
-            result = _dry_run_result(snapshot, pending_ids, kinds, discovery_skips, decided_work, work)
-            return finish(result)
-        with Store(root, create=True) as db:
-            run = db.run('fetch', {'snapshot': snapshot}, status='running')
-            results, failed, outcome = _materialize_work(db, ctx, work,
+        ctx = providers.FetchContext(root=root, tree=tree, site=site, request=request,
+                                     snapshot=snapshot, pages=pages, session_factory=session_for)
+        registry = providers.REGISTRY
+        recovered = []
+        if not request.dry_run:
+            recovered = store.recover()
+            # ``recover`` settles every pending resource before any provider work.
+            pending_ids = []
+        if decided_only:
+            return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only],
+                                              recovered=recovered, pending_ids=pending_ids))
+        try:
+            kinds = providers.requested_kinds(request)
+            planned_resources = [item for item in resources if item['kind'] in kinds]
+            static_resources = [item for item in planned_resources if registry[item['kind']].configured(ctx)]
+            work: list[tuple[str, str, dict[str, Any], Callable[[Path], dict[str, Any]]]] = []
+            evidenced_kinds = {providers.resource_kind(item['asset_id']) for item in planned}
+            discovery_skips = [provider.unconfigured_notice(ctx) for kind, provider in registry.items()
+                               if kind in kinds and not provider.configured(ctx)
+                               and (kind in (request.kinds or ()) or kind in evidenced_kinds)]
+            for row in discovery_skips:
+                if row['asset_id'] in decided:
+                    row.update(status=decided[row['asset_id']]['decision'], reason=decided[row['asset_id']]['reason'])
+            discovery_failures = []
+            if request.url:
+                work.extend(_explicit_attachment_work(request, session_for, site))
+            else:
+                if providers.PANOPTO.kind in kinds and providers.PANOPTO.configured(ctx):
+                    recordings, discovery = providers.PANOPTO.expand(
+                        ctx, [item for item in static_resources if item['kind'] == providers.PANOPTO.kind],
+                        catalog=catalog, decisions=decided, db=store)
+                    static_resources = [item for item in static_resources if item['kind'] != providers.PANOPTO.kind] + recordings
+                    discovery_failures = [row for row in discovery if row['status'] == 'failed']
+                    discovery_skips.extend(row for row in discovery if row['status'] != 'failed')
+            if any(row.get('needs_action') for row in discovery_failures):
+                # Discovery may not have enumerated selected dynamic assets yet.
+                work, decided_work = [], []
+            else:
+                if not request.url:
+                    work.extend((item['kind'], item['url'], item['metadata'], registry[item['kind']].build(ctx, item))
+                                for item in static_resources)
+                answered_ids = [row['asset_id'] for row in discovery_skips + discovery_failures]
+                work, decided_work = _partition_selected(work, selected_ids, decided, decided_row, answered_ids)
+            if request.dry_run:
+                result = _dry_run_result(snapshot, pending_ids, kinds, discovery_skips, decided_work, work)
+                return finish(result)
+            run = store.run('fetch', {'snapshot': snapshot}, status='running')
+            results, failed, outcome = _materialize_work(store, ctx, work,
                                                          discovery_skips + decided_work + discovery_failures)
             result = {'snapshot': snapshot, 'results': results, 'recovered': recovered,
                       'complete': not failed, 'outcome': outcome}
-            db.run('fetch', result, run_id=run, status='failed' if failed else 'complete')
+            store.run('fetch', result, run_id=run, status='failed' if failed else 'complete')
             return finish(result)
-    finally:
-        try:
-            ctx.close()
         finally:
-            if owns_session and session is not None:
-                session.close()
+            try:
+                ctx.close()
+            finally:
+                if owns_session and session is not None:
+                    session.close()
 
 
 def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False):
