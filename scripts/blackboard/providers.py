@@ -10,11 +10,12 @@ one-off override in ``fetch`` and deliberately not a provider.
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
@@ -39,6 +40,9 @@ from .sync_models import Page
 from .ultra_content import canonical_ultra_course_url
 from .url_policy import is_safe_public_https_url, is_trusted_attachment_source_url
 from . import youtube_transcripts as yt
+
+if TYPE_CHECKING:
+    from .safe_fetch import HttpFetcher
 
 class StaticResource(TypedDict):
     """One offline resource description plus its archived source object.
@@ -78,6 +82,19 @@ class FetchContext:
     panopto_prefetched: dict[str, tuple[str, Any]] = field(default_factory=dict)
     panopto_bootstrapped: bool = False
     reading_list_resolved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    external_fetcher: HttpFetcher | None = None
+
+    def get_external_fetcher(self) -> HttpFetcher:
+        if self.external_fetcher is None:
+            from .safe_fetch import HttpFetcher
+            self.external_fetcher = HttpFetcher()
+        return self.external_fetcher
+
+    def close(self) -> None:
+        fetcher = self.external_fetcher
+        self.external_fetcher = None
+        if fetcher is not None:
+            fetcher.close()
 
 
 def _record(kind: str, url: str, source: Any, metadata: dict[str, Any] | None = None) -> StaticResource:
@@ -211,7 +228,11 @@ class ExternalDocsProvider(Provider):
     def build(self, ctx, resource):
         doc = resource['source']
         def download(stage):
-            return ext.download_document(replace(doc, course_root=stage), runner=ctx.runner)
+            return ext.download_document(
+                replace(doc, course_root=stage),
+                runner=ctx.runner,
+                fetcher=ctx.get_external_fetcher(),
+            )
         return download
 
 
@@ -276,7 +297,7 @@ class PanoptoProvider(Provider):
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-panopto-origin'}
 
-    def expand(self, ctx, seeds, *, catalog, decisions):
+    def expand(self, ctx, seeds, *, catalog, decisions, db: Store | None = None):
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
         Planned links seed the recording set; a cached discovery run reuses
@@ -304,7 +325,7 @@ class PanoptoProvider(Provider):
                             'status': discovery_decision['decision'], 'reason': discovery_decision['reason']})
             need_discovery = False
         if not ctx.request.dry_run and need_discovery:
-            with Store(ctx.root, create=True) as discovery_db:
+            with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as discovery_db:
                 discovery_key = discovery_db.asset('panopto-discovery', discovery_url)
                 cached = None if ctx.request.refresh else discovery_db.reusable(discovery_key, ctx.snapshot)
                 if cached:
@@ -335,7 +356,7 @@ class PanoptoProvider(Provider):
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
             if not ctx.request.dry_run:
                 # Discovery-only retries must still expose unacquired recordings.
-                with Store(ctx.root, create=True) as inventory_db:
+                with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as inventory_db:
                     for url in links:
                         inventory_db.asset('panopto', url)
             results.append({'asset_id': discovery_key, 'kind': 'panopto-discovery',
@@ -380,18 +401,37 @@ class PanoptoProvider(Provider):
     def build(self, ctx, resource):
         link = resource['source']
         key = resource['asset_id']
-        def recording(stage):
-            prefetched = ctx.panopto_prefetched.pop(key, None)
-            if prefetched is not None:
-                tag, payload = prefetched
-                if tag == 'err':
-                    raise payload
-                data = payload
-            else:
-                data = self.fetch_with_bootstrap(ctx, link)
-            return pan.save_transcripts(replace(link, course_root=stage), data, site_config=ctx.site)
-        recording._panopto_link = link
-        return recording
+        return _PanoptoRecordingFetcher(
+            provider=self,
+            ctx=ctx,
+            key=key,
+            _panopto_link=link,
+        )
+
+
+@dataclass(frozen=True)
+class _PanoptoRecordingFetcher:
+    """Typed callable returned by :meth:`PanoptoProvider.build` with prefetch metadata."""
+
+    provider: PanoptoProvider
+    ctx: FetchContext
+    key: str
+    _panopto_link: pan.PanoptoLink
+
+    def __call__(self, stage: Path) -> dict[str, Any]:
+        prefetched = self.ctx.panopto_prefetched.pop(self.key, None)
+        if prefetched is not None:
+            tag, payload = prefetched
+            if tag == 'err':
+                raise payload
+            data = payload
+        else:
+            data = self.provider.fetch_with_bootstrap(self.ctx, self._panopto_link)
+        return pan.save_transcripts(
+            replace(self._panopto_link, course_root=stage),
+            data,
+            site_config=self.ctx.site,
+        )
 
 
 # Registry order is execution order: it fixes the order planned resources are

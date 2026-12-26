@@ -68,7 +68,7 @@ Use Conventional Commits for commit messages.
 ## Write readable documents
 
 Use [ASD-STE100 Issue 9](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf) for technical English.
-Use approved dictionary meanings and consistent [project terms](SPEC.md#terms).
+Use approved dictionary meanings and consistent [contract terms](SPEC.md#terms).
 Use exact identifiers for commands, options, paths, and JSON keys.
 Use short sentences and active instructions.
 Keep procedural sentences within 20 words and descriptive sentences within 25 words.
@@ -76,11 +76,12 @@ Put one instruction in each sentence.
 Put a condition before its action.
 Keep each paragraph on one topic.
 
-Keep shared definitions in SPEC and operation steps in SKILL.
+Keep contract definitions in `SPEC.md` and operational rules and terms in `SKILL.md` and `references/*.md`.
 Put branch-specific detail in the relevant reference.
 Give each reference a link and the condition that makes it useful.
-Before submission, make sure that each command example works.
-Make sure that each local document link points to the correct content.
+The offline suite validates local links and CLI examples in [tests/test_doc_integrity.py](tests/test_doc_integrity.py).
+Before submission, verify that each link points to the correct content.
+Test non-`blackboard_cli.py` shell commands manually because the automated check only parses `blackboard_cli.py` examples.
 
 ## Protect private information
 

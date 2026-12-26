@@ -86,7 +86,7 @@ Use each command's `--help` to read its options.
 | Task | Document |
 |---|---|
 | Choose an operation and examine completion | [Agent workflow](SKILL.md) |
-| Interpret terms, results, and exit codes | [Acquisition contract](SPEC.md) |
+| Interpret contract terms and the result envelope | [Acquisition contract](SPEC.md) |
 | Restore browser access | [Authentication](references/authentication.md) |
 | Continue interrupted work or examine caption gaps | [Archive recovery](references/archive-state.md) |
 | Review resource decisions or remove an old file | [Change plans](references/change-plan.md) |
