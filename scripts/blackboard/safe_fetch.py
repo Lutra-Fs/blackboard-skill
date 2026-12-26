@@ -546,9 +546,9 @@ class HttpFetcher:
                     if decompressor is not None and decompressor.eof:
                         tail = decompressor.flush()
                         if tail:
-                            if len(tail) > self.max_bytes - written:
+                            if len(tail) > limit - written:
                                 raise FetchError(
-                                    f"decoded response exceeds max bytes ({self.max_bytes})"
+                                    f"decoded response exceeds max bytes ({limit})"
                                 )
                             handle.write(tail)
                             written += len(tail)

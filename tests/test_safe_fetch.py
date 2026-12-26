@@ -228,6 +228,62 @@ class EncodedDownloadTests(unittest.TestCase):
             self.assertFalse(dest.exists())
             self.assertFalse(tmp_file.exists())
 
+    def test_download_gzip_flush_enforces_per_call_max_bytes_limit(self) -> None:
+        from unittest.mock import patch
+
+        class _TailFlushDecompressor:
+            def __init__(self, decoded: bytes, tail: bytes) -> None:
+                self._decoded = decoded
+                self._tail = tail
+                self.eof = False
+                self.unconsumed_tail = b""
+
+            def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+                self.eof = True
+                return self._decoded
+
+            def flush(self) -> bytes:
+                return self._tail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Flush tail pushes total decoded bytes past per-call max_bytes (100) while staying under self.max_bytes (1024).
+            dest = Path(tmp) / "flush-over.bin"
+            tmp_file = dest.with_name(f".{dest.name}.tmp")
+            resp = _FakeResponse(
+                body=b"compressed",
+                status=200,
+                url="https://cdn.example.com/flush-over.bin",
+                headers={"Content-Encoding": "gzip"},
+            )
+            fetcher = HttpFetcher(max_bytes=1024)
+            fetcher._opener = MagicMock()
+            fetcher._opener.open.return_value = resp
+            with patch(
+                "blackboard.safe_fetch.zlib.decompressobj",
+                return_value=_TailFlushDecompressor(b"a" * 80, b"b" * 21),
+            ):
+                with self.assertRaises(FetchError) as ctx:
+                    fetcher.download("https://example.com/flush-over.bin", dest, max_bytes=100)
+            self.assertEqual(str(ctx.exception), "decoded response exceeds max bytes (100)")
+            self.assertFalse(dest.exists())
+            self.assertFalse(tmp_file.exists())
+
+            # Flush tail landing exactly on the per-call max_bytes boundary succeeds.
+            dest_ok = Path(tmp) / "flush-exact.bin"
+            resp_ok = _FakeResponse(
+                body=b"compressed",
+                status=200,
+                url="https://cdn.example.com/flush-exact.bin",
+                headers={"Content-Encoding": "gzip"},
+            )
+            fetcher._opener.open.return_value = resp_ok
+            with patch(
+                "blackboard.safe_fetch.zlib.decompressobj",
+                return_value=_TailFlushDecompressor(b"a" * 80, b"b" * 20),
+            ):
+                fetcher.download("https://example.com/flush-exact.bin", dest_ok, max_bytes=100)
+            self.assertEqual(dest_ok.read_bytes(), b"a" * 80 + b"b" * 20)
+
     def test_download_incomplete_read_raises_fetch_error_and_removes_tmp(self) -> None:
         import http.client
 
