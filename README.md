@@ -33,18 +33,20 @@ into ~/course-archive using my signed-in browser.
 
 To update the skill, run `npx skills@latest update blackboard`.
 The installer includes scripts and reference documents.
-Install browser tools and optional caption tools separately.
+Install a browser tool separately.
 
 ## Prepare the runtime
 
 | Requirement | Use |
 |---|---|
-| Python 3.11 or later on macOS or Linux | Use the CLI. Archive writer locks use POSIX `fcntl`. |
+| `uv` | Run `uv run scripts/blackboard_cli.py`. It resolves Python 3.11+ and the declared dependencies (`httpx`, `yt-dlp`, `filelock`) into a cached environment on first use. |
 | `ego-browser`, `browser-use`, or `kimi-webbridge` | Send protected requests through a signed-in browser. |
-| `yt-dlp` on `PATH` | Get optional YouTube and TED captions. |
 
-The core CLI uses the Python standard library.
-The CLI checks optional tools when an operation needs them.
+Without `uv`, use Python 3.11 or later on macOS or Linux and install `requirements-dev.txt` into a virtualenv.
+The CLI declares its runtime dependencies in `scripts/blackboard_cli.py` (PEP 723); `requirements-dev.txt` mirrors them for pip.
+Offline read commands (`status`, `files`, `validate`, `change diff`) need only the standard library.
+Other commands report a missing dependency when the operation needs it.
+YouTube and TED captions run `yt-dlp` from that environment, falling back to a `yt-dlp` binary on `PATH`.
 Each site needs its own configuration and verification.
 See [recorded evidence](SOURCES.md) for the limits of previous live checks.
 
@@ -56,7 +58,7 @@ Make the archive outside the repository:
 
 ```bash
 mkdir -p ../course-archive
-python3 scripts/blackboard_cli.py capture \
+uv run scripts/blackboard_cli.py capture \
   https://learn.example.edu/ultra/courses/_123_1/outline \
   --root ../course-archive --browser-backend ego
 ```
@@ -64,21 +66,21 @@ python3 scripts/blackboard_cli.py capture \
 When capture publishes a full snapshot, get its linked resources:
 
 ```bash
-python3 scripts/blackboard_cli.py fetch \
+uv run scripts/blackboard_cli.py fetch \
   --root ../course-archive --browser-backend ego
 ```
 
 Examine the archive without a browser:
 
 ```bash
-python3 scripts/blackboard_cli.py status --root ../course-archive
-python3 scripts/blackboard_cli.py files --root ../course-archive --format paths
-python3 scripts/blackboard_cli.py validate --root ../course-archive
+uv run scripts/blackboard_cli.py status --root ../course-archive
+uv run scripts/blackboard_cli.py files --root ../course-archive --format paths
+uv run scripts/blackboard_cli.py validate --root ../course-archive
 ```
 
 For a course ID, supply `--site https://learn.example.edu` on the first capture.
 Later commands use the site recorded in the archive.
-Use `python3 scripts/blackboard_cli.py --help` to see available commands.
+Use `uv run scripts/blackboard_cli.py --help` to see available commands.
 Use each command's `--help` to read its options.
 
 ## Find the instructions
@@ -96,9 +98,10 @@ Use each command's `--help` to read its options.
 ## Do the offline tests
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest -q
+.venv/bin/pyrefly check
 ```
 
 Tests use synthetic responses and temporary archives.

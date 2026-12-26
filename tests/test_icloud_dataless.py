@@ -560,7 +560,31 @@ class ICloudDatalessTests(unittest.TestCase):
             "import sys; sys.path.insert(0, 'scripts'); "
             "import blackboard.cli; "
             "heavy = [m for m in ('ssl', 'urllib.request', 'http.cookiejar', "
-            "'blackboard.rest_crawler', 'blackboard.safe_fetch', 'blackboard.browser_backend') "
+            "'httpx', 'httpcore', 'filelock', 'yt_dlp', "
+            "'blackboard.rest_crawler', 'blackboard.safe_fetch', 'blackboard.browser_backend', "
+            "'blackboard.course_lock') "
+            "if m in sys.modules]; "
+            "assert not heavy, f'eagerly loaded: {heavy}'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_offline_service_import_needs_no_runtime_dependency(self):
+        """Offline read commands (status, files, validate, change diff) stay standard-library only."""
+        import subprocess
+        import sys
+
+        probe = (
+            "import sys; sys.path.insert(0, 'scripts'); "
+            "import blackboard.cli, blackboard.course_service, blackboard.course_changes; "
+            "heavy = [m for m in ('httpx', 'httpcore', 'filelock', 'yt_dlp', "
+            "'blackboard.safe_fetch', 'blackboard.course_lock') "
             "if m in sys.modules]; "
             "assert not heavy, f'eagerly loaded: {heavy}'"
         )

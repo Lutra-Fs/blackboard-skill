@@ -8,19 +8,29 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from blackboard.browser_backend import SessionRequired
 from blackboard.safe_fetch import (
+    _MAX_REDIRECT_HOPS,
     DownloadOutcome,
     FetchError,
     HttpFetcher,
-    _LimitedRedirectHandler,
     filename_from_content_disposition,
 )
+from http_fixture import RawBody, ScriptedTransport, mock_response
+
+
+def _idle_keep_alive_connections(fetcher: HttpFetcher) -> int:
+    """Idle Keep-Alive connections held by a real (non-mock) transport's pool."""
+    pool = fetcher._client._transport._pool
+    return sum(1 for connection in pool.connections if connection.is_idle())
 
 
 def _deeply_nested_json_bytes() -> bytes:
@@ -40,64 +50,13 @@ def _deeply_nested_json_bytes() -> bytes:
     raise AssertionError("json.loads did not raise RecursionError within depth bound")
 
 
-class _FakeResponse:
-    """Minimal stand-in for a urllib HTTPResponse."""
-
-    def __init__(
-        self,
-        *,
-        body: bytes = b"",
-        status: int = 200,
-        url: str = "",
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        self._body = body
-        self.status = status
-        self._url = url
-        self.headers = _HeaderMap(headers or {})
-
-    def geturl(self) -> str:
-        return self._url
-
-    def read(self, n: int = -1) -> bytes:
-        if n is None or n < 0:
-            data, self._body = self._body, b""
-            return data
-        data, self._body = self._body[:n], self._body[n:]
-        return data
-
-    def close(self) -> None:
-        pass
-
-
-class _HeaderMap(dict):
-    """Case-insensitive header lookup mirroring urllib's http.client.HTTPMessage."""
-
-    def get(self, key: str, default=None):
-        for k, v in self.items():
-            if k.lower() == key.lower():
-                return v
-        return default
-
-
-def _fetcher_with_response(response: _FakeResponse, *, cookie_store=None) -> HttpFetcher:
-    """Build an HttpFetcher whose opener returns the scripted response."""
-    fetcher = HttpFetcher(cookie_store=cookie_store)
-    opener = MagicMock()
-    opener.open.return_value = response
-    fetcher._opener = opener
-    return fetcher
-
-
 class DownloadCookieAndHeaderTests(unittest.TestCase):
     def test_download_streams_in_chunks_and_enforces_max_bytes(self) -> None:
         """A response larger than max_bytes aborts and leaves no target file."""
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "big.pdf"
-            resp = _FakeResponse(body=b"x" * 4096, url="https://cdn.example.com/big")
-            fetcher = HttpFetcher(max_bytes=100)
-            fetcher._opener = MagicMock()
-            fetcher._opener.open.return_value = resp
+            mock = ScriptedTransport(mock_response(200, body=b"x" * 4096))
+            fetcher = HttpFetcher(max_bytes=100, transport=mock.transport)
             with self.assertRaises(FetchError):
                 fetcher.download("https://example.com/big", dest)
             self.assertFalse(dest.exists())
@@ -106,20 +65,16 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
         """A per-call max_bytes tightens the fetcher limit without weakening self.max_bytes."""
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "capped.html"
-            resp = _FakeResponse(body=b"x" * 200, url="https://cdn.example.com/capped.html")
-            fetcher = HttpFetcher(max_bytes=1024)
-            fetcher._opener = MagicMock()
-            fetcher._opener.open.return_value = resp
+            mock = ScriptedTransport(mock_response(200, body=b"x" * 200))
+            fetcher = HttpFetcher(max_bytes=1024, transport=mock.transport)
             with self.assertRaises(FetchError):
                 fetcher.download("https://example.com/capped.html", dest, max_bytes=100)
             self.assertFalse(dest.exists())
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
             # Per-call max_bytes cannot weaken the instance-level max_bytes cap.
-            resp2 = _FakeResponse(body=b"x" * 200, url="https://cdn.example.com/capped2.html")
-            fetcher2 = HttpFetcher(max_bytes=100)
-            fetcher2._opener = MagicMock()
-            fetcher2._opener.open.return_value = resp2
+            mock2 = ScriptedTransport(mock_response(200, body=b"x" * 200))
+            fetcher2 = HttpFetcher(max_bytes=100, transport=mock2.transport)
             with self.assertRaises(FetchError):
                 fetcher2.download("https://example.com/capped2.html", dest, max_bytes=1024)
             self.assertFalse(dest.exists())
@@ -130,10 +85,12 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
     def test_download_rejects_redirect_to_non_public_url(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.pdf"
-            resp = _FakeResponse(body=b"x", url="http://internal.local/x")  # non-public
-            fetcher = _fetcher_with_response(resp)
+            mock = ScriptedTransport(mock_response(302, headers={"Location": "http://internal.local/x"}))
+            fetcher = HttpFetcher(transport=mock.transport)
             with self.assertRaises(FetchError):
                 fetcher.download("https://example.com/start", dest)
+            # The non-public redirect target is rejected before it is dispatched.
+            self.assertEqual([str(request.url) for request in mock.requests], ["https://example.com/start"])
 
     def test_download_injects_cookie_only_when_store_present(self) -> None:
         disposition = "inline; filename*=UTF-8''MATH3015%20Week%201%20Exercises.pdf"
@@ -143,11 +100,14 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
                 dest = Path(tmp) / "out.pdf"
                 if store is not None:
                     store.cookie_header.return_value = "JSESSIONID=abc; BbRouter=xyz"
-                resp = _FakeResponse(
-                    body=body, status=200, url="https://cdn.example.com/x",
-                    headers={"Content-Disposition": disposition, "Content-Length": str(len(body))},
+                mock = ScriptedTransport(
+                    mock_response(302, headers={"Location": "https://cdn.example.com/x"}),
+                    mock_response(
+                        200, body=body,
+                        headers={"Content-Disposition": disposition, "Content-Length": str(len(body))},
+                    ),
                 )
-                fetcher = _fetcher_with_response(resp, cookie_store=store)
+                fetcher = HttpFetcher(cookie_store=store, transport=mock.transport)
                 outcome = fetcher.download("https://learn.example.edu/xid-1", dest)
                 self.assertIsInstance(outcome, DownloadOutcome)
                 self.assertEqual(outcome.effective_url, "https://cdn.example.com/x")
@@ -157,39 +117,35 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
                     filename_from_content_disposition(outcome.content_disposition),
                     "MATH3015 Week 1 Exercises.pdf",
                 )
-                # The request handed to opener.open carries the Cookie header
+                # The request handed to the transport carries the Cookie header
                 # only when a cookie store was supplied.
-                request = fetcher._opener.open.call_args[0][0]
+                self.assertEqual(len(mock.requests), 2)
+                request = mock.requests[0]
                 expected = "JSESSIONID=abc; BbRouter=xyz" if store is not None else None
-                self.assertEqual(request.get_header("Cookie"), expected)
+                self.assertEqual(request.headers.get("Cookie"), expected)
 
 
 class ProbeTests(unittest.TestCase):
     def test_range_probe_uses_content_range_total_not_one_byte_length(self) -> None:
-        resp = _FakeResponse(
-            body=b"%", status=206, url="https://cdn.example.com/file",
-            headers={"Content-Length": "1", "Content-Range": "bytes 0-0/12345"},
+        mock = ScriptedTransport(
+            mock_response(206, body=b"%", headers={"Content-Length": "1", "Content-Range": "bytes 0-0/12345"}),
         )
-        fetcher = _fetcher_with_response(resp)
+        fetcher = HttpFetcher(transport=mock.transport)
         result = fetcher.probe("https://example.com/start")
-        request = fetcher._opener.open.call_args[0][0]
+        request = mock.requests[0]
         self.assertEqual(result["content_length"], 12345)
-        self.assertEqual(request.get_method(), "GET")
-        self.assertEqual(request.get_header("Range"), "bytes=0-0")
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(request.headers.get("Range"), "bytes=0-0")
 
     def test_probe_returns_none_on_http_exception(self) -> None:
-        import http.client
-
-        class _TruncatedProbeResponse(_FakeResponse):
-            def read(self, n: int = -1) -> bytes:
-                raise http.client.IncompleteRead(b"", 1)
-
-        resp = _TruncatedProbeResponse(
-            status=206,
-            url="https://cdn.example.com/file",
+        truncated = RawBody(failure=httpx.RemoteProtocolError("incomplete chunked read"))
+        mock = ScriptedTransport(mock_response(
+            206,
             headers={"Content-Length": "1", "Content-Range": "bytes 0-0/12345"},
+            stream=truncated,
         )
-        fetcher = _fetcher_with_response(resp)
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
         self.assertIsNone(fetcher.probe("https://example.com/start"))
 
 
@@ -197,28 +153,30 @@ class EncodedDownloadTests(unittest.TestCase):
     def test_gzip_transfer_encoding_is_decoded_before_file_validation(self) -> None:
         body = b"%PDF-1.4\nfixture\n%%EOF\n"
         compressed = gzip.compress(body)
-        resp = _FakeResponse(
-            body=compressed, status=200, url="https://cdn.example.com/file.pdf",
-            headers={
-                "Content-Encoding": "gzip",
-                "Content-Length": str(len(compressed)),
-                "Content-Type": "application/pdf",
-            },
+        mock = ScriptedTransport(
+            mock_response(
+                200, body=compressed,
+                headers={
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(compressed)),
+                    "Content-Type": "application/pdf",
+                },
+            ),
         )
-        fetcher = _fetcher_with_response(resp)
+        fetcher = HttpFetcher(transport=mock.transport)
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "file.pdf"
             fetcher.download("https://example.com/start", dest)
             self.assertEqual(dest.read_bytes(), body)
 
     def test_download_corrupt_gzip_raises_fetch_error_and_removes_tmp(self) -> None:
-        resp = _FakeResponse(
-            body=b"not-valid-gzip-data",
-            status=200,
-            url="https://cdn.example.com/corrupt.pdf",
-            headers={"Content-Encoding": "gzip", "Content-Type": "application/pdf"},
+        mock = ScriptedTransport(
+            mock_response(
+                200, body=b"not-valid-gzip-data",
+                headers={"Content-Encoding": "gzip", "Content-Type": "application/pdf"},
+            ),
         )
-        fetcher = _fetcher_with_response(resp)
+        fetcher = HttpFetcher(transport=mock.transport)
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "corrupt.pdf"
             tmp_file = dest.with_name(f".{dest.name}.tmp")
@@ -249,15 +207,10 @@ class EncodedDownloadTests(unittest.TestCase):
             # Flush tail pushes total decoded bytes past per-call max_bytes (100) while staying under self.max_bytes (1024).
             dest = Path(tmp) / "flush-over.bin"
             tmp_file = dest.with_name(f".{dest.name}.tmp")
-            resp = _FakeResponse(
-                body=b"compressed",
-                status=200,
-                url="https://cdn.example.com/flush-over.bin",
-                headers={"Content-Encoding": "gzip"},
+            mock = ScriptedTransport(
+                mock_response(200, body=b"compressed", headers={"Content-Encoding": "gzip"}),
             )
-            fetcher = HttpFetcher(max_bytes=1024)
-            fetcher._opener = MagicMock()
-            fetcher._opener.open.return_value = resp
+            fetcher = HttpFetcher(max_bytes=1024, transport=mock.transport)
             with patch(
                 "blackboard.safe_fetch.zlib.decompressobj",
                 return_value=_TailFlushDecompressor(b"a" * 80, b"b" * 21),
@@ -270,13 +223,9 @@ class EncodedDownloadTests(unittest.TestCase):
 
             # Flush tail landing exactly on the per-call max_bytes boundary succeeds.
             dest_ok = Path(tmp) / "flush-exact.bin"
-            resp_ok = _FakeResponse(
-                body=b"compressed",
-                status=200,
-                url="https://cdn.example.com/flush-exact.bin",
-                headers={"Content-Encoding": "gzip"},
-            )
-            fetcher._opener.open.return_value = resp_ok
+            mock.responses = [
+                mock_response(200, body=b"compressed", headers={"Content-Encoding": "gzip"}),
+            ]
             with patch(
                 "blackboard.safe_fetch.zlib.decompressobj",
                 return_value=_TailFlushDecompressor(b"a" * 80, b"b" * 20),
@@ -285,20 +234,13 @@ class EncodedDownloadTests(unittest.TestCase):
             self.assertEqual(dest_ok.read_bytes(), b"a" * 80 + b"b" * 20)
 
     def test_download_incomplete_read_raises_fetch_error_and_removes_tmp(self) -> None:
-        import http.client
-
-        class _TruncatedResponse(_FakeResponse):
-            def __init__(self) -> None:
-                super().__init__(status=200, url="https://cdn.example.com/trunc.pdf")
-                self._calls = 0
-
-            def read(self, n: int = -1) -> bytes:
-                self._calls += 1
-                if self._calls == 1:
-                    return b"%PDF-1.4\n"
-                raise http.client.IncompleteRead(b"short", 94)
-
-        fetcher = _fetcher_with_response(_TruncatedResponse())
+        truncated = RawBody(
+            b"%PDF-1.4\n",
+            failure=httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+            failure_after=1,
+        )
+        mock = ScriptedTransport(mock_response(200, stream=truncated))
+        fetcher = HttpFetcher(transport=mock.transport)
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "trunc.pdf"
             tmp_file = dest.with_name(f".{dest.name}.tmp")
@@ -309,18 +251,9 @@ class EncodedDownloadTests(unittest.TestCase):
             self.assertFalse(tmp_file.exists())
 
     def test_download_keyboard_interrupt_removes_tmp_and_reraises(self) -> None:
-        class _InterruptedResponse(_FakeResponse):
-            def __init__(self) -> None:
-                super().__init__(status=200, url="https://cdn.example.com/interrupted.pdf")
-                self._calls = 0
-
-            def read(self, n: int = -1) -> bytes:
-                self._calls += 1
-                if self._calls == 1:
-                    return b"%PDF-1.4\n"
-                raise KeyboardInterrupt()
-
-        fetcher = _fetcher_with_response(_InterruptedResponse())
+        interrupted = RawBody(b"%PDF-1.4\n", failure=KeyboardInterrupt(), failure_after=1)
+        mock = ScriptedTransport(mock_response(200, stream=interrupted))
+        fetcher = HttpFetcher(transport=mock.transport)
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "interrupted.pdf"
             tmp_file = dest.with_name(f".{dest.name}.tmp")
@@ -469,30 +402,26 @@ class EncodedDownloadTests(unittest.TestCase):
             with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
                 exact_raw = b"A" * limit
                 exact_gz = gzip.compress(exact_raw, compresslevel=9)
-                resp_ok = _FakeResponse(
-                    body=exact_gz,
-                    status=200,
-                    url="https://cdn.example.com/exact.bin",
-                    headers={"Content-Encoding": "gzip", "Content-Length": str(len(exact_gz))},
+                mock_ok = ScriptedTransport(
+                    mock_response(
+                        200, body=exact_gz,
+                        headers={"Content-Encoding": "gzip", "Content-Length": str(len(exact_gz))},
+                    ),
                 )
-                fetcher_ok = HttpFetcher(max_bytes=limit)
-                fetcher_ok._opener = MagicMock()
-                fetcher_ok._opener.open.return_value = resp_ok
+                fetcher_ok = HttpFetcher(max_bytes=limit, transport=mock_ok.transport)
                 dest_ok = Path(tmp) / "exact.bin"
                 fetcher_ok.download("https://example.com/exact.bin", dest_ok)
                 self.assertEqual(dest_ok.read_bytes(), exact_raw)
 
                 over_raw = b"A" * (limit + 1)
                 over_gz = gzip.compress(over_raw, compresslevel=9)
-                resp_over = _FakeResponse(
-                    body=over_gz,
-                    status=200,
-                    url="https://cdn.example.com/over.bin",
-                    headers={"Content-Encoding": "gzip", "Content-Length": str(len(over_gz))},
+                mock_over = ScriptedTransport(
+                    mock_response(
+                        200, body=over_gz,
+                        headers={"Content-Encoding": "gzip", "Content-Length": str(len(over_gz))},
+                    ),
                 )
-                fetcher_over = HttpFetcher(max_bytes=limit)
-                fetcher_over._opener = MagicMock()
-                fetcher_over._opener.open.return_value = resp_over
+                fetcher_over = HttpFetcher(max_bytes=limit, transport=mock_over.transport)
                 dest_over = Path(tmp) / "over.bin"
                 with self.assertRaises(FetchError) as ctx:
                     fetcher_over.download("https://example.com/over.bin", dest_over)
@@ -520,11 +449,8 @@ class ContentDispositionParserTests(unittest.TestCase):
 
 class FetchJsonTests(unittest.TestCase):
     def test_fetch_json_raises_on_non_json(self) -> None:
-        resp = _FakeResponse(
-            body=b"<html>error</html>", status=200,
-            url="https://learn.example.edu/api",
-        )
-        fetcher = _fetcher_with_response(resp)
+        mock = ScriptedTransport(mock_response(200, body=b"<html>error</html>"))
+        fetcher = HttpFetcher(transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertIn("non-JSON", str(ctx.exception))
@@ -537,13 +463,8 @@ class FetchJsonTests(unittest.TestCase):
         ]
         for label, body, headers in cases:
             with self.subTest(encoding=label):
-                resp = _FakeResponse(
-                    body=body,
-                    status=200,
-                    url="https://learn.example.edu/api",
-                    headers=headers,
-                )
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=body, headers=headers))
+                fetcher = HttpFetcher(transport=mock.transport)
                 with self.assertRaises(FetchError) as ctx:
                     fetcher.fetch_json("https://learn.example.edu/api")
                 self.assertEqual(ctx.exception.http_status, 200)
@@ -551,14 +472,8 @@ class FetchJsonTests(unittest.TestCase):
                 self.assertNotIn("non-JSON response", str(ctx.exception))
 
     def test_fetch_json_raises_on_http_error_with_status(self) -> None:
-        from urllib.error import HTTPError
-        fetcher = HttpFetcher()
-        opener = MagicMock()
-        # HTTPError needs url, code, msg, hdrs, fp positional args.
-        opener.open.side_effect = HTTPError(
-            "https://x", 401, "Unauthorized", {}, None,
-        )
-        fetcher._opener = opener
+        mock = ScriptedTransport(mock_response(401))
+        fetcher = HttpFetcher(transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 401)
@@ -566,28 +481,29 @@ class FetchJsonTests(unittest.TestCase):
     def test_fetch_json_includes_cookie_when_store_present(self) -> None:
         store = MagicMock()
         store.cookie_header.return_value = "BbRouter=xyz"
-        resp = _FakeResponse(body=b'{"id": "_1_1"}', url="https://learn.example.edu/api")
-        fetcher = _fetcher_with_response(resp, cookie_store=store)
+        mock = ScriptedTransport(mock_response(200, body=b'{"id": "_1_1"}'))
+        fetcher = HttpFetcher(cookie_store=store, transport=mock.transport)
         result = fetcher.fetch_json("https://learn.example.edu/api")
         self.assertEqual(result, {"id": "_1_1"})
-        request = fetcher._opener.open.call_args[0][0]
-        self.assertEqual(request.get_header("Cookie"), "BbRouter=xyz")
+        self.assertEqual(len(mock.requests), 1)
+        request = mock.requests[0]
+        self.assertEqual(request.headers.get("Cookie"), "BbRouter=xyz")
         # Accept: application/json and Accept-Encoding: gzip are set by default.
-        self.assertEqual(request.get_header("Accept"), "application/json")
-        self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+        self.assertEqual(request.headers.get("Accept"), "application/json")
+        self.assertEqual(request.headers.get("Accept-encoding"), "gzip")
 
     def test_fetch_json_allows_caller_to_override_accept_encoding(self) -> None:
         for header_name in ("Accept-Encoding", "accept-encoding"):
             with self.subTest(header_name=header_name):
-                resp = _FakeResponse(body=b'{"ok": true}', url="https://learn.example.edu/api")
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=b'{"ok": true}'))
+                fetcher = HttpFetcher(transport=mock.transport)
                 result = fetcher.fetch_json(
                     "https://learn.example.edu/api",
                     headers={header_name: "identity"},
                 )
                 self.assertEqual(result, {"ok": True})
-                request = fetcher._opener.open.call_args[0][0]
-                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                request = mock.requests[0]
+                self.assertEqual(request.headers.get("Accept-encoding"), "identity")
 
     def test_fetch_json_decodes_gzip_response(self) -> None:
         payload = {"results": [{"id": f"_{i}_1", "title": f"Item {i}"} for i in range(50)]}
@@ -596,26 +512,19 @@ class FetchJsonTests(unittest.TestCase):
         ) + b"]}")
         for encoding in ("gzip", "GZIP", " gzip "):
             with self.subTest(encoding=encoding):
-                resp = _FakeResponse(
-                    body=compressed,
-                    status=200,
-                    url="https://learn.example.edu/api",
+                mock = ScriptedTransport(mock_response(
+                    200, body=compressed,
                     headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
-                )
-                fetcher = _fetcher_with_response(resp)
+                ))
+                fetcher = HttpFetcher(transport=mock.transport)
                 result = fetcher.fetch_json("https://learn.example.edu/api")
                 self.assertEqual(result, payload)
 
     def test_fetch_json_decodes_plain_identity_responses(self) -> None:
         for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
             with self.subTest(headers=headers):
-                resp = _FakeResponse(
-                    body=b'{"plain": 1}',
-                    status=200,
-                    url="https://learn.example.edu/api",
-                    headers=headers,
-                )
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=b'{"plain": 1}', headers=headers))
+                fetcher = HttpFetcher(transport=mock.transport)
                 self.assertEqual(fetcher.fetch_json("https://learn.example.edu/api"), {"plain": 1})
 
     def test_fetch_json_rejects_oversized_gzip_payload(self) -> None:
@@ -623,15 +532,10 @@ class FetchJsonTests(unittest.TestCase):
         bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
         bomb_gz = gzip.compress(bomb_raw)
         self.assertLess(len(bomb_gz), 512)
-        resp = _FakeResponse(
-            body=bomb_gz,
-            status=200,
-            url="https://learn.example.edu/api",
-            headers={"Content-Encoding": "gzip"},
+        mock = ScriptedTransport(
+            mock_response(200, body=bomb_gz, headers={"Content-Encoding": "gzip"}),
         )
-        fetcher = HttpFetcher(max_bytes=512)
-        fetcher._opener = MagicMock()
-        fetcher._opener.open.return_value = resp
+        fetcher = HttpFetcher(max_bytes=512, transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 200)
@@ -646,30 +550,20 @@ class FetchJsonTests(unittest.TestCase):
         exact_raw = prefix + (b"A" * exact_pad_len) + suffix
         self.assertEqual(len(exact_raw), limit)
         exact_gz = gzip.compress(exact_raw, compresslevel=9)
-        resp_ok = _FakeResponse(
-            body=exact_gz,
-            status=200,
-            url="https://learn.example.edu/api",
-            headers={"Content-Encoding": "gzip"},
+        mock_ok = ScriptedTransport(
+            mock_response(200, body=exact_gz, headers={"Content-Encoding": "gzip"}),
         )
-        fetcher_ok = HttpFetcher(max_bytes=limit)
-        fetcher_ok._opener = MagicMock()
-        fetcher_ok._opener.open.return_value = resp_ok
+        fetcher_ok = HttpFetcher(max_bytes=limit, transport=mock_ok.transport)
         result = fetcher_ok.fetch_json("https://learn.example.edu/api")
         self.assertEqual(len(result["pad"]), exact_pad_len)
 
         over_raw = prefix + (b"A" * (exact_pad_len + 1)) + suffix
         self.assertEqual(len(over_raw), limit + 1)
         over_gz = gzip.compress(over_raw, compresslevel=9)
-        resp_over = _FakeResponse(
-            body=over_gz,
-            status=200,
-            url="https://learn.example.edu/api",
-            headers={"Content-Encoding": "gzip"},
+        mock_over = ScriptedTransport(
+            mock_response(200, body=over_gz, headers={"Content-Encoding": "gzip"}),
         )
-        fetcher_over = HttpFetcher(max_bytes=limit)
-        fetcher_over._opener = MagicMock()
-        fetcher_over._opener.open.return_value = resp_over
+        fetcher_over = HttpFetcher(max_bytes=limit, transport=mock_over.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher_over.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 200)
@@ -678,26 +572,18 @@ class FetchJsonTests(unittest.TestCase):
     def test_fetch_json_rejects_truncated_gzip_stream(self) -> None:
         compressed = gzip.compress(b'{"id": "_1_1", "title": "Complete"}')
         truncated = compressed[:-10]
-        resp = _FakeResponse(
-            body=truncated,
-            status=200,
-            url="https://learn.example.edu/api",
-            headers={"Content-Encoding": "gzip"},
-        )
-        fetcher = _fetcher_with_response(resp)
+        mock = ScriptedTransport(mock_response(200, body=truncated, headers={"Content-Encoding": "gzip"}))
+        fetcher = HttpFetcher(transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 200)
         self.assertIn("Incomplete gzip", str(ctx.exception))
 
     def test_fetch_json_rejects_corrupt_gzip_bytes(self) -> None:
-        resp = _FakeResponse(
-            body=b"\x1f\x8b\x08\x00corrupt-gzip-payload",
-            status=200,
-            url="https://learn.example.edu/api",
-            headers={"Content-Encoding": "gzip"},
+        mock = ScriptedTransport(
+            mock_response(200, body=b"\x1f\x8b\x08\x00corrupt-gzip-payload", headers={"Content-Encoding": "gzip"}),
         )
-        fetcher = _fetcher_with_response(resp)
+        fetcher = HttpFetcher(transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertEqual(ctx.exception.http_status, 200)
@@ -706,13 +592,10 @@ class FetchJsonTests(unittest.TestCase):
     def test_fetch_json_rejects_unsupported_content_encoding(self) -> None:
         for encoding in ("br", "deflate", "zstd"):
             with self.subTest(encoding=encoding):
-                resp = _FakeResponse(
-                    body=b'{"id": "_1_1"}',
-                    status=200,
-                    url="https://learn.example.edu/api",
-                    headers={"Content-Encoding": encoding},
+                mock = ScriptedTransport(
+                    mock_response(200, body=b'{"id": "_1_1"}', headers={"Content-Encoding": encoding}),
                 )
-                fetcher = _fetcher_with_response(resp)
+                fetcher = HttpFetcher(transport=mock.transport)
                 with self.assertRaises(FetchError) as ctx:
                     fetcher.fetch_json("https://learn.example.edu/api")
                 self.assertEqual(ctx.exception.http_status, 200)
@@ -758,7 +641,7 @@ class FetchJsonTests(unittest.TestCase):
             self.assertEqual(len(first["results"]), 20)
             self.assertEqual(first, second)
             self.assertEqual(seen_headers, ["gzip", "gzip"])
-            self.assertEqual(sum(len(v) for v in fetcher._pool._idle.values()), 1)
+            self.assertEqual(_idle_keep_alive_connections(fetcher), 1)
         finally:
             fetcher.close()
             server.shutdown()
@@ -769,14 +652,20 @@ class CrossOriginCookieIsolationTests(unittest.TestCase):
 
     def test_redirect_to_same_host_keeps_cookie(self) -> None:
         """A redirect within the same host keeps the cookie (Leganto LTI)."""
-        from urllib.request import Request
-        handler = _LimitedRedirectHandler()
-        origin = Request("https://example.leganto.exlibrisgroup.com/start",
-                         headers={"Cookie": "session=abc"})
         same_host = "https://example.leganto.exlibrisgroup.com/export"
-        new_req = handler.redirect_request(origin, None, 302, "Found", {}, same_host)
-        self.assertIsNotNone(new_req)
-        self.assertEqual(new_req.get_header("Cookie"), "session=abc")
+        mock = ScriptedTransport(
+            mock_response(302, headers={"Location": same_host}),
+            mock_response(200, body=b"{}"),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        result = fetcher.fetch_json(
+            "https://example.leganto.exlibrisgroup.com/start", headers={"Cookie": "session=abc"},
+        )
+        self.assertEqual(result, {})
+        self.assertEqual(len(mock.requests), 2)
+        new_req = mock.requests[1]
+        self.assertEqual(str(new_req.url), same_host)
+        self.assertEqual(new_req.headers.get("Cookie"), "session=abc")
 
 
 class _CountingTcpListener:
@@ -895,7 +784,6 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
     def test_redirects_to_noncanonical_ipv4_literals_are_rejected_before_connect(self) -> None:
         import http.server
         import threading
-        from urllib.request import Request
 
         sink = _CountingTcpListener()
         redirect_status = [302]
@@ -925,8 +813,6 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
                 f"https://0x7f000001:{sink.port}/canary.pdf",
                 f"https://0177.0.0.1:{sink.port}/canary.pdf",
             ]
-            handler = _LimitedRedirectHandler(auth_origin=origin)
-            req = Request(f"{origin}/go")
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / "out.pdf"
                 for code in (301, 302, 307, 308):
@@ -939,8 +825,11 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
                             with self.assertRaises(FetchError):
                                 fetcher.fetch_json(f"{origin}/go")
                             self.assertIsNone(fetcher.probe(f"{origin}/go"))
+                            # The redirect hop is refused outright, so no request for the target is produced.
+                            mock = ScriptedTransport(mock_response(code, headers={"Location": target}))
                             with self.assertRaises(FetchError):
-                                handler.redirect_request(req, None, code, "Redirect", {}, target)
+                                HttpFetcher(auth_origin=origin, transport=mock.transport).fetch_json(f"{origin}/go")
+                            self.assertEqual([str(request.url) for request in mock.requests], [f"{origin}/go"])
 
             self.assertEqual(sink.connections, 0)
         finally:
@@ -969,11 +858,10 @@ class PostFormJsonTests(unittest.TestCase):
         ]
         store = CookieStore(fake_browser, domains=site.cookie_origins())
         endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        resp = _FakeResponse(body=b'{"Delivery":{"SessionName":"Week 1"}}', url=endpoint)
-        fetcher = HttpFetcher(cookie_store=store, auth_origin=site.origin, site_config=site)
-        opener = MagicMock()
-        opener.open.return_value = resp
-        fetcher._opener = opener
+        mock = ScriptedTransport(mock_response(200, body=b'{"Delivery":{"SessionName":"Week 1"}}'))
+        fetcher = HttpFetcher(
+            cookie_store=store, auth_origin=site.origin, site_config=site, transport=mock.transport,
+        )
 
         payload = "deliveryId=rec-1&isEmbed=true&responseType=json"
         result = fetcher.post_form_json(
@@ -982,15 +870,16 @@ class PostFormJsonTests(unittest.TestCase):
             url_policy=lambda u: is_panopto_url(u, site_config=site),
         )
         self.assertEqual(result, {"Delivery": {"SessionName": "Week 1"}})
-        req = opener.open.call_args[0][0]
-        self.assertEqual(req.get_method(), "POST")
-        self.assertEqual(req.data, payload.encode("utf-8"))
-        self.assertEqual(req.get_header("Accept"), "application/json, text/javascript, */*; q=0.01")
-        self.assertEqual(req.get_header("Accept-encoding"), "gzip")
-        self.assertEqual(req.get_header("Content-type"), "application/x-www-form-urlencoded;charset=UTF-8")
-        self.assertEqual(req.get_header("Cookie"), ".ASPXAUTH=panopto-secret")
-        self.assertNotIn("BbRouter", req.get_header("Cookie") or "")
-        self.assertNotIn("institute", req.get_header("Cookie") or "")
+        self.assertEqual(len(mock.requests), 1)
+        req = mock.requests[0]
+        self.assertEqual(req.method, "POST")
+        self.assertEqual(req.content, payload.encode("utf-8"))
+        self.assertEqual(req.headers.get("Accept"), "application/json, text/javascript, */*; q=0.01")
+        self.assertEqual(req.headers.get("Accept-encoding"), "gzip")
+        self.assertEqual(req.headers.get("Content-type"), "application/x-www-form-urlencoded;charset=UTF-8")
+        self.assertEqual(req.headers.get("Cookie"), ".ASPXAUTH=panopto-secret")
+        self.assertNotIn("BbRouter", req.headers.get("Cookie") or "")
+        self.assertNotIn("institute", req.headers.get("Cookie") or "")
 
     def test_post_form_json_rejects_disallowed_url_before_dispatch(self) -> None:
         from blackboard.site_config import SiteConfig
@@ -1000,16 +889,15 @@ class PostFormJsonTests(unittest.TestCase):
             origin="https://learn.example.edu",
             panopto_origin="https://example.au.panopto.com",
         )
-        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
-        opener = MagicMock()
-        fetcher._opener = opener
+        mock = ScriptedTransport()
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
         with self.assertRaises(FetchError):
             fetcher.post_form_json(
                 "https://evil.example.com/Panopto/Pages/Viewer/DeliveryInfo.aspx",
                 "deliveryId=rec-1&isEmbed=true&responseType=json",
                 url_policy=lambda u: is_panopto_url(u, site_config=site),
             )
-        opener.open.assert_not_called()
+        self.assertEqual(mock.requests, [])
 
     def test_post_form_json_strips_cookies_on_cross_origin_redirect_and_reuses_keepalive(self) -> None:
         import http.server
@@ -1128,8 +1016,8 @@ class PostFormJsonTests(unittest.TestCase):
         endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
         for header_name in ("Accept-Encoding", "accept-encoding"):
             with self.subTest(header_name=header_name):
-                resp = _FakeResponse(body=b'{"ok": true}', url=endpoint)
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=b'{"ok": true}'))
+                fetcher = HttpFetcher(transport=mock.transport)
                 result = fetcher.post_form_json(
                     endpoint,
                     "deliveryId=rec-1&isEmbed=true&responseType=json",
@@ -1137,11 +1025,11 @@ class PostFormJsonTests(unittest.TestCase):
                     headers={header_name: "identity"},
                 )
                 self.assertEqual(result, {"ok": True})
-                request = fetcher._opener.open.call_args[0][0]
-                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                request = mock.requests[0]
+                self.assertEqual(request.headers.get("Accept-encoding"), "identity")
                 ae_items = [
                     (k, v)
-                    for k, v in request.header_items()
+                    for k, v in request.headers.multi_items()
                     if k.lower() == "accept-encoding"
                 ]
                 self.assertEqual(len(ae_items), 1)
@@ -1154,13 +1042,11 @@ class PostFormJsonTests(unittest.TestCase):
         compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
         for encoding in ("gzip", "GZIP", " gzip "):
             with self.subTest(encoding=encoding):
-                resp = _FakeResponse(
-                    body=compressed,
-                    status=200,
-                    url=endpoint,
+                mock = ScriptedTransport(mock_response(
+                    200, body=compressed,
                     headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
-                )
-                fetcher = _fetcher_with_response(resp)
+                ))
+                fetcher = HttpFetcher(transport=mock.transport)
                 result = fetcher.post_form_json(
                     endpoint,
                     "deliveryId=rec-1&isEmbed=true&responseType=json",
@@ -1172,13 +1058,8 @@ class PostFormJsonTests(unittest.TestCase):
         endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
         for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
             with self.subTest(headers=headers):
-                resp = _FakeResponse(
-                    body=b'{"plain": 1}',
-                    status=200,
-                    url=endpoint,
-                    headers=headers,
-                )
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=b'{"plain": 1}', headers=headers))
+                fetcher = HttpFetcher(transport=mock.transport)
                 result = fetcher.post_form_json(
                     endpoint,
                     "deliveryId=rec-1&isEmbed=true&responseType=json",
@@ -1192,15 +1073,10 @@ class PostFormJsonTests(unittest.TestCase):
         bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
         bomb_gz = gzip.compress(bomb_raw)
         self.assertLess(len(bomb_gz), 512)
-        resp = _FakeResponse(
-            body=bomb_gz,
-            status=200,
-            url=endpoint,
-            headers={"Content-Encoding": "gzip"},
+        mock = ScriptedTransport(
+            mock_response(200, body=bomb_gz, headers={"Content-Encoding": "gzip"}),
         )
-        fetcher = HttpFetcher(max_bytes=512)
-        fetcher._opener = MagicMock()
-        fetcher._opener.open.return_value = resp
+        fetcher = HttpFetcher(max_bytes=512, transport=mock.transport)
         with self.assertRaises(FetchError) as ctx:
             fetcher.post_form_json(
                 endpoint,
@@ -1253,7 +1129,7 @@ class PostFormJsonTests(unittest.TestCase):
             self.assertEqual(len(first["Delivery"]["Timestamps"]), 40)
             self.assertEqual(first, second)
             self.assertEqual(seen_headers, ["gzip", "gzip"])
-            self.assertEqual(sum(len(v) for v in fetcher._pool._idle.values()), 1)
+            self.assertEqual(_idle_keep_alive_connections(fetcher), 1)
         finally:
             fetcher.close()
             server.shutdown()
@@ -1270,13 +1146,8 @@ class PostFormJsonTests(unittest.TestCase):
         ]
         for label, body, headers in cases:
             with self.subTest(encoding=label):
-                resp = _FakeResponse(
-                    body=body,
-                    status=200,
-                    url=endpoint,
-                    headers=headers,
-                )
-                fetcher = _fetcher_with_response(resp)
+                mock = ScriptedTransport(mock_response(200, body=body, headers=headers))
+                fetcher = HttpFetcher(transport=mock.transport)
                 with self.assertRaises(FetchError) as ctx:
                     fetcher.post_form_json(
                         endpoint,
@@ -1351,6 +1222,223 @@ class PostFormJsonTests(unittest.TestCase):
             fetcher.close()
             server.shutdown()
             server.server_close()
+
+
+class RedirectAndTransportInvariantTests(unittest.TestCase):
+    """Hop-by-hop guarantees that httpx's own redirect handling would not give us."""
+
+    def test_five_redirect_hops_are_followed_and_the_sixth_is_refused(self) -> None:
+        def redirect_forever(request: httpx.Request) -> httpx.Response:
+            return mock_response(302, headers={"Location": f"/hop-{len(mock.requests)}"})
+
+        def five_hops_then_ok(request: httpx.Request) -> httpx.Response:
+            if len(mock.requests) <= _MAX_REDIRECT_HOPS:
+                return mock_response(302, headers={"Location": "/next"})
+            return mock_response(200, body=b'{"ok": true}')
+
+        mock = ScriptedTransport(five_hops_then_ok)
+        self.assertEqual(
+            HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start"), {"ok": True},
+        )
+        self.assertEqual(len(mock.requests), _MAX_REDIRECT_HOPS + 1)
+
+        mock = ScriptedTransport(redirect_forever)
+        with self.assertRaises(FetchError) as ctx:
+            HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
+        self.assertEqual(str(ctx.exception), "Too many HTTP redirects")
+        # The initial request plus five followed hops; the sixth target is never dispatched.
+        self.assertEqual(len(mock.requests), _MAX_REDIRECT_HOPS + 1)
+        self.assertEqual(_MAX_REDIRECT_HOPS, 5)
+
+    def test_method_and_body_follow_the_redirect_status(self) -> None:
+        payload = "deliveryId=a"
+        for status in (301, 302, 303):
+            with self.subTest(status=status):
+                mock = ScriptedTransport(
+                    mock_response(status, headers={"Location": "https://example.com/landed"}),
+                    mock_response(200, body=b"{}"),
+                )
+                HttpFetcher(transport=mock.transport).post_form_json("https://example.com/start", payload)
+                redirected = mock.requests[1]
+                self.assertEqual((redirected.method, redirected.content), ("GET", b""))
+                self.assertNotIn("content-type", redirected.headers)
+                self.assertNotIn("content-length", redirected.headers)
+        for status in (307, 308):
+            with self.subTest(status=status):
+                mock = ScriptedTransport(
+                    mock_response(status, headers={"Location": "https://example.com/landed"}),
+                    mock_response(200, body=b"{}"),
+                )
+                HttpFetcher(transport=mock.transport).post_form_json("https://example.com/start", payload)
+                redirected = mock.requests[1]
+                self.assertEqual((redirected.method, redirected.content), ("POST", payload.encode()))
+                self.assertEqual(
+                    redirected.headers.get("content-type"), "application/x-www-form-urlencoded;charset=UTF-8",
+                )
+
+    def test_cookie_store_rescopes_the_cookie_header_on_every_hop(self) -> None:
+        store = MagicMock()
+        store.cookie_header.side_effect = lambda url: "session=learn" if url.startswith("https://learn.example.edu/") else ""
+        mock = ScriptedTransport(
+            mock_response(302, headers={"Location": "https://cdn.example.com/file"}),
+            mock_response(200, body=b"payload"),
+        )
+        fetcher = HttpFetcher(cookie_store=store, transport=mock.transport)
+        with tempfile.TemporaryDirectory() as tmp:
+            fetcher.download("https://learn.example.edu/xid-1", Path(tmp) / "file.bin")
+        first, second = mock.requests
+        self.assertEqual(first.headers.get("Cookie"), "session=learn")
+        # The store has no cookie for the CDN origin, so none is forwarded to it.
+        self.assertEqual(str(second.url), "https://cdn.example.com/file")
+        self.assertIsNone(second.headers.get("Cookie"))
+
+    def test_explicit_cookie_survives_only_same_origin_redirects(self) -> None:
+        credentials = {"Cookie": "session=abc", "Authorization": "Bearer token"}
+        for target, host in (
+            ("https://example.com/next", "example.com"),
+            ("https://cdn.example.com/next", "cdn.example.com"),
+        ):
+            with self.subTest(target=target):
+                mock = ScriptedTransport(
+                    mock_response(302, headers={"Location": target}), mock_response(200, body=b"{}"),
+                )
+                HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start", headers=credentials)
+                redirected = mock.requests[1]
+                same_origin = host == "example.com"
+                self.assertEqual(redirected.headers.get("Cookie"), "session=abc" if same_origin else None)
+                self.assertIsNone(redirected.headers.get("Authorization"))
+                # The Host header is rebuilt for the new target, never forwarded.
+                self.assertEqual(redirected.headers.get("Host"), host)
+
+    def test_server_cookies_are_never_replayed(self) -> None:
+        """httpx's client cookie jar is bypassed: only cookie_store values are ever sent."""
+        mock = ScriptedTransport(
+            mock_response(200, body=b"{}", headers={"Set-Cookie": "tracker=1; Domain=example.com; Path=/"}),
+            mock_response(200, body=b"{}"),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        fetcher.fetch_json("https://example.com/first")
+        fetcher.fetch_json("https://example.com/second")
+        self.assertEqual(len(mock.requests), 2)
+        for request in mock.requests:
+            self.assertIsNone(request.headers.get("Cookie"))
+
+    def test_only_the_validated_origin_is_dispatched(self) -> None:
+        """httpx normalises URLs; a wire origin that differs from the approved one is refused."""
+        mock = ScriptedTransport(lambda request: mock_response(200, body=b"{}"))
+        fetcher = HttpFetcher(transport=mock.transport)
+        # Host case, a default port, and IPv6 literals normalise back to the approved origin.
+        for url in ("https://EXAMPLE.com:443/file", "https://example.com/file", "https://[2606:2800::1]:8443/file"):
+            with self.subTest(url=url):
+                self.assertEqual(fetcher.fetch_json(url), {})
+        self.assertEqual(
+            [str(request.url) for request in mock.requests],
+            ["https://example.com/file", "https://example.com/file", "https://[2606:2800::1]:8443/file"],
+        )
+        dispatched = len(mock.requests)
+        # An IDNA host resolves to a different wire hostname than the policy approved.
+        with self.assertRaises(FetchError) as ctx:
+            fetcher.fetch_json("https://bücher.example/file")
+        self.assertIn("rejected before dispatch", str(ctx.exception))
+        with self.assertRaises(FetchError):
+            fetcher.fetch_json("https://example.com/a\tb")
+        self.assertEqual(len(mock.requests), dispatched)
+
+    def test_http_errors_carry_their_status_and_release_the_response(self) -> None:
+        for status, reason in (
+            (403, "Forbidden"), (404, "Not Found"), (500, "Internal Server Error"), (503, "Service Unavailable"),
+        ):
+            with self.subTest(status=status):
+                body = RawBody(b"detail")
+                mock = ScriptedTransport(mock_response(status, stream=body))
+                with self.assertRaises(FetchError) as ctx:
+                    HttpFetcher(transport=mock.transport).fetch_json("https://example.com/api")
+                self.assertEqual((str(ctx.exception), ctx.exception.http_status), (reason, status))
+                self.assertEqual(body.close_count, 1)
+
+    def test_redirect_responses_are_released_before_the_next_hop(self) -> None:
+        body = RawBody(b"<html>moved</html>")
+        mock = ScriptedTransport(
+            mock_response(302, headers={"Location": "/next"}, stream=body), mock_response(200, body=b"{}"),
+        )
+        self.assertEqual(HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start"), {})
+        self.assertEqual(body.close_count, 1)
+
+    def test_stale_keep_alive_connection_is_retried_once(self) -> None:
+        attempts: list[int] = []
+
+        def closed_once(request: httpx.Request) -> httpx.Response:
+            attempts.append(len(attempts))
+            if len(attempts) == 1:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return mock_response(200, body=b"{}")
+
+        mock = ScriptedTransport(closed_once)
+        self.assertEqual(HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start"), {})
+        self.assertEqual(len(mock.requests), 2)
+        self.assertEqual(mock.requests[1].headers.get("Accept"), "application/json")
+
+        def always_closed(request: httpx.Request) -> httpx.Response:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+        mock = ScriptedTransport(always_closed)
+        with self.assertRaises(FetchError) as ctx:
+            HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
+        self.assertIn("HTTP transfer failed", str(ctx.exception))
+        self.assertEqual(len(mock.requests), 2)
+
+        # Other transport failures are never retried.
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused")
+
+        mock = ScriptedTransport(refused)
+        with self.assertRaises(FetchError):
+            HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
+        self.assertEqual(len(mock.requests), 1)
+
+    def test_unparseable_location_is_a_rejected_redirect_target(self) -> None:
+        # httpx cannot build a request for this Location; it must surface as our
+        # own redirect rejection (the phrase Panopto auth detection keys on).
+        mock = ScriptedTransport(mock_response(302, headers={"Location": "https://0177.0.0.1/x"}))
+        with self.assertRaises(FetchError) as ctx:
+            HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
+        self.assertEqual(str(ctx.exception), "Redirect target rejected before dispatch")
+        self.assertEqual(len(mock.requests), 1)
+
+    def test_download_validates_content_length_and_content_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "file.bin"
+            mock = ScriptedTransport(mock_response(200, body=b"short", headers={"Content-Length": "10"}))
+            with self.assertRaises(FetchError) as ctx:
+                HttpFetcher(transport=mock.transport).download("https://example.com/file.bin", dest)
+            self.assertEqual(str(ctx.exception), "Response body does not match Content-Length")
+            mock = ScriptedTransport(mock_response(200, body=b"br", headers={"Content-Encoding": "br"}))
+            with self.assertRaises(FetchError) as ctx:
+                HttpFetcher(transport=mock.transport).download("https://example.com/file.bin", dest)
+            self.assertIn("Unsupported Content-Encoding", str(ctx.exception))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_probe_propagates_session_required_but_swallows_other_failures(self) -> None:
+        origin = "https://learn.example.edu"
+        api = origin + "/learn/api/public/v1/courses/_1_1"
+        for reply in (
+            mock_response(302, headers={"Location": origin + "/webapps/login/"}),
+            mock_response(401),
+        ):
+            with self.subTest(status=reply.status_code):
+                fetcher = HttpFetcher(auth_origin=origin, transport=ScriptedTransport(reply).transport)
+                with self.assertRaises(SessionRequired):
+                    fetcher.probe(api)
+        truncated = RawBody(failure=httpx.RemoteProtocolError("truncated"))
+        for reply in (
+            mock_response(302, headers={"Location": "http://127.0.0.1/x"}),
+            mock_response(403),
+            mock_response(500),
+            mock_response(200, stream=truncated),
+        ):
+            with self.subTest(status=reply.status_code):
+                fetcher = HttpFetcher(auth_origin=origin, transport=ScriptedTransport(reply).transport)
+                self.assertIsNone(fetcher.probe(api))
 
 
 if __name__ == "__main__":

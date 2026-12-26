@@ -30,7 +30,7 @@ from .bbml import (
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
 from .redaction import redact_urls_for_error, stable_url
-from .safe_fetch import FetchError
+from .fetch_errors import FetchError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
 from .ultra_content import build_lti_launch_url

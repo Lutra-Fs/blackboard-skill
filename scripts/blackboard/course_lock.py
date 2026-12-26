@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import socket
-import time
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
+
+from . import RUNTIME_DEPENDENCIES_HINT
+
+try:
+    import filelock
+except ModuleNotFoundError as exc:  # offline read-only commands never load this module
+    raise ModuleNotFoundError(f"Archive writer locks need filelock. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
 from .archive_io import atomic_write_json, safe_archive_path, utc_now_iso
 
@@ -50,14 +55,13 @@ class CourseLock(AbstractContextManager["CourseLock"]):
         self.run_id = str(run_id or "") or None
         self.timeout = max(0.0, float(timeout))
         self.poll_interval = max(0.01, float(poll_interval))
-        self._fd: int | None = None
-        self._lock_path: Path | None = None
+        self._lock: filelock.BaseFileLock | None = None
         self._owner_path: Path | None = None
         self._started_at: str | None = None
 
     @property
     def acquired(self) -> bool:
-        return self._fd is not None
+        return self._lock is not None and self._lock.is_locked
 
     def acquire(self) -> CourseLock:
         if self.acquired:
@@ -70,22 +74,16 @@ class CourseLock(AbstractContextManager["CourseLock"]):
         lock_path = safe_archive_path(self.root, "_blackboard/.sync/writer.lock", label="course lock file")
         owner_path = safe_archive_path(self.root, "_blackboard/.sync/owner.json", label="course lock owner")
 
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lock_path, flags, 0o600)
-        os.fchmod(fd, 0o600)
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(fd)
-                    raise LockBusyError(self.root, self._read_owner(owner_path))
-                time.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
+        # filelock never unlinks the lock file, so every contender (including
+        # an older stdlib-flock build) keeps contending on this one stable inode.
+        # timeout=0 fails fast; a positive timeout polls until the deadline.
+        lock = filelock.FileLock(str(lock_path), timeout=self.timeout, mode=0o600)
+        try:
+            lock.acquire(poll_interval=self.poll_interval)
+        except filelock.Timeout as exc:
+            raise LockBusyError(self.root, self._read_owner(owner_path)) from exc
 
-        self._fd = fd
-        self._lock_path = lock_path
+        self._lock = lock
         self._owner_path = owner_path
         self._started_at = utc_now_iso()
         try:
@@ -96,18 +94,15 @@ class CourseLock(AbstractContextManager["CourseLock"]):
         return self
 
     def release(self) -> None:
-        fd = self._fd
-        if fd is None:
+        lock = self._lock
+        if lock is None:
             return
-        self._fd = None
+        self._lock = None
         try:
             if self._owner_path is not None:
                 self._owner_path.unlink(missing_ok=True)
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            lock.release()
 
     def __enter__(self) -> CourseLock:
         return self.acquire()

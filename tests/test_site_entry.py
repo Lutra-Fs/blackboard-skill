@@ -11,15 +11,15 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import cli
 from blackboard import course_service as service
 from blackboard import site_config
-from blackboard.safe_fetch import HttpFetcher, FetchError, _LimitedRedirectHandler, _allowed_target
+from blackboard.safe_fetch import HttpFetcher, FetchError, _allowed_target
 from blackboard.sync_models import Page
 from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, is_trusted_attachment_source_url
+from http_fixture import ScriptedTransport, mock_response
 
 
 class SiteEntryTests(unittest.TestCase):
@@ -84,14 +84,10 @@ class SiteEntryTests(unittest.TestCase):
                 site = site_config.from_origin(origin)
                 url = origin + '/learn/api/public/v1/courses/_1_1'
                 self.assertTrue(is_blackboard_url(url, site_config=site))
-                fetcher = HttpFetcher(auth_origin=site.origin)
-                response = MagicMock(status=200)
-                response.geturl.return_value = url
-                response.read.return_value = b'{}'
-                fetcher._opener = MagicMock()
-                fetcher._opener.open.return_value = response
+                mock = ScriptedTransport(mock_response(200, body=b'{}'))
+                fetcher = HttpFetcher(auth_origin=site.origin, transport=mock.transport)
                 self.assertEqual(fetcher.fetch_json(url), {})
-                fetcher._opener.open.assert_called_once()
+                self.assertEqual([str(request.url) for request in mock.requests], [url])
 
     def test_internal_attachments_publish_and_fetch_without_extra_setup(self):
         from blackboard.sync_models import Attachment
@@ -104,24 +100,31 @@ class SiteEntryTests(unittest.TestCase):
             root = Path(directory)
             service.capture(root, '_1_1', None, site_config=site,
                             pages=[page], source_status={'rest': {}})
-            fetcher = HttpFetcher(auth_origin=site.origin)
-            response = MagicMock(status=200, headers={})
-            response.geturl.return_value = url
-            response.read.side_effect = [b'%PDF-1.4\nfixture\n%%EOF\n', b'']
-            fetcher._opener = MagicMock()
-            fetcher._opener.open.return_value = response
+            mock = ScriptedTransport(mock_response(200, body=b'%PDF-1.4\nfixture\n%%EOF\n'))
+            fetcher = HttpFetcher(auth_origin=site.origin, transport=mock.transport)
             session = SimpleNamespace(transport=lambda: (None, fetcher))
             result = service.fetch(root, FetchRequest(kinds=('attachments',)), session)
             self.assertEqual(result['outcome'], 'complete', result)
-            self.assertEqual(fetcher._opener.open.call_count, 1)
+            self.assertEqual(len(mock.requests), 1)
 
     def test_internal_redirect_to_unselected_host_stays_rejected(self):
-        handler = _LimitedRedirectHandler(auth_origin='https://learn.internal')
-        request = Request('https://learn.internal/bbcswebdav/xid-123_1')
-        allowed = handler.redirect_request(request, None, 302, '', {}, 'https://learn.internal/files/reading.pdf')
-        self.assertEqual(allowed.full_url, 'https://learn.internal/files/reading.pdf')
+        mock = ScriptedTransport(
+            mock_response(302, headers={'Location': 'https://learn.internal/files/reading.pdf'}),
+            mock_response(200, body=b'{}'),
+        )
+        fetcher = HttpFetcher(auth_origin='https://learn.internal', transport=mock.transport)
+        self.assertEqual(fetcher.fetch_json('https://learn.internal/bbcswebdav/xid-123_1'), {})
+        allowed = mock.requests[1]
+        self.assertEqual(str(allowed.url), 'https://learn.internal/files/reading.pdf')
+        mock.responses = [mock_response(302, headers={'Location': 'https://unselected.internal/private'})]
         with self.assertRaises(FetchError):
-            handler.redirect_request(request, None, 302, '', {}, 'https://unselected.internal/private')
+            fetcher.fetch_json('https://learn.internal/bbcswebdav/xid-123_1')
+        # The unselected host is rejected before anything is dispatched to it.
+        self.assertEqual(
+            [str(request.url) for request in mock.requests],
+            ['https://learn.internal/bbcswebdav/xid-123_1', 'https://learn.internal/files/reading.pdf',
+             'https://learn.internal/bbcswebdav/xid-123_1'],
+        )
 
     def test_site_is_preserved_in_auth_repair_command(self):
         args = cli.build_parser().parse_args(['sync', '_1_1', '--site', 'https://learn.internal', '--root', '/tmp/course'])
@@ -136,19 +139,22 @@ class SiteEntryTests(unittest.TestCase):
 
     def test_explicit_internal_attachment_host_is_usable_but_not_arbitrary_redirects(self):
         site = site_config.SiteConfig(origin='https://learn.internal', trusted_hosts=('files.internal',))
-        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
         url = 'https://files.internal/reading.json'
-        response = MagicMock(status=200)
-        response.geturl.return_value = url
-        response.read.return_value = b'{}'
-        fetcher._opener = MagicMock()
-        fetcher._opener.open.return_value = response
+        mock = ScriptedTransport(mock_response(200, body=b'{}'))
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
         self.assertEqual(fetcher.fetch_json(url), {})
-        handler = _LimitedRedirectHandler(auth_origin=site.origin, site_config=site)
-        request = Request(site.url('/bbcswebdav/xid-123_1'))
-        self.assertEqual(handler.redirect_request(request, None, 302, '', {}, url).full_url, url)
+        # A redirect to the explicitly trusted host is followed.
+        mock.responses = [mock_response(302, headers={'Location': url}), mock_response(200, body=b'{}')]
+        self.assertEqual(fetcher.fetch_json(site.url('/bbcswebdav/xid-123_1')), {})
+        redirected = mock.requests[2]
+        self.assertEqual(str(redirected.url), url)
+        mock.responses = [mock_response(302, headers={'Location': 'https://other.internal/private'})]
         with self.assertRaises(FetchError):
-            handler.redirect_request(request, None, 302, '', {}, 'https://other.internal/private')
+            fetcher.fetch_json(site.url('/bbcswebdav/xid-123_1'))
+        self.assertEqual(
+            [str(request.url) for request in mock.requests],
+            [url, site.url('/bbcswebdav/xid-123_1'), url, site.url('/bbcswebdav/xid-123_1')],
+        )
         with self.assertRaises(FetchError):
             fetcher.fetch_json(url, url_policy=lambda _: False)
         with self.assertRaises(FetchError):
@@ -210,10 +216,8 @@ class SiteEntryTests(unittest.TestCase):
                 self.assertTrue(is_trusted_attachment_source_url(url, site_config=site))
                 self.assertTrue(_allowed_target(url, is_safe_public_https_url, site.origin, site))
 
-        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
-        fetcher._opener = MagicMock()
-        handler = _LimitedRedirectHandler(auth_origin=site.origin, site_config=site)
-        origin_request = Request(site.url('/bbcswebdav/xid-123_1'))
+        mock = ScriptedTransport()
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
 
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / 'file.bin'
@@ -226,37 +230,32 @@ class SiteEntryTests(unittest.TestCase):
                     with self.assertRaises(FetchError):
                         fetcher.download(url, dest)
                     self.assertIsNone(fetcher.probe(url))
+                    # A redirect from the origin to the cleartext URL is refused as well.
+                    mock.responses = [mock_response(302, headers={'Location': url})]
                     with self.assertRaises(FetchError):
-                        fetcher._pooled_open(Request(url), timeout=5, url_policy=is_safe_public_https_url)
-                    with self.assertRaises(FetchError):
-                        handler.redirect_request(origin_request, None, 302, '', {}, url)
-            fetcher._opener.open.assert_not_called()
+                        fetcher.fetch_json(site.url('/bbcswebdav/xid-123_1'))
+            # Only the three redirecting origin requests were dispatched; no cleartext URL ever was.
+            self.assertEqual([str(request.url) for request in mock.requests], [site.url('/bbcswebdav/xid-123_1')] * 3)
 
-    def test_pooled_open_rejects_redirect_downgrade_to_cleartext_trusted_host(self):
+    def test_redirect_downgrade_to_cleartext_trusted_host_is_rejected_before_dispatch(self):
         site = site_config.SiteConfig(
             origin='https://learn.internal',
             trusted_hosts=('files.internal',),
             trusted_host_suffixes=('example.edu',),
         )
-        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
-        redirect_response = MagicMock(
-            status=302,
-            reason='Found',
-            headers={'Location': 'http://files.example.edu/syllabus.pdf'},
-            will_close=True,
-            length=0,
+        mock = ScriptedTransport(
+            mock_response(302, headers={'Location': 'http://files.example.edu/syllabus.pdf'}),
         )
-        fake_conn = MagicMock()
-        fake_conn.getresponse.return_value = redirect_response
-        with patch.object(fetcher._pool, 'checkout', return_value=(fake_conn, False)) as checkout:
-            with self.assertRaises(FetchError) as error:
-                fetcher._pooled_open(
-                    Request('https://learn.internal/bbcswebdav/xid-123_1'),
-                    timeout=5,
-                    url_policy=is_safe_public_https_url,
-                )
-            self.assertIn('Redirect target rejected', str(error.exception))
-            self.assertEqual(checkout.call_count, 1)
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
+        with self.assertRaises(FetchError) as error:
+            fetcher.fetch_json(
+                'https://learn.internal/bbcswebdav/xid-123_1', url_policy=is_safe_public_https_url,
+            )
+        self.assertIn('Redirect target rejected', str(error.exception))
+        # Exactly one hop was dispatched: the redirect target itself never was.
+        self.assertEqual(
+            [str(request.url) for request in mock.requests], ['https://learn.internal/bbcswebdav/xid-123_1'],
+        )
 
     def test_http_origin_allows_http_trusted_hosts_and_suffixes(self):
         site = site_config.SiteConfig(

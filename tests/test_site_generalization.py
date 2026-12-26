@@ -143,34 +143,34 @@ class SiteGeneralizationTests(unittest.TestCase):
             )
 
     def test_attachment_download_rejects_oversized_unsafe_html_with_bounded_memory(self):
-        class _StreamingResponse:
-            def __init__(self, total_bytes: int, url: str) -> None:
+        import httpx
+        from http_fixture import ScriptedTransport, mock_response
+
+        total_bytes = 32 * 1024 * 1024
+
+        class _StreamingBody(httpx.SyncByteStream):
+            """An endless 64 KiB "A" stream that only the fetcher's size cap stops."""
+
+            def __init__(self) -> None:
                 self._remaining = total_bytes
-                self._url = url
-                self.status = 200
-                self.headers = {"Content-Length": str(total_bytes)}
                 self.closed = False
 
-            def geturl(self) -> str:
-                return self._url
-
-            def read(self, amt: int = -1) -> bytes:
+            def __iter__(self):
                 if self._remaining <= 0:
-                    return b""
-                size = self._remaining if (amt is None or amt < 0) else min(amt, self._remaining)
-                self._remaining -= size
-                return b"A" * size
+                    return
+                while self._remaining > 0:
+                    size = min(64 * 1024, self._remaining)
+                    self._remaining -= size
+                    yield b"A" * size
 
             def close(self) -> None:
                 self.closed = True
 
         wrapper_url = f"{CUSTOM.origin}/bbcswebdav/xid-1"
         attachment = Attachment("UNSAFE_HTML_1.html", wrapper_url, original_filename="UNSAFE_HTML_1.html")
-        response = _StreamingResponse(32 * 1024 * 1024, wrapper_url)
-        fetcher = HttpFetcher(site_config=CUSTOM)
-        opener = MagicMock()
-        opener.open.return_value = response
-        fetcher._opener = opener
+        body = _StreamingBody()
+        mock = ScriptedTransport(mock_response(200, headers={"Content-Length": str(total_bytes)}, stream=body))
+        fetcher = HttpFetcher(site_config=CUSTOM, transport=mock.transport)
         session = SimpleNamespace(transport=lambda: (None, fetcher))
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -190,7 +190,7 @@ class SiteGeneralizationTests(unittest.TestCase):
                 tracemalloc.stop()
 
             self.assertLess(peak_bytes, 4 * 1024 * 1024)
-            self.assertTrue(response.closed)
+            self.assertTrue(body.closed)
             leftover = [p for p in stage_dir.rglob("*") if p.is_file()]
             self.assertEqual(leftover, [])
 

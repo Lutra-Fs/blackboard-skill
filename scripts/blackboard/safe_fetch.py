@@ -1,20 +1,23 @@
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import re
-import ssl
-import threading
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request
 
+from . import RUNTIME_DEPENDENCIES_HINT
+
+try:
+    import httpx
+except ModuleNotFoundError as exc:  # offline commands never load this module
+    raise ModuleNotFoundError(f"Network acquisition needs httpx. {RUNTIME_DEPENDENCIES_HINT}") from exc
+
+from .fetch_errors import FetchError
 from .url_policy import is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
 from .browser_backend import SessionRequired
 
@@ -51,14 +54,6 @@ def _login_target(url: str, origin: str | None) -> bool:
         or parsed.path.startswith('/webapps/login/')
         or (parsed.path.rstrip('/') == '/ultra' and 'new_loc' in parse_qs(parsed.query, keep_blank_values=True))
     )
-
-
-class FetchError(RuntimeError):
-    """Raised when a bounded HTTP(S) transfer cannot be validated."""
-
-    def __init__(self, message: str, *, http_status: int | None = None) -> None:
-        super().__init__(message)
-        self.http_status = http_status
 
 
 def cdn_path_key(effective_url: str) -> str:
@@ -137,158 +132,32 @@ def filename_from_content_disposition(disposition: str | None) -> str | None:
     return None
 
 
-# Cap redirect hops and strip the Cookie header when a redirect crosses to a
-# different host so a Blackboard session cookie (BbRouter) is never sent to the
-# CDN host.
-class _LimitedRedirectHandler(HTTPRedirectHandler):
-    """Follow redirects with a hop cap and cross-origin cookie isolation."""
-
-    max_redirections = 5
-    max_repeats = 4  # HTTPRedirectHandler allows 4 repeats => 5 total hops.
-
-    def __init__(self, policy=is_safe_public_https_url, cookie_store=None, auth_origin=None, site_config=None):
-        self.policy = policy
-        self.cookie_store = cookie_store
-        self.auth_origin = auth_origin
-        self.site = site_config
-        super().__init__()
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if _protected(req.full_url, self.auth_origin) and _login_target(newurl, self.auth_origin):
-            raise SessionRequired('Blackboard redirected a protected request to sign-in')
-        if not _allowed_target(newurl, self.policy, self.auth_origin, self.site):
-            raise FetchError("Redirect target rejected before dispatch")
-        request = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if request is not None:
-            request.remove_header("Cookie")
-            request.remove_header("Authorization")
-            same_origin = _at_origin(newurl, req.full_url)
-            if self.cookie_store is None and same_origin and req.get_header("Cookie"):
-                request.add_unredirected_header("Cookie", req.get_header("Cookie"))
-            if self.cookie_store is not None:
-                cookie = self.cookie_store.cookie_header(newurl)
-                if cookie:
-                    request.add_unredirected_header("Cookie", cookie)
-        return request
-
-
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_STALE_CONN_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    http.client.CannotSendRequest,
-    BrokenPipeError,
-    ConnectionResetError,
-)
-
-
-class _ConnectionPool:
-    """Thread-safe per-origin HTTP/1.1 Keep-Alive connection pool."""
-
-    def __init__(self, *, max_per_host: int = 8) -> None:
-        self._max_per_host = max_per_host
-        self._lock = threading.Lock()
-        self._idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
-        self._ssl_context: ssl.SSLContext | None = None
-
-    def _get_ssl_context(self) -> ssl.SSLContext:
-        if self._ssl_context is None:
-            with self._lock:
-                if self._ssl_context is None:
-                    self._ssl_context = ssl.create_default_context()
-        return self._ssl_context
-
-    def checkout(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
-        key = (scheme, host, port)
-        with self._lock:
-            bucket = self._idle.get(key)
-            if bucket:
-                conn = bucket.pop()
-                conn.timeout = timeout
-                if conn.sock is not None:
-                    try:
-                        conn.sock.settimeout(timeout)
-                    except OSError:
-                        conn.close()
-                        return self._new_connection(scheme, host, port, timeout), False
-                return conn, True
-        return self._new_connection(scheme, host, port, timeout), False
-
-    def _new_connection(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
-        if scheme == "https":
-            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._get_ssl_context())
-        return http.client.HTTPConnection(host, port, timeout=timeout)
-
-    def checkin(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
-        with self._lock:
-            bucket = self._idle.setdefault(key, [])
-            if len(bucket) < self._max_per_host:
-                bucket.append(conn)
-                return
-        conn.close()
-
-    def close(self) -> None:
-        with self._lock:
-            buckets = list(self._idle.values())
-            self._idle.clear()
-        for bucket in buckets:
-            for conn in bucket:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-
-
-class _PooledResponse:
-    """Adapter presenting a urllib-like response over a pooled ``http.client`` connection."""
-
-    def __init__(
-        self,
-        resp: http.client.HTTPResponse,
-        conn: http.client.HTTPConnection,
-        pool: _ConnectionPool,
-        key: tuple[str, str, int],
-        url: str,
-    ) -> None:
-        self._resp = resp
-        self._conn = conn
-        self._pool = pool
-        self._key = key
-        self._url = url
-        self._closed = False
-        self.status = resp.status
-        self.reason = resp.reason
-        self.headers = resp.headers
-
-    def geturl(self) -> str:
-        return self._url
-
-    def read(self, amt: int | None = None) -> bytes:
-        return self._resp.read(amt)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        reusable = False
-        try:
-            if not self._resp.will_close:
-                if self._resp.length == 0:
-                    self._resp.read()
-                reusable = self._resp.isclosed()
-        except OSError:
-            reusable = False
-        if reusable:
-            self._pool.checkin(self._key, self._conn)
-        else:
-            try:
-                self._resp.close()
-            finally:
-                self._conn.close()
+# 301/302/303 invite the client to rewrite a non-GET/HEAD request as GET.
+_METHOD_REWRITE_STATUSES = frozenset({301, 302, 303})
+# Never forwarded verbatim across a redirect: credentials are recomputed for
+# the new origin below, and the Host header belongs to the new URL.
+_HOP_STRIPPED_HEADERS = ("cookie", "authorization", "host")
+_BODY_STRIPPED_HEADERS = ("content-type", "content-length")
+# Redirect hops followed before giving up; the cap bounds cookie re-sending and
+# policy checks to a fixed number of hops.
+_MAX_REDIRECT_HOPS = 5
+# A redirect or error body up to this size is drained so its pooled connection
+# stays reusable.
+_DRAIN_LIMIT = 65536
+# Parsed JSON never legitimately approaches this size.
+_JSON_LIMIT = 32 * 1024 * 1024
+# httpcore's exact wording when a pooled connection was closed by the server
+# before any response bytes arrived. If that wording ever changes the retry
+# below simply stops happening; nothing else depends on it.
+_STALE_CONNECTION_MESSAGE = "Server disconnected without sending a response."
+# httpx raises this while computing `response.next_request` (never used here)
+# for a Location header it cannot parse at all.
+_INVALID_LOCATION_PREFIX = "Invalid URL in location header"
 
 
 class HttpFetcher:
-    """Bounded HTTP(S) client backed by the stdlib ``urllib``, cookie-authorised.
+    """Bounded HTTP(S) client backed by ``httpx``, cookie-authorised.
 
     When ``cookie_store`` is provided (a :class:`cookie_store.CookieStore`),
     every request carries the full Blackboard cookie set (including the
@@ -297,8 +166,14 @@ class HttpFetcher:
     routing through browser navigation + download events.
 
     The redirect chain (bbcswebdav signed URL → alt CDN → xythos CDN) is
-    followed automatically; the final response's ``Content-Disposition`` header
-    is the authoritative source of each attachment's real filename.
+    followed hop by hop here, never by httpx: each target passes the URL policy
+    before dispatch and gets a Cookie header scoped to its own origin, so a
+    Blackboard session cookie never reaches a CDN host. The final response's
+    ``Content-Disposition`` header is the authoritative source of each
+    attachment's real filename.
+
+    ``transport`` replaces the network (e.g. ``httpx.MockTransport``) for
+    offline tests; production code leaves it as ``None``.
     """
 
     # Stream chunk size for downloads — large enough to amortise syscall overhead,
@@ -313,169 +188,223 @@ class HttpFetcher:
         cookie_store: Any = None,
         auth_origin: str | None = None,
         site_config=None,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.max_bytes = max_bytes
         self.cookie_store = cookie_store
         self.auth_origin = auth_origin
         self.site = site_config
-        self._opener = None
-        self._pool = _ConnectionPool()
+        # Requests are built directly rather than through Client.build_request()
+        # so httpx's own cookie jar can never replay a Set-Cookie value: the only
+        # Cookie header ever sent is the one scoped per hop below.
+        self._client = httpx.Client(transport=transport, follow_redirects=False)
 
     def close(self) -> None:
         """Close all idle Keep-Alive connections held by this fetcher."""
-        self._pool.close()
+        self._client.close()
+
+    @staticmethod
+    def _new_request(
+        method: str,
+        url: str,
+        headers: httpx.Headers,
+        content: bytes | None,
+        *,
+        timeout: float,
+        rejection: str,
+    ) -> httpx.Request:
+        """Build one hop for *url*, which the URL policy has already approved."""
+        try:
+            request = httpx.Request(
+                method, url, headers=headers, content=content,
+                extensions={"timeout": httpx.Timeout(timeout).as_dict()},
+            )
+        except httpx.InvalidURL as exc:
+            raise FetchError(rejection) from exc
+        # httpx normalises URLs (IDNA, case, default ports). Policy ran on *url*,
+        # so the wire request must still name the very same scheme, host, and port.
+        if not _at_origin(str(request.url), url):
+            raise FetchError(rejection)
+        return request
 
     def _build_request(
         self,
         url: str,
         *,
         method: str | None = None,
-        headers: dict[str, str] | None = None,
+        headers: httpx.Headers | dict[str, str] | None = None,
         data: bytes | None = None,
-    ) -> Request:
-        merged: dict[str, str] = {"User-Agent": self._USER_AGENT}
+        timeout: float = 30,
+    ) -> httpx.Request:
+        """Merge the User-Agent, origin-scoped cookies, and caller headers for *url*."""
+        merged = httpx.Headers({"User-Agent": self._USER_AGENT})
         if self.cookie_store is not None:
             cookie = self.cookie_store.cookie_header(url)
             if cookie:
                 merged["Cookie"] = cookie
             elif _protected(url, self.auth_origin):
                 raise SessionRequired('No browser cookies are available for this protected Blackboard request')
-        if headers:
-            merged.update(headers)
-        return Request(url, data=data, headers=merged, method=method)
+        # httpx.Headers.update() replaces case-insensitively, so a caller's
+        # `accept-encoding` overrides rather than duplicates `Accept-Encoding`.
+        merged.update(headers)
+        return self._new_request(
+            method or ("POST" if data else "GET"), url, merged, data or None,
+            timeout=timeout, rejection="Request URL rejected before dispatch",
+        )
 
-    def _pooled_open(
-        self,
-        request: Request,
-        *,
-        timeout: int,
-        url_policy: Callable[[str], bool],
-    ) -> _PooledResponse:
-        """Dispatch *request* over the Keep-Alive pool with redirect & cookie isolation."""
-        orig_url = request.full_url
-        if not _allowed_target(orig_url, url_policy, self.auth_origin, self.site):
-            raise FetchError("Request URL rejected before dispatch")
-        url = orig_url
-        method = request.get_method()
-        body = request.data
-        headers = dict(request.header_items())
-        headers.setdefault("Connection", "keep-alive")
-        max_hops = _LimitedRedirectHandler.max_redirections
-        for _ in range(max_hops + 1):
-            parsed = urlsplit(url)
-            scheme = parsed.scheme.lower()
-            host = parsed.hostname or ""
-            port = parsed.port or (443 if scheme == "https" else 80)
-            target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-            key = (scheme, host, port)
-            conn, reused = self._pool.checkout(scheme, host, port, timeout)
+    def _dispatch(self, request: httpx.Request) -> httpx.Response:
+        """Send one hop, streaming; the caller owns closing the response."""
+        for attempt in (1, 2):
             try:
-                conn.request(method, target, body=body, headers=headers)
-                resp = conn.getresponse()
-            except _STALE_CONN_ERRORS:
-                conn.close()
-                if not reused:
-                    raise
-                conn, _ = self._pool.checkout(scheme, host, port, timeout)
-                try:
-                    conn.request(method, target, body=body, headers=headers)
-                    resp = conn.getresponse()
-                except Exception:
-                    conn.close()
-                    raise
-            except Exception:
-                conn.close()
-                raise
+                return self._client.send(request, stream=True, auth=None, follow_redirects=False)
+            except httpx.RemoteProtocolError as exc:
+                message = str(exc)
+                if message.startswith(_INVALID_LOCATION_PREFIX):
+                    # A Location that cannot even be parsed is a target refused before dispatch.
+                    raise FetchError("Redirect target rejected before dispatch") from exc
+                # A pooled Keep-Alive connection the server closed idle fails
+                # like this before any response arrives: retry once on a fresh
+                # connection, as the hand-rolled pool this replaced did.
+                if attempt > 1 or message != _STALE_CONNECTION_MESSAGE:
+                    raise FetchError(f"HTTP transfer failed: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise FetchError(f"HTTP transfer failed: {exc}") from exc
+        raise AssertionError("unreachable")
 
-            if resp.status in _REDIRECT_STATUSES and resp.headers.get("Location"):
-                location = resp.headers.get("Location", "")
-                new_url = urljoin(url, location)
-                # Drain small redirect bodies so the origin connection can be reused immediately.
-                try:
-                    if not resp.will_close and resp.length is not None and resp.length <= 65536:
-                        resp.read()
-                        self._pool.checkin(key, conn)
-                    else:
-                        resp.close()
-                        conn.close()
-                except OSError:
-                    conn.close()
-                if _protected(url, self.auth_origin) and _login_target(new_url, self.auth_origin):
-                    raise SessionRequired('Blackboard redirected a protected request to sign-in')
-                if not _allowed_target(new_url, url_policy, self.auth_origin, self.site):
-                    raise FetchError("Redirect target rejected before dispatch")
-                prev_cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), None)
-                headers = {k: v for k, v in headers.items() if k.lower() not in ("cookie", "authorization", "host")}
-                if self.cookie_store is None and _at_origin(new_url, url) and prev_cookie:
-                    headers["Cookie"] = prev_cookie
-                elif self.cookie_store is not None:
-                    cookie = self.cookie_store.cookie_header(new_url)
-                    if cookie:
-                        headers["Cookie"] = cookie
-                if resp.status in (301, 302, 303) and method not in ("GET", "HEAD"):
-                    method = "GET"
-                    body = None
-                    headers = {
-                        k: v for k, v in headers.items()
-                        if k.lower() not in ("content-type", "content-length")
-                    }
-                url = new_url
-                continue
+    @staticmethod
+    def _discard(response: httpx.Response) -> None:
+        """Release a redirect or error response, draining a small body so its connection stays pooled."""
+        try:
+            drained = 0
+            for chunk in response.iter_raw(chunk_size=_DRAIN_LIMIT):
+                drained += len(chunk)
+                if drained >= _DRAIN_LIMIT:
+                    break
+        except httpx.HTTPError:
+            pass
+        finally:
+            response.close()
 
-            if resp.status >= 400:
-                status_code = resp.status
-                reason = resp.reason
-                try:
-                    if not resp.will_close and resp.length is not None and resp.length <= 65536:
-                        resp.read()
-                        self._pool.checkin(key, conn)
-                    else:
-                        resp.close()
-                        conn.close()
-                except OSError:
-                    conn.close()
-                if (status_code == 401 and _protected(orig_url, self.auth_origin)
-                        and _protected(url, self.auth_origin)):
-                    raise SessionRequired('Blackboard rejected the browser session (HTTP 401)')
-                raise FetchError(reason or f"HTTP {status_code}", http_status=status_code)
-
-            return _PooledResponse(resp, conn, self._pool, key, url)
-
-        raise FetchError("Too many HTTP redirects")
+    def _redirect_request(
+        self, previous: httpx.Request, status_code: int, new_url: str, *, from_url: str, timeout: float,
+    ) -> httpx.Request:
+        """Derive the next hop: credentials are recomputed for the new origin and never forwarded."""
+        headers = previous.headers.copy()
+        previous_cookie = headers.get("Cookie")
+        for name in _HOP_STRIPPED_HEADERS:
+            headers.pop(name, None)
+        if self.cookie_store is None and _at_origin(new_url, from_url) and previous_cookie:
+            headers["Cookie"] = previous_cookie
+        elif self.cookie_store is not None:
+            cookie = self.cookie_store.cookie_header(new_url)
+            if cookie:
+                headers["Cookie"] = cookie
+        method, content = previous.method, previous.content or None
+        if status_code in _METHOD_REWRITE_STATUSES and method not in ("GET", "HEAD"):
+            method, content = "GET", None
+            for name in _BODY_STRIPPED_HEADERS:
+                headers.pop(name, None)
+        return self._new_request(
+            method, new_url, headers, content,
+            timeout=timeout, rejection="Redirect target rejected before dispatch",
+        )
 
     def _open(
         self,
-        request: Request,
+        url: str,
+        request: httpx.Request,
         *,
-        timeout: int,
+        timeout: float,
         url_policy: Callable[[str], bool],
-    ) -> Any:
-        """Open with Keep-Alive pool (or injected test opener), validate final URL policy."""
+    ) -> tuple[httpx.Response, str]:
+        """Send *request* for *url*, following redirects hop by hop under policy.
+
+        Returns the final streaming response and its effective URL. The caller
+        owns closing the response.
+        """
+        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+            raise FetchError("Request URL rejected before dispatch")
+        current_url, current = url, request
+        for _ in range(_MAX_REDIRECT_HOPS + 1):
+            response = self._dispatch(current)
+            location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
+            if location:
+                new_url = urljoin(current_url, location)
+                self._discard(response)
+                if _protected(current_url, self.auth_origin) and _login_target(new_url, self.auth_origin):
+                    raise SessionRequired('Blackboard redirected a protected request to sign-in')
+                if not _allowed_target(new_url, url_policy, self.auth_origin, self.site):
+                    raise FetchError("Redirect target rejected before dispatch")
+                current = self._redirect_request(
+                    current, response.status_code, new_url, from_url=current_url, timeout=timeout,
+                )
+                current_url = new_url
+                continue
+            if response.status_code >= 400:
+                status_code, reason = response.status_code, response.reason_phrase
+                self._discard(response)
+                if (status_code == 401 and _protected(url, self.auth_origin)
+                        and _protected(current_url, self.auth_origin)):
+                    raise SessionRequired('Blackboard rejected the browser session (HTTP 401)')
+                raise FetchError(reason or f"HTTP {status_code}", http_status=status_code)
+            return response, current_url
+        raise FetchError("Too many HTTP redirects")
+
+    def _read_body(
+        self,
+        response: httpx.Response,
+        limit: int,
+        sink: Callable[[bytes], object],
+        *,
+        wire_overflow: str,
+        decoded_overflow: str,
+        incomplete: str,
+        http_status: int | None = None,
+    ) -> int:
+        """Stream *response* into *sink*, enforcing *limit* on wire and decoded bytes.
+
+        The single bounded reader behind both ``download()`` and JSON reads.
+        Raw (still compressed) bytes come from ``iter_raw`` so decompression
+        stays ours: httpx's own decoder has no per-step output bound, and a highly
+        compressible gzip payload must never be inflated in one step. Returns the
+        wire byte count.
+        """
+        content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower() or "identity"
+        if content_encoding not in {"identity", "gzip"}:
+            raise FetchError(f"Unsupported Content-Encoding: {content_encoding}", http_status=http_status)
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if content_encoding == "gzip" else None
         try:
-            if not _allowed_target(request.full_url, url_policy, self.auth_origin, self.site):
-                raise FetchError("Request URL rejected before dispatch")
-            if self._opener is not None:
-                response = self._opener.open(request, timeout=timeout)
-            else:
-                response = self._pooled_open(request, timeout=timeout, url_policy=url_policy)
-        except HTTPError as exc:
-            # A CDN's expired signed link or a course 403 is not a lost browser session.
-            if (exc.code == 401 and _protected(request.full_url, self.auth_origin)
-                    and _protected(exc.geturl(), self.auth_origin)):
-                raise SessionRequired('Blackboard rejected the browser session (HTTP 401)') from exc
-            raise FetchError(
-                exc.reason or f"HTTP {exc.code}", http_status=exc.code,
-            ) from exc
-        except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            raise FetchError(f"HTTP transfer failed: {exc}") from exc
-        effective_url = response.geturl()
-        if _protected(request.full_url, self.auth_origin) and _login_target(effective_url, self.auth_origin):
-            response.close()
-            raise SessionRequired('Blackboard redirected a protected request to sign-in')
-        if not _allowed_target(effective_url, url_policy, self.auth_origin, self.site):
-            response.close()
-            raise FetchError("Redirect target rejected by site policy")
-        return response
+            wire_bytes = decoded_bytes = 0
+            for chunk in response.iter_raw(chunk_size=self._CHUNK):
+                wire_bytes += len(chunk)
+                if wire_bytes > limit:
+                    raise FetchError(wire_overflow, http_status=http_status)
+                if decompressor is None:
+                    decoded_bytes += len(chunk)
+                    sink(chunk)
+                    continue
+                while chunk:
+                    step_limit = min(self._CHUNK, limit - decoded_bytes + 1)
+                    decoded = decompressor.decompress(chunk, step_limit)
+                    if len(decoded) > limit - decoded_bytes:
+                        raise FetchError(decoded_overflow, http_status=http_status)
+                    if decoded:
+                        decoded_bytes += len(decoded)
+                        sink(decoded)
+                    chunk = decompressor.unconsumed_tail
+            if decompressor is not None:
+                if not decompressor.eof:
+                    raise FetchError(incomplete, http_status=http_status)
+                tail = decompressor.flush()
+                if tail:
+                    if len(tail) > limit - decoded_bytes:
+                        raise FetchError(decoded_overflow, http_status=http_status)
+                    sink(tail)
+        except zlib.error as exc:
+            raise FetchError(f"Invalid gzip response: {exc}", http_status=http_status) from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise FetchError(f"HTTP transfer failed: {exc}", http_status=http_status) from exc
+        return wire_bytes
 
     def download(
         self,
@@ -505,82 +434,29 @@ class HttpFetcher:
             raise FetchError("Download destination is a symlink")
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(f".{destination.name}.tmp")
-        request = self._build_request(url, headers=headers)
-        response = self._open(request, timeout=timeout, url_policy=url_policy)
-
-        content_disposition = response.headers.get("Content-Disposition")
-        content_encoding = (response.headers.get("Content-Encoding") or "identity").strip().lower()
-        if content_encoding not in {"identity", "gzip"}:
-            response.close()
-            temporary.unlink(missing_ok=True)
-            raise FetchError(f"Unsupported Content-Encoding: {content_encoding}")
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if content_encoding == "gzip" else None
+        request = self._build_request(url, headers=headers, timeout=timeout)
+        response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy)
         renamed = False
         try:
+            content_disposition = response.headers.get("Content-Disposition")
             temporary.unlink(missing_ok=True)
-            written = 0
-            wire_bytes = 0
-            try:
-                with temporary.open("wb") as handle:
-                    while True:
-                        read_size = min(self._CHUNK, max(1, limit - wire_bytes + 1))
-                        chunk = response.read(read_size)
-                        if not chunk:
-                            break
-                        wire_bytes += len(chunk)
-                        if wire_bytes > limit:
-                            raise FetchError(
-                                f"response exceeds max bytes ({limit})"
-                            )
-                        while chunk:
-                            step_limit = min(self._CHUNK, limit - written + 1)
-                            decoded = decompressor.decompress(chunk, step_limit) if decompressor is not None else chunk
-                            if len(decoded) > limit - written:
-                                raise FetchError(
-                                    f"decoded response exceeds max bytes ({limit})"
-                                )
-                            if decoded:
-                                handle.write(decoded)
-                                written += len(decoded)
-                            if decompressor is None:
-                                break
-                            chunk = decompressor.unconsumed_tail
-                    if decompressor is not None and decompressor.eof:
-                        tail = decompressor.flush()
-                        if tail:
-                            if len(tail) > limit - written:
-                                raise FetchError(
-                                    f"decoded response exceeds max bytes ({limit})"
-                                )
-                            handle.write(tail)
-                            written += len(tail)
-            except FetchError:
-                temporary.unlink(missing_ok=True)
-                raise
-            except zlib.error as exc:
-                temporary.unlink(missing_ok=True)
-                raise FetchError(f"Invalid gzip response: {exc}") from exc
-            except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-                # A connection reset or truncated transfer mid-download surfaces here, not from _open.
-                temporary.unlink(missing_ok=True)
-                raise FetchError(f"HTTP transfer failed: {exc}") from exc
-            except BaseException:
-                temporary.unlink(missing_ok=True)
-                raise
+            with temporary.open("wb") as handle:
+                wire_bytes = self._read_body(
+                    response, limit, handle.write,
+                    wire_overflow=f"response exceeds max bytes ({limit})",
+                    decoded_overflow=f"decoded response exceeds max bytes ({limit})",
+                    incomplete="Incomplete gzip response",
+                )
+                written = handle.tell()
             length = response.headers.get("Content-Length")
             if length and length.isdigit() and wire_bytes != int(length):
-                temporary.unlink(missing_ok=True)
                 raise FetchError("Response body does not match Content-Length")
-            if decompressor is not None and not decompressor.eof:
-                temporary.unlink(missing_ok=True)
-                raise FetchError("Incomplete gzip response")
             if written <= 0:
-                temporary.unlink(missing_ok=True)
                 raise FetchError("HTTPS transfer produced no file")
             os.replace(temporary, destination)
             renamed = True
             return DownloadOutcome(
-                effective_url=response.geturl(),
+                effective_url=effective_url,
                 content_disposition=content_disposition,
             )
         finally:
@@ -606,92 +482,57 @@ class HttpFetcher:
         """
         if not _allowed_target(url, url_policy, self.auth_origin, self.site):
             return None
-        request = self._build_request(
-            url, method="GET", headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"}
-        )
         try:
-            response = self._open(request, timeout=timeout, url_policy=url_policy)
-        except (FetchError, URLError, TimeoutError, OSError):
+            request = self._build_request(
+                url, method="GET", timeout=timeout,
+                headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+            )
+            response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy)
+        except (FetchError, httpx.HTTPError, OSError):
             return None
         try:
             content_length: int | None = None
             range_header = (response.headers.get("Content-Range") or "").strip()
             match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", range_header, re.IGNORECASE)
-            if response.status == 206 and match:
+            if response.status_code == 206 and match:
                 content_length = int(match.group(3))
-            elif response.status != 206:
+            elif response.status_code != 206:
                 raw = response.headers.get("Content-Length")
                 try:
                     content_length = int(raw) if raw else None
                 except (TypeError, ValueError):
                     content_length = None
-            response.read(1)
-            encoded = (response.headers.get("Content-Encoding") or "identity").strip().lower()
+            # Start the body so a truncated transfer surfaces here, not later.
+            next(response.iter_raw(), b"")
+            encoded = (response.headers.get("Content-Encoding") or "").strip().lower()
             return {
-                "effective_url": response.geturl(),
+                "effective_url": effective_url,
                 # Encoded lengths are not comparable with decoded local files.
                 "content_length": None if encoded not in {"identity", ""} else content_length,
                 "content_disposition": response.headers.get("Content-Disposition"),
             }
-        except (URLError, http.client.HTTPException, TimeoutError, OSError):
+        except (httpx.HTTPError, OSError):
             return None
         finally:
             response.close()
 
-    def _read_json_response(self, response: Any) -> Any:
-        http_status = response.status
-        limit = min(self.max_bytes, 32 * 1024 * 1024)
+    def _read_json_response(self, response: httpx.Response) -> Any:
+        """Parse one JSON body through the shared bounded reader (32 MiB cap)."""
+        http_status = response.status_code
+        limit = min(self.max_bytes, _JSON_LIMIT)
+        chunks: list[bytes] = []
         try:
-            raw_encoding = response.headers.get("Content-Encoding") if hasattr(response, "headers") else None
-            content_encoding = (raw_encoding if isinstance(raw_encoding, str) else "").strip().lower() or "identity"
-            if content_encoding not in {"identity", "gzip"}:
-                raise FetchError(
-                    f"Unsupported Content-Encoding: {content_encoding}",
-                    http_status=http_status,
-                )
-            if content_encoding == "gzip":
-                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                chunks: list[bytes] = []
-                wire_bytes = 0
-                decoded_bytes = 0
-                while True:
-                    read_size = min(self._CHUNK, limit - wire_bytes + 1)
-                    chunk = response.read(read_size)
-                    if not chunk:
-                        break
-                    wire_bytes += len(chunk)
-                    if wire_bytes > limit:
-                        raise FetchError("JSON response exceeds size limit", http_status=http_status)
-                    while chunk:
-                        step_limit = min(self._CHUNK, limit - decoded_bytes + 1)
-                        decoded = decompressor.decompress(chunk, step_limit)
-                        if len(decoded) > limit - decoded_bytes:
-                            raise FetchError("JSON response exceeds size limit", http_status=http_status)
-                        if decoded:
-                            chunks.append(decoded)
-                            decoded_bytes += len(decoded)
-                        chunk = decompressor.unconsumed_tail
-                if not decompressor.eof:
-                    raise FetchError("Incomplete gzip response", http_status=http_status)
-                tail = decompressor.flush()
-                if tail:
-                    if len(tail) > limit - decoded_bytes:
-                        raise FetchError("JSON response exceeds size limit", http_status=http_status)
-                    chunks.append(tail)
-                    decoded_bytes += len(tail)
-                body = b"".join(chunks)
-            else:
-                body = response.read(limit + 1)
-                if len(body) > limit:
-                    raise FetchError("JSON response exceeds size limit", http_status=http_status)
-        except zlib.error as exc:
-            raise FetchError(f"Invalid gzip response: {exc}", http_status=http_status) from exc
-        except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            raise FetchError(f"HTTP transfer failed: {exc}", http_status=http_status) from exc
+            self._read_body(
+                response, limit, chunks.append,
+                wire_overflow="JSON response exceeds size limit",
+                decoded_overflow="JSON response exceeds size limit",
+                incomplete="Incomplete gzip response",
+                http_status=http_status,
+            )
         finally:
             response.close()
         try:
-            return json.loads(body)
+            return json.loads(b"".join(chunks))
         except RecursionError as exc:
             raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -714,11 +555,10 @@ class HttpFetcher:
         """
         if not _allowed_target(url, url_policy, self.auth_origin, self.site):
             raise FetchError("URL rejected by HTTPS origin policy")
-        merged = {"Accept": "application/json", "Accept-Encoding": "gzip"}
-        if headers:
-            merged.update(headers)
-        request = self._build_request(url, headers=merged)
-        response = self._open(request, timeout=timeout, url_policy=url_policy)
+        merged = httpx.Headers({"Accept": "application/json", "Accept-Encoding": "gzip"})
+        merged.update(headers)
+        request = self._build_request(url, headers=merged, timeout=timeout)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy)
         return self._read_json_response(response)
 
     def post_form_json(
@@ -739,13 +579,12 @@ class HttpFetcher:
         if not _allowed_target(url, url_policy, self.auth_origin, self.site):
             raise FetchError("URL rejected by HTTPS origin policy")
         payload = body.encode("utf-8") if isinstance(body, str) else bytes(body)
-        merged = {
+        merged = httpx.Headers({
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Accept-Encoding": "gzip",
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        }
-        if headers:
-            merged.update(headers)
-        request = self._build_request(url, method="POST", headers=merged, data=payload)
-        response = self._open(request, timeout=timeout, url_policy=url_policy)
+        })
+        merged.update(headers)
+        request = self._build_request(url, method="POST", headers=merged, data=payload, timeout=timeout)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy)
         return self._read_json_response(response)

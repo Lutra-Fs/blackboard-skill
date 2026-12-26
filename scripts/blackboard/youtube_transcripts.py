@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -33,8 +35,33 @@ DEFAULT_LANGUAGES = ("en",)
 
 # yt-dlp is the single subprocess boundary for YouTube capture. It reads the
 # browser cookie jar in-memory (no file is written) and exits with a non-zero
-# code on bot-detection or a missing video.
-YT_DLP_BIN = shutil.which("yt-dlp") or "yt-dlp"
+# code on bot-detection or a missing video. YouTube changes often enough that a
+# failure on a public video usually means a stale yt-dlp.
+YT_DLP_STALE_HINT = (
+    "If the video is public, an outdated yt-dlp is the likely cause: re-run with "
+    "`uv run --upgrade scripts/blackboard_cli.py ...` to refresh it."
+)
+
+
+def ytdlp_command() -> list[str]:
+    """Command prefix that runs yt-dlp out of process.
+
+    Prefers this interpreter's ``yt_dlp`` module (a PEP 723 ``uv run`` or
+    ``.venv`` install), so the subprocess uses the dependency the CLI declared;
+    otherwise falls back to a ``yt-dlp`` binary on ``PATH``. Resolved per
+    invocation, never at import, so offline commands pay no yt-dlp cost.
+    """
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    binary = shutil.which("yt-dlp")
+    if binary is None:
+        from .runtime import CommandExecutionError
+
+        raise CommandExecutionError(
+            "yt-dlp is not installed: run the CLI with `uv run scripts/blackboard_cli.py ...` "
+            "or install the `yt-dlp` package or put a `yt-dlp` binary on PATH"
+        )
+    return [binary]
 
 
 @dataclass(frozen=True)
@@ -127,7 +154,7 @@ def iter_youtube_links(root: Path, *, pages: list[Page]) -> list[YouTubeLink]:
 
 
 def _ytdlp_base(cookies_browser: str | None, canonical_url: str) -> list[str]:
-    cmd = [YT_DLP_BIN, "--no-warnings", "--no-playlist"]
+    cmd = ytdlp_command() + ["--no-warnings", "--no-playlist"]
     if urlparse(canonical_url).hostname == "www.ted.com":
         # A per-command plugin bridges the proven TED schema change.
         # Global yt-dlp and unrelated YouTube invocations stay untouched.
@@ -150,7 +177,11 @@ def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, run
     if not canonical_url:
         raise CommandExecutionError("youtube fetch requested with empty canonical URL")
     runner = runner or CommandRunner()
-    result = runner.run(_ytdlp_base(cookies_browser, canonical_url) + ["--skip-download", "--dump-json", canonical_url], check=True, timeout=120)
+    command = _ytdlp_base(cookies_browser, canonical_url) + ["--skip-download", "--dump-json", canonical_url]
+    try:
+        result = runner.run(command, check=True, timeout=120)
+    except CommandExecutionError as exc:
+        raise CommandExecutionError(f"{exc} {YT_DLP_STALE_HINT}") from exc
     try:
         return json.loads(result.stdout.splitlines()[-1])
     except (ValueError, IndexError) as exc:

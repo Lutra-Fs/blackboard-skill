@@ -17,7 +17,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .archive_io import ArchiveIntegrityError, atomic_write_json, is_dataless, load_json_object, safe_archive_path
+from .archive_io import (
+    ArchiveIntegrityError,
+    atomic_write_json,
+    fsync_directory,
+    is_dataless,
+    load_json_object,
+    safe_archive_path,
+)
 from .content_rules import sha256_file
 # Redaction of persisted values (key-name and query based) lives in
 # ``redaction`` with the single shared secret-key vocabulary; this module
@@ -568,13 +575,8 @@ class Store:
                         dirs_to_fsync.add(target.parent)
                 resolved_chunk.append((attempt, key, pending))
 
-            directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
             for parent in sorted(dirs_to_fsync):
-                fd = os.open(parent, directory_flags)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                fsync_directory(parent)
 
             # Phase C: settle all published attempts in memory and persist state.json once.
             for attempt, key, pending in resolved_chunk:
@@ -704,11 +706,7 @@ class Store:
                 ):
                     raise ArchiveIntegrityError('Cleanup target changed; existing file preserved')
                 target.unlink()
-                descriptor = os.open(target.parent, os.O_RDONLY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                fsync_directory(target.parent)
             # The intent was saved before unlink, so a crash here is recoverable.
             for key in list(self._file_keys_by_path.get(old['path'], ())):
                 resource = self._data['resources'][key]
@@ -914,11 +912,7 @@ class Store:
                     with source.open('rb') as f:
                         os.fsync(f.fileno())
                     os.link(source, target)
-                    fd = os.open(target.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
+                    fsync_directory(target.parent)
             resource = self._data['resources'][key]
             paths = {f['path']: f for f in resource['files']}
             for item in prepared:

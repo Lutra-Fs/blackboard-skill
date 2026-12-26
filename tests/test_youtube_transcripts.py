@@ -298,6 +298,63 @@ class CookieFallbackTests(unittest.TestCase):
         self.assertEqual(fetched, ("vtt", vtt))
 
 
+class YtdlpResolutionTests(unittest.TestCase):
+    """yt-dlp stays behind the subprocess boundary and is resolved per invocation."""
+
+    def test_prefers_this_interpreters_yt_dlp_module(self) -> None:
+        with patch.object(yt.importlib.util, "find_spec", return_value=object()), \
+                patch.object(yt.shutil, "which") as which:
+            self.assertEqual(yt.ytdlp_command(), [sys.executable, "-m", "yt_dlp"])
+        which.assert_not_called()
+
+    def test_falls_back_to_a_path_binary_without_the_module(self) -> None:
+        with patch.object(yt.importlib.util, "find_spec", return_value=None), \
+                patch.object(yt.shutil, "which", return_value="/opt/homebrew/bin/yt-dlp") as which:
+            self.assertEqual(yt.ytdlp_command(), ["/opt/homebrew/bin/yt-dlp"])
+        which.assert_called_once_with("yt-dlp")
+
+    def test_missing_yt_dlp_is_an_actionable_command_error(self) -> None:
+        with patch.object(yt.importlib.util, "find_spec", return_value=None), \
+                patch.object(yt.shutil, "which", return_value=None):
+            with self.assertRaises(CommandExecutionError) as ctx:
+                yt.ytdlp_command()
+        self.assertIn("yt-dlp is not installed", str(ctx.exception))
+        self.assertIn("uv run scripts/blackboard_cli.py", str(ctx.exception))
+
+    def test_metadata_runs_yt_dlp_as_a_subprocess_of_this_interpreter(self) -> None:
+        calls: list[tuple[list[str], bool, int | None]] = []
+
+        class RecordingRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                calls.append((list(cmd), check, timeout))
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"title": "Lecture"}) + "\n", stderr="",
+                )
+
+        url = "https://www.youtube.com/watch?v=abc123"
+        with patch.object(yt.importlib.util, "find_spec", return_value=object()):
+            meta = yt.fetch_video_metadata(url, cookies_browser="firefox", runner=RecordingRunner())
+        self.assertEqual(meta, {"title": "Lecture"})
+        (cmd, check, timeout), = calls
+        self.assertEqual(cmd[:4], [sys.executable, "-m", "yt_dlp", "--no-warnings"])
+        self.assertEqual(cmd[cmd.index("--cookies-from-browser") + 1], "firefox")
+        self.assertIn("--dump-json", cmd)
+        self.assertEqual(cmd[-1], url)
+        self.assertEqual((check, timeout), (True, 120))
+
+    def test_metadata_failure_points_at_updating_yt_dlp(self) -> None:
+        class FailingRunner:
+            def run(self, cmd, *, cwd=None, check=True, timeout=None):
+                raise CommandExecutionError("ERROR: [youtube] abc123: Sign in to confirm you're not a bot")
+
+        with self.assertRaises(CommandExecutionError) as ctx:
+            yt.fetch_video_metadata(
+                "https://www.youtube.com/watch?v=abc123", cookies_browser=None, runner=FailingRunner(),
+            )
+        self.assertIn("Sign in to confirm you're not a bot", str(ctx.exception))
+        self.assertIn("uv run --upgrade scripts/blackboard_cli.py", str(ctx.exception))
+
+
 class TrackSelectionTests(unittest.TestCase):
     VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n"
 

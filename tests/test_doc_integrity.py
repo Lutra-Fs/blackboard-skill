@@ -292,7 +292,11 @@ def _join_shell_continuations(start_line: int, lines: list[str]) -> list[tuple[i
 
 
 def _extract_cli_argv(tokens: list[str]) -> tuple[str, ...] | None:
-    """Return CLI arguments following a ``blackboard_cli.py`` token, if present."""
+    """Return CLI arguments following a ``blackboard_cli.py`` token, if present.
+
+    The launcher before the script path is not inspected, so ``uv run ... blackboard_cli.py``
+    and ``python3 ... blackboard_cli.py`` examples extract identically.
+    """
     for idx, token in enumerate(tokens):
         normalized = token.replace("\\", "/")
         if normalized == "blackboard_cli.py" or normalized.endswith("/blackboard_cli.py"):
@@ -366,9 +370,49 @@ class DocIntegrityRepositoryTests(unittest.TestCase):
     def test_repository_fenced_cli_examples_parse(self) -> None:
         examples = validate_cli_examples(REPO_ROOT)
         self.assertGreater(len(examples), 0)
+        sources = {example.source.relative_to(REPO_ROOT).as_posix() for example in examples}
+        for documented in ("README.md", "SKILL.md", "references/change-plan.md"):
+            self.assertIn(documented, sources)
+        commands = [example.command for example in examples]
+        self.assertTrue(any(command.startswith("uv run ") for command in commands))
+
+    def test_repository_cli_launchers_use_uv_run(self) -> None:
+        """Every documented invocation goes through ``uv run``, which resolves the PEP 723 dependencies."""
+        stale: list[str] = []
+        for md_file in iter_markdown_files(REPO_ROOT):
+            for lineno, line in enumerate(md_file.read_text(encoding="utf-8").splitlines(), start=1):
+                if re.search(r"python3?[^\n]*blackboard_cli\.py", line):
+                    stale.append(f"{md_file.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+        self.assertEqual(stale, [])
 
 
 class DocIntegrityUnitTests(unittest.TestCase):
+    def test_uv_run_examples_extract_like_python_examples(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "SKILL.md"
+            doc.write_text(
+                "```bash\n"
+                'uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" sync \\\n'
+                "  https://learn.example.edu/ultra/courses/_123_1/outline --root DIR\n"
+                "uv run --upgrade scripts/blackboard_cli.py fetch --root DIR\n"
+                "uv run --script scripts/blackboard_cli.py validate --root DIR\n"
+                "python3 scripts/blackboard_cli.py status --root DIR\n"
+                "uv run --help\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            examples = validate_cli_examples(root)
+            self.assertEqual(
+                [example.argv for example in examples],
+                [
+                    ("sync", "https://learn.example.edu/ultra/courses/_123_1/outline", "--root", "DIR"),
+                    ("fetch", "--root", "DIR"),
+                    ("validate", "--root", "DIR"),
+                    ("status", "--root", "DIR"),
+                ],
+            )
+
     def test_broken_file_link_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

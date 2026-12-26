@@ -12,6 +12,7 @@ from typing import Any
 from .archive_io import (
     ArchiveIntegrityError,
     atomic_write_json,
+    fsync_directory,
     load_course_tree,
     load_json_object,
     safe_archive_path,
@@ -326,7 +327,7 @@ class MetadataWriter:
         atomic_write_json(staging_root / "course-tree.json", tree_payload)
         self.state.blackboard_root.mkdir(parents=True, exist_ok=True)
         os.replace(staging_root, published_root)
-        self._fsync_directory(published_root.parent)
+        fsync_directory(published_root.parent)
         self.last_generation_id = self.generation_id
         self.last_tree_payload = tree_payload
         if safe_to_replace:
@@ -389,14 +390,6 @@ class MetadataWriter:
         attachments = links.get("attachments")
         if not isinstance(attachments, list) or len(attachments) != len(page.attachments):
             raise ArchiveIntegrityError(f"Staged page attachment inventory failed validation: {page_dir}")
-
-    @staticmethod
-    def _fsync_directory(path: Path) -> None:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
 
     def _source_for(
         self,

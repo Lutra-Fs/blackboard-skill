@@ -17,7 +17,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
-from .safe_fetch import FetchError
+from .fetch_errors import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url

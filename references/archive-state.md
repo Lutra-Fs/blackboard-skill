@@ -39,6 +39,6 @@ Acquisition requests source-provided English captions via `yt-dlp`. Check the re
 | `status: "no-captions"` | Check completed without a transcript and published `video.json`; counts as settled in `coverage` (not in `data.gaps`). Inspect `caption_probe.reason` below. |
 | `caption_probe.reason: "no-tracks"` | The source advertised no caption tracks at `checked_at`. |
 | `caption_probe.reason: "no-requested-language"` | The source advertised tracks, but none matched English (`en` / regional variants). |
-| `status: "failed"` | Acquisition or advertised-track download failed (`video.json` is not published and the item stays in `data.gaps`). Inspect the returned error or `last_error`, fix the cause (or pass `--youtube-cookies-browser BROWSER` for gated/bot-checked videos), then retry. |
+| `status: "failed"` | Acquisition or advertised-track download failed (`video.json` is not published and the item stays in `data.gaps`). Inspect the returned error or `last_error`, fix the cause (pass `--youtube-cookies-browser BROWSER` for gated/bot-checked videos; re-run with `uv run --upgrade` when the error points at an outdated `yt-dlp`), then retry. |
 
 After fixing a failure, retry with `fetch --root DIR --asset ID`. A new snapshot rechecks `no-captions` items automatically; to recheck within the same snapshot, run `fetch --root DIR --asset ID --refresh`.

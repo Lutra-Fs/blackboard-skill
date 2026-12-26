@@ -1,3 +1,5 @@
-pytest>=8.3,<10
+httpx>=0.28,<1
+filelock>=3.16,<4
 yt-dlp
+pytest>=8.3,<10
 pyrefly>=1.5,<1.6

@@ -5,11 +5,11 @@ import json
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from dataclasses import replace
 from unittest.mock import patch, MagicMock
-from urllib.request import Request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import course_service as svc
 from site_fixture import EXAMPLE_SITE
@@ -19,7 +19,8 @@ from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.cli import main
 from blackboard import resource_store
 from blackboard.resource_store import Store, asset_id, file_evidence
-from blackboard.safe_fetch import _LimitedRedirectHandler, FetchError
+from blackboard.safe_fetch import FetchError, HttpFetcher
+from http_fixture import ScriptedTransport, mock_response
 from blackboard.sync_models import Page, Attachment
 
 URL = 'https://learn.example.edu/bbcswebdav/xid-123_1'
@@ -221,12 +222,19 @@ class CourseTests(unittest.TestCase):
         with Store(self.root) as db:
             self.assertEqual(len(db.attempts()), 3)
     def test_redirect_before_dispatch_and_cookie_origin(self):
-        request=Request(URL, headers={'Cookie':'secret','Authorization':'Bearer secret'})
-        handler=_LimitedRedirectHandler()
+        credentials={'Cookie':'secret','Authorization':'Bearer secret'}
         for target in ('http://learn.example.edu/file','https://127.0.0.1/file'):
-            with self.assertRaises(FetchError):handler.redirect_request(request,None,302,'',{},target)
-        redirected=handler.redirect_request(request,None,302,'',{},'https://example.com/file')
-        self.assertIsNone(redirected.get_header('Cookie'));self.assertIsNone(redirected.get_header('Authorization'))
+            mock=ScriptedTransport(mock_response(302, headers={'Location': target}))
+            with self.assertRaises(FetchError):
+                HttpFetcher(transport=mock.transport).fetch_json(URL, headers=credentials)
+            # The rejected target is never dispatched: only the redirecting request was sent.
+            self.assertEqual([str(sent.url) for sent in mock.requests],[URL])
+        mock=ScriptedTransport(
+            mock_response(302, headers={'Location': 'https://example.com/file'}), mock_response(200, body=b'{}'))
+        HttpFetcher(transport=mock.transport).fetch_json(URL, headers=credentials)
+        redirected=mock.requests[1]
+        self.assertEqual(str(redirected.url),'https://example.com/file')
+        self.assertIsNone(redirected.headers.get('Cookie'));self.assertIsNone(redirected.headers.get('Authorization'))
     def test_implicit_course_container_is_a_boundary_not_missing_page(self):
         p=replace(page(),parent_id='_container_1',parent_title='_container_1')
         result=self.capture([p])
@@ -498,7 +506,8 @@ class IntegrationOutcomeTests(unittest.TestCase):
         session_cls.return_value.close.assert_called_once()
 
     def test_request_get_enforces_exact_origin_on_redirects(self):
-        from blackboard.safe_fetch import _ConnectionPool
+        import httpx
+        from http_fixture import mock_response
         from blackboard.site_config import SiteConfig
 
         site = SiteConfig(origin='https://bb.example.edu')
@@ -517,54 +526,17 @@ class IntegrationOutcomeTests(unittest.TestCase):
             ),
         }
 
-        class _FakeResponse:
-            def __init__(self, status: int, headers: dict[str, str], body: bytes):
-                self.status = status
-                self.reason = 'Found' if status == 302 else 'OK'
-                self.headers = headers
-                self.will_close = True
-                self.length = len(body)
-                self._buf = io.BytesIO(body)
-                self._closed = False
-
-            def read(self, amt: int | None = None) -> bytes:
-                data = self._buf.read(amt)
-                if amt is None or not data:
-                    self._closed = True
-                return data
-
-            def isclosed(self) -> bool:
-                return self._closed
-
-            def close(self) -> None:
-                self._closed = True
-
-        class _FakeConn:
-            def __init__(self, scheme: str, host: str, port: int):
-                self._scheme = scheme
-                self._host = host
-                self._port = port
-                self._resp = None
-
-            def request(self, method: str, target: str, body=None, headers=None) -> None:
-                dispatched.append((self._scheme, self._host, self._port, target))
-                status, resp_headers, resp_body = routes[(self._host, self._port, target)]
-                self._resp = _FakeResponse(status, resp_headers, resp_body)
-
-            def getresponse(self):
-                assert self._resp is not None
-                return self._resp
-
-            def close(self) -> None:
-                pass
-
-        def fake_checkout(pool_self, scheme: str, host: str, port: int, timeout: int):
-            return _FakeConn(scheme, host, port), False
+        def handle(request: httpx.Request) -> httpx.Response:
+            url = request.url
+            port = url.port or (443 if url.scheme == 'https' else 80)
+            dispatched.append((url.scheme, url.host, port, url.path))
+            status, resp_headers, resp_body = routes[(url.host, port, url.path)]
+            return mock_response(status, headers=resp_headers, body=resp_body)
 
         cookie_store = MagicMock()
         cookie_store.cookie_header.return_value = 'BbRouter=secret'
 
-        with patch.object(_ConnectionPool, 'checkout', fake_checkout), \
+        with patch.object(svc, 'HttpFetcher', partial(HttpFetcher, transport=httpx.MockTransport(handle))), \
              patch.object(svc, 'CookieStore', return_value=cookie_store), \
              patch.object(svc, 'BrowserSession'):
             same = svc.request_get(self.root, '/redirect-same', site_config=site)

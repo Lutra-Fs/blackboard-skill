@@ -67,8 +67,8 @@ If `remove_old` replaces a file of an active (planned) resource with a file owne
 Replace `<SKILL_ROOT>` with this skill's directory:
 
 ```bash
-python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR --dry-run
-python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR
+uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR --dry-run
+uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" change apply plan.json --root DIR
 ```
 
 - You MUST NOT run `change apply` with `remove_old` without comparing actual file content, previewing with `--dry-run`, and staying within the user's authorized scope, because `remove_old` permanently deletes local files that may carry annotations or unique content.

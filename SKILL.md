@@ -6,7 +6,7 @@ license: GPL-3.0
 
 # Blackboard
 
-Capture Blackboard Learn course evidence and maintain verifiable source mappings via `scripts/blackboard_cli.py` (Python 3.11+). Resolve `<SKILL_ROOT>` to this skill's directory. The caller supplies authentication and interprets course content.
+Capture Blackboard Learn course evidence and maintain verifiable source mappings via `scripts/blackboard_cli.py`. Run it with `uv run "<SKILL_ROOT>/scripts/blackboard_cli.py"`, which resolves Python 3.11+ and the declared dependencies (`httpx`, `yt-dlp`, `filelock`) on first use. Resolve `<SKILL_ROOT>` to this skill's directory. The caller supplies authentication and interprets course content.
 
 ## Requirements language
 
@@ -27,10 +27,10 @@ Check existing local archive evidence before requesting fresh captures; maintain
 First capture/sync requires an existing `--root DIR` and a course URL (or course ID + `--site`):
 
 ```bash
-python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" sync \
+uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" sync \
   https://learn.example.edu/ultra/courses/_123_1/outline --root DIR
 
-python3 "<SKILL_ROOT>/scripts/blackboard_cli.py" capture \
+uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" capture \
   _123_1 --site https://learn.example.edu --root DIR
 ```
 

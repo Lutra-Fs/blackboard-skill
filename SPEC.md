@@ -27,4 +27,4 @@ On errors, non-default `--format` modes still write a JSON envelope to stderr.
 `validate` checks registered files even when a resource decision changes its scope.
 A decision cannot hide a missing or damaged registered file.
 
-Run `python3 scripts/blackboard_cli.py --help` for exit codes and `<command> --help` for `--format` and `--dry-run` behavior.
+Run `uv run scripts/blackboard_cli.py --help` for exit codes and `<command> --help` for `--format` and `--dry-run` behavior.

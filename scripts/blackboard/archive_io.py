@@ -22,6 +22,24 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def fsync_directory(path: Path) -> None:
+    """Durably flush one directory entry (a rename, link, or unlink) to disk.
+
+    Directory fsync needs ``O_DIRECTORY`` on POSIX and has no portable Windows
+    equivalent, so both cases are a no-op instead of an error. Any other failure
+    propagates: an unflushed rename is never silently accepted on a platform
+    that does support it.
+    """
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+    if os.name == "nt" or not directory_flag:
+        return
+    descriptor = os.open(path, os.O_RDONLY | directory_flag)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def safe_artifact_name(text: str, *, fallback: str = "artifact") -> str:
     value = re.sub(r"[\\/:*?\"<>|]+", " - ", str(text or ""))
     value = re.sub(r"\s+", " ", value).strip().strip(".")
@@ -49,12 +67,7 @@ def atomic_write_text(path: Path, content: str) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         temporary = None
-        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        directory_fd = os.open(path.parent, directory_flags)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        fsync_directory(path.parent)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -82,12 +95,7 @@ def atomic_write_json(path: Path, data: Any) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         temporary = None
-        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        directory_fd = os.open(path.parent, directory_flags)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        fsync_directory(path.parent)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

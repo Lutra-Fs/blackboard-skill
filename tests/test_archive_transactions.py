@@ -1,9 +1,11 @@
 from __future__ import annotations
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +18,7 @@ from blackboard.archive_repository import ArchiveState, MetadataWriter
 
 SCRIPTS = SCRIPT_DIR
 from blackboard.course_lock import CourseLock
+from blackboard.course_lock import LockBusyError
 from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Attachment, Page
 
@@ -82,6 +85,103 @@ except LockBusyError as exc:
             with CourseLock(first, operation="first"), CourseLock(second, operation="second"):
                 self.assertTrue(Path(first, "_blackboard/.sync/owner.json").is_file())
                 self.assertTrue(Path(second, "_blackboard/.sync/owner.json").is_file())
+
+    def test_acquire_is_idempotent_and_release_repeatable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            lock = CourseLock(root, operation="once")
+            self.assertFalse(lock.acquired)
+            self.assertIs(lock.acquire(), lock)
+            self.assertTrue(lock.acquired)
+            self.assertIs(lock.acquire(), lock)
+            lock.release()
+            lock.release()
+            self.assertFalse(lock.acquired)
+            # The stable lock file outlives every holder.
+            self.assertTrue((root / "_blackboard/.sync/writer.lock").exists())
+            with CourseLock(root, operation="next", timeout=0):
+                pass
+
+    @unittest.skipIf(os.name == "nt", "file mode and inode checks are POSIX")
+    def test_timeout_reports_the_busy_owner_and_keeps_the_lock_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            lock_file = root / "_blackboard/.sync/writer.lock"
+            with CourseLock(root, operation="primary", run_id="run-primary"):
+                inode = lock_file.stat().st_ino
+                self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+                waiter = CourseLock(root, operation="waiter", timeout=0.2)
+                started = time.monotonic()
+                with self.assertRaises(LockBusyError) as ctx:
+                    waiter.acquire()
+                # The waiter polled until its deadline instead of failing fast.
+                self.assertGreaterEqual(time.monotonic() - started, 0.15)
+                self.assertFalse(waiter.acquired)
+                self.assertEqual(ctx.exception.owner["operation"], "primary")
+                self.assertEqual(ctx.exception.owner["run_id"], "run-primary")
+                self.assertEqual(ctx.exception.owner["pid"], os.getpid())
+                self.assertIn("Course archive is locked by primary", str(ctx.exception))
+            self.assertFalse((root / "_blackboard/.sync/owner.json").exists())
+            # writer.lock is never unlinked: contenders keep meeting the same inode.
+            self.assertEqual(lock_file.stat().st_ino, inode)
+
+    def test_timeout_waits_for_a_holder_that_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            holder_code = """
+import sys, time
+from blackboard.course_lock import CourseLock
+with CourseLock(sys.argv[1], operation='holder'):
+    print('held', flush=True)
+    time.sleep(0.4)
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SCRIPTS)
+            holder = subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(root)],
+                env=env, stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "held", holder.poll())
+                waiter = CourseLock(root, operation="waiter", timeout=10.0, poll_interval=0.02)
+                started = time.monotonic()
+                with waiter:
+                    waited = time.monotonic() - started
+                # Acquisition waited for the holder rather than reporting a conflict.
+                self.assertGreaterEqual(waited, 0.2)
+                self.assertFalse(waiter.acquired)
+            finally:
+                holder.wait(timeout=10)
+
+
+class FsyncDirectoryTests(unittest.TestCase):
+    def test_flushes_the_directory_and_closes_its_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            synced: list[int] = []
+            real_fsync = os.fsync
+
+            def tracking_fsync(descriptor: int) -> None:
+                synced.append(descriptor)
+                real_fsync(descriptor)
+
+            with mock.patch("os.fsync", side_effect=tracking_fsync):
+                archive_io.fsync_directory(Path(temp_dir))
+            self.assertEqual(len(synced), 1)
+            with self.assertRaises(OSError):
+                os.close(synced[0])
+
+    def test_missing_directory_propagates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(OSError):
+                archive_io.fsync_directory(Path(temp_dir) / "missing")
+
+    def test_no_op_without_directory_fsync_support(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, mock.patch("os.fsync") as fsync:
+            with mock.patch.object(os, "O_DIRECTORY", 0, create=True):
+                archive_io.fsync_directory(Path(temp_dir))
+            with mock.patch.object(archive_io.os, "name", "nt"):
+                archive_io.fsync_directory(Path(temp_dir))
+            fsync.assert_not_called()
 
 
 class MetadataGenerationTests(unittest.TestCase):
