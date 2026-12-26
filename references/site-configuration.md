@@ -34,4 +34,4 @@ Omitting integration origins leaves those integrations unavailable while ordinar
 
 ## Select trusted hosts
 
-Explicitly configured sites and trusted hosts can use internal addresses (including IPv4 and IPv6) and HTTP when specified (prefer HTTPS where supported); TLS certificate verification stays enabled. Redirects to unrelated internal or loopback hosts remain rejected.
+Explicitly configured sites and trusted hosts can use internal addresses (including IPv4 and IPv6), and TLS certificate verification stays enabled. When `origin` uses HTTPS, `trusted_hosts` and `trusted_host_suffixes` also require HTTPS; cleartext HTTP is only allowed for trusted hosts when `origin` itself is explicitly configured with HTTP (prefer HTTPS where supported). Redirects to unrelated internal or loopback hosts remain rejected.

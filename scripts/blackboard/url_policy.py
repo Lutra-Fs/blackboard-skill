@@ -146,9 +146,16 @@ def is_video_transcript_url(url: str) -> bool:
 def is_trusted_attachment_source_url(url: str, *, site_config: SiteConfig) -> bool:
     if not is_valid_http_url(url):
         return False
-    host = urlparse(url).hostname
+    parsed = urlparse(url)
+    host = parsed.hostname
     if site_config.is_blackboard_host(host):
         return site_config.matches_origin(url)
     # Blackboard's own WebDAV path is always eligible. A configured trusted
     # host/suffix may also serve an attachment or a site-specific redirect.
-    return is_blackboard_url(url, prefixes=("/bbcswebdav/",), site_config=site_config) or site_config.is_trusted_host(host)
+    if is_blackboard_url(url, prefixes=("/bbcswebdav/",), site_config=site_config):
+        return True
+    if not site_config.is_trusted_host(host):
+        return False
+    if urlparse(site_config.origin).scheme.lower() == "https" and parsed.scheme.lower() != "https":
+        return False
+    return True

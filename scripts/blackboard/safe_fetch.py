@@ -353,6 +353,8 @@ class HttpFetcher:
     ) -> _PooledResponse:
         """Dispatch *request* over the Keep-Alive pool with redirect & cookie isolation."""
         orig_url = request.full_url
+        if not _allowed_target(orig_url, url_policy, self.auth_origin, self.site):
+            raise FetchError("Request URL rejected before dispatch")
         url = orig_url
         method = request.get_method()
         body = request.data
