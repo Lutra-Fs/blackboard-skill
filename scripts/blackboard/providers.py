@@ -10,6 +10,7 @@ one-off override in ``fetch`` and deliberately not a provider.
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -20,7 +21,12 @@ from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
 from .attachment_plan import plan_unique_attachments
 from .cli_requests import FetchRequest
-from .content_rules import embedded_html_linked_download, is_unsafe_html_attachment_name, safe_filename
+from .content_rules import (
+    MAX_EMBEDDED_HTML_BYTES,
+    embedded_html_linked_download,
+    is_unsafe_html_attachment_name,
+    safe_filename,
+)
 from . import external_documents as ext
 from . import panopto_transcripts as pan
 from . import reading_lists as rl
@@ -137,20 +143,31 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
     _, fetcher = session.transport()
     target = safe_archive_path(stage, destination)
     temp = target.with_name(target.name + '.part')
-    outcome = fetcher.download(attachment.href, temp, url_policy=is_safe_public_https_url)
-    if is_unsafe_html_attachment_name(attachment.original_filename or attachment.text):
-        linked = embedded_html_linked_download(temp, site_config=site_config)
-        if not linked:
-            raise ArchiveIntegrityError('HTML wrapper has no trusted document link')
-        url, name = linked
-        fetcher.download(url, temp, url_policy=lambda value: is_trusted_attachment_source_url(value, site_config=site_config))
-        target = target.with_name(safe_filename(name, url))
-    else:
-        real = filename_from_content_disposition(outcome.content_disposition)
-        if real:
-            target = target.with_name(safe_filename(real, attachment.href))
-    evidence = file_evidence(temp, target.name)
-    temp.replace(target)  # Only inside an empty per-attempt staging directory.
+    is_unsafe_html = is_unsafe_html_attachment_name(attachment.original_filename or attachment.text)
+    try:
+        if is_unsafe_html:
+            outcome = fetcher.download(
+                attachment.href,
+                temp,
+                url_policy=is_safe_public_https_url,
+                max_bytes=MAX_EMBEDDED_HTML_BYTES,
+            )
+            linked = embedded_html_linked_download(temp, site_config=site_config)
+            if not linked:
+                raise ArchiveIntegrityError('HTML wrapper has no trusted document link')
+            url, name = linked
+            fetcher.download(url, temp, url_policy=lambda value: is_trusted_attachment_source_url(value, site_config=site_config))
+            target = target.with_name(safe_filename(name, url))
+        else:
+            outcome = fetcher.download(attachment.href, temp, url_policy=is_safe_public_https_url)
+            real = filename_from_content_disposition(outcome.content_disposition)
+            if real:
+                target = target.with_name(safe_filename(real, attachment.href))
+        evidence = file_evidence(temp, target.name)
+        temp.replace(target)  # Only inside an empty per-attempt staging directory.
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     result: dict[str, Any] = {'status': 'downloaded', 'cdn_path': cdn_path_key(outcome.effective_url)}
     stat_key = file_stat_key(target)
     if stat_key is not None:
@@ -304,7 +321,7 @@ class PanoptoProvider(Provider):
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-panopto-origin'}
 
-    def expand(self, ctx, seeds, *, catalog, decisions):
+    def expand(self, ctx, seeds, *, catalog, decisions, db: Store | None = None):
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
         Planned links seed the recording set; a cached discovery run reuses
@@ -332,7 +349,7 @@ class PanoptoProvider(Provider):
                             'status': discovery_decision['decision'], 'reason': discovery_decision['reason']})
             need_discovery = False
         if not ctx.request.dry_run and need_discovery:
-            with Store(ctx.root, create=True) as discovery_db:
+            with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as discovery_db:
                 discovery_key = discovery_db.asset('panopto-discovery', discovery_url)
                 cached = None if ctx.request.refresh else discovery_db.reusable(discovery_key, ctx.snapshot)
                 if cached:
@@ -363,7 +380,7 @@ class PanoptoProvider(Provider):
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
             if not ctx.request.dry_run:
                 # Discovery-only retries must still expose unacquired recordings.
-                with Store(ctx.root, create=True) as inventory_db:
+                with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as inventory_db:
                     for url in links:
                         inventory_db.asset('panopto', url)
             results.append({'asset_id': discovery_key, 'kind': 'panopto-discovery',

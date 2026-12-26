@@ -865,6 +865,220 @@ class AcquisitionTransactionTests(unittest.TestCase):
             self.assertEqual(db.attempt(attempt)[1]['status'], 'complete')
             self.assertIn('a.pdf', db._files_by_path)
 
+    def test_batched_50_acquisitions_bounds_state_writes_and_deduplicates_dir_fsyncs(self):
+        self.capture()
+        real_write = resource_store.atomic_write_json
+        real_open = resource_store.os.open
+        real_close = resource_store.os.close
+        real_fsync = resource_store.os.fsync
+        dir_fsync_paths: list[Path] = []
+        opened_dirs: dict[int, Path] = {}
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            p = Path(path)
+            if p.is_dir():
+                opened_dirs[fd] = p
+            return fd
+
+        def tracking_close(fd):
+            opened_dirs.pop(fd, None)
+            return real_close(fd)
+
+        def tracking_fsync(fd):
+            if fd in opened_dirs:
+                dir_fsync_paths.append(opened_dirs[fd])
+            return real_fsync(fd)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/batch-{i:02d}.pdf', save=False)
+                for i in range(50)
+            ]
+            db.flush()
+            with (
+                patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock,
+                patch('blackboard.resource_store.os.open', side_effect=tracking_open),
+                patch('blackboard.resource_store.os.close', side_effect=tracking_close),
+                patch('blackboard.resource_store.os.fsync', side_effect=tracking_fsync),
+            ):
+                outcomes = []
+                with db.batch(flush_every=32):
+                    for i, key in enumerate(keys):
+                        subdir = f'Week {i % 2 + 1}'
+                        with db.acquisition(key, 'snap') as acq:
+                            target_dir = acq.stage / subdir
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                            (target_dir / f'batch-{i:02d}.pdf').write_bytes(PDF)
+                            acq.result = {'status': 'downloaded'}
+                        # Acquisition.outcome must be populated immediately after exiting acquisition().
+                        self.assertEqual(acq.outcome['status'], 'downloaded')
+                        self.assertEqual(acq.outcome['files'], [f'{subdir}/batch-{i:02d}.pdf'])
+                        outcomes.append(acq.outcome)
+
+            # 50 resources with flush_every=32 => 2 chunks => 2 * 2 = 4 atomic_write_json calls.
+            self.assertLessEqual(write_mock.call_count, 4)
+            # 2 chunks * 2 unique target subdirectories = 4 directory fsyncs (not 50).
+            target_dir_fsyncs = [p for p in dir_fsync_paths if p.name.startswith('Week ')]
+            self.assertEqual(len(target_dir_fsyncs), 4)
+            self.assertEqual(len(outcomes), 50)
+            self.assertEqual(db.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(db.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'Week {i % 2 + 1}' / f'batch-{i:02d}.pdf').is_file())
+            staging_root = self.root / '_blackboard/staging'
+            self.assertEqual(list(staging_root.iterdir()) if staging_root.exists() else [], [])
+
+    def test_batch_reentrant_and_handles_duplicate_keys_and_in_flight_paths(self):
+        self.capture()
+        pdf_alt = b'%PDF-1.4\n1 0 obj << /Type /Catalog /Alt 1 >> endobj\n%%EOF\n'
+        real_write = resource_store.atomic_write_json
+        with Store(self.root, create=True) as db:
+            k1 = db.asset('attachments', 'https://learn.example.edu/dup-1.pdf', save=False)
+            k2 = db.asset('attachments', 'https://learn.example.edu/dup-2.pdf', save=False)
+            k3 = db.asset('attachments', 'https://learn.example.edu/dup-3.pdf', save=False)
+            db.flush()
+            with patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock:
+                with db.batch(flush_every=32):
+                    with db.batch(flush_every=32):
+                        with db.acquisition(k1, 'snap') as acq1:
+                            (acq1.stage / 'shared.pdf').write_bytes(PDF)
+                            acq1.result = {'status': 'downloaded'}
+                        # Inner batch exit must not flush prematurely.
+                    self.assertEqual(write_mock.call_count, 0)
+                    # Different content targeting same in-flight path gets collision-safe name without early flush.
+                    with db.acquisition(k2, 'snap') as acq2:
+                        (acq2.stage / 'shared.pdf').write_bytes(pdf_alt)
+                        acq2.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 0)
+                    self.assertNotEqual(acq1.outcome['files'], acq2.outcome['files'])
+                    self.assertTrue(acq2.outcome['files'][0].startswith('shared ['))
+                    # Same content targeting same in-flight path triggers path-dependency flush first.
+                    with db.acquisition(k3, 'snap') as acq3:
+                        (acq3.stage / 'shared.pdf').write_bytes(PDF)
+                        acq3.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 2)
+                    self.assertEqual(acq3.outcome['files'], ['shared.pdf'])
+                    # Duplicate key k3 triggers flush before starting new attempt.
+                    with db.acquisition(k3, 'snap2') as acq3b:
+                        (acq3b.stage / 'shared.pdf').write_bytes(PDF)
+                        acq3b.result = {'status': 'downloaded'}
+                    self.assertEqual(write_mock.call_count, 4)
+                # Final outer exit flushes acq3b.
+                self.assertEqual(write_mock.call_count, 6)
+            for key in (k1, k2, k3):
+                self.assertTrue(db.reusable(key))
+                for rel in db.success(key)['paths']:
+                    self.assertTrue((self.root / rel).is_file())
+
+    def test_batch_phase_a_prepare_save_failure_rolls_back_and_leaves_targets_untouched(self):
+        self.capture()
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-a-{i}.pdf', save=False)
+                for i in range(4)
+            ]
+            db.flush()
+            with patch('blackboard.resource_store.atomic_write_json', side_effect=OSError('phase A disk full')):
+                with self.assertRaisesRegex(OSError, 'phase A disk full'):
+                    with db.batch(flush_every=4):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-a-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded'}
+            # Targets must remain untouched and in-memory state rolled back to disk.
+            for i, key in enumerate(keys):
+                self.assertFalse((self.root / f'phase-a-{i}.pdf').exists())
+                self.assertFalse(db.reusable(key, 'snap'))
+            self.assertEqual(db.pending_ids(), [])
+        with Store(self.root, create=True) as fresh:
+            self.assertEqual(fresh.recover(), [])
+            self.assertEqual(fresh.pending_ids(), [])
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
+    def test_batch_phase_b_mid_link_failure_recovers_all_prepared_resources(self):
+        self.capture()
+        real_link = resource_store.os.link
+        link_calls = 0
+
+        def fail_on_third_link(src, dst):
+            nonlocal link_calls
+            link_calls += 1
+            if link_calls == 3:
+                raise OSError('simulated mid-Phase B link failure')
+            return real_link(src, dst)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-b-{i}.pdf', save=False)
+                for i in range(5)
+            ]
+            db.flush()
+            attempts = []
+            with patch('blackboard.resource_store.os.link', side_effect=fail_on_third_link):
+                with self.assertRaisesRegex(OSError, 'simulated mid-Phase B link failure'):
+                    with db.batch(flush_every=5):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-b-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded', 'cdn_path': f'https://cdn.example.com/b-{i}?token=sec'}
+                                attempts.append(acq.attempt)
+            # All 5 prepared staging dirs must survive so recover() can settle them.
+            self.assertEqual(db.prepared_attempt_count(), 5)
+            for attempt in attempts:
+                self.assertTrue((self.root / '_blackboard/staging' / attempt).exists())
+
+        with Store(self.root, create=True) as fresh:
+            recovered = fresh.recover()
+            self.assertEqual(set(recovered), set(attempts))
+            self.assertEqual(fresh.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(fresh.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'phase-b-{i}.pdf').is_file())
+                self.assertEqual(fresh.revision(key), {'cdn_path': f'https://cdn.example.com/b-{i}', 'checked_snapshot': 'snap'})
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
+    def test_batch_phase_c_commit_failure_recovers_all_prepared_resources(self):
+        self.capture()
+        real_write = resource_store.atomic_write_json
+
+        def fail_phase_c_commit(path, data):
+            if isinstance(data, dict) and any(
+                'success' in r and 'pending' not in r
+                for r in data.get('resources', {}).values()
+            ):
+                raise OSError('simulated Phase C commit failure')
+            real_write(path, data)
+
+        with Store(self.root, create=True) as db:
+            keys = [
+                db.asset('attachments', f'https://learn.example.edu/phase-c-{i}.pdf', save=False)
+                for i in range(4)
+            ]
+            db.flush()
+            attempts = []
+            with patch('blackboard.resource_store.atomic_write_json', side_effect=fail_phase_c_commit):
+                with self.assertRaisesRegex(OSError, 'simulated Phase C commit failure'):
+                    with db.batch(flush_every=4):
+                        for i, key in enumerate(keys):
+                            with db.acquisition(key, 'snap') as acq:
+                                (acq.stage / f'phase-c-{i}.pdf').write_bytes(PDF)
+                                acq.result = {'status': 'downloaded'}
+                                attempts.append(acq.attempt)
+            # In-memory state rolled back to Phase A prepared state, staging dirs kept.
+            self.assertEqual(db.prepared_attempt_count(), 4)
+            for attempt in attempts:
+                self.assertTrue((self.root / '_blackboard/staging' / attempt).exists())
+
+        with Store(self.root, create=True) as fresh:
+            recovered = fresh.recover()
+            self.assertEqual(set(recovered), set(attempts))
+            self.assertEqual(fresh.pending_ids(), [])
+            for i, key in enumerate(keys):
+                self.assertTrue(fresh.reusable(key, 'snap'))
+                self.assertTrue((self.root / f'phase-c-{i}.pdf').is_file())
+            self.assertFalse((self.root / '_blackboard/staging').exists())
+
 
 class ResourceDecisionOfflineTests(unittest.TestCase):
     setUp = CourseTests.setUp
@@ -1226,6 +1440,122 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(path)
 
+    def test_file_evidence_validates_epub_container(self):
+        import zipfile
+
+        valid_epub = self.root / 'book.epub'
+        with zipfile.ZipFile(valid_epub, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('mimetype', b'application/epub+zip')
+            zf.writestr('META-INF/container.xml', '<container/>')
+        ev = file_evidence(valid_epub)
+        self.assertEqual(ev['size'], valid_epub.stat().st_size)
+        self.assertEqual(ev['validation'], 'signature-container')
+
+        missing_mimetype = self.root / 'missing.epub'
+        with zipfile.ZipFile(missing_mimetype, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('META-INF/container.xml', '<container/>')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(missing_mimetype)
+
+        wrong_mimetype = self.root / 'wrong.epub'
+        with zipfile.ZipFile(wrong_mimetype, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('mimetype', b'application/octet-stream')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(wrong_mimetype)
+
+        not_a_zip = self.root / 'html.epub'
+        not_a_zip.write_text('<html>login</html>', encoding='utf-8')
+        with self.assertRaises(ArchiveIntegrityError):
+            file_evidence(not_a_zip)
+
+    def test_validate_file_signature_rejects_encrypted_zip_office_and_epub_members(self):
+        import zipfile
+
+        def _mark_encrypted(raw: bytes) -> bytes:
+            data = bytearray(raw)
+            for sig, flag_offset in ((b'PK\x03\x04', 6), (b'PK\x01\x02', 8)):
+                pos = 0
+                while True:
+                    idx = data.find(sig, pos)
+                    if idx < 0:
+                        break
+                    data[idx + flag_offset] |= 0x01
+                    pos = idx + 4
+            return bytes(data)
+
+        cases = [
+            ('encrypted.zip', [('secret.txt', b'classified')]),
+            ('encrypted.docx', [('[Content_Types].xml', '<Types/>'), ('word/document.xml', '<w:document/>')]),
+            ('encrypted.epub', [('mimetype', b'application/epub+zip'), ('META-INF/container.xml', '<container/>')]),
+        ]
+        for filename, entries in cases:
+            with self.subTest(filename=filename):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for member_name, payload in entries:
+                        zf.writestr(member_name, payload)
+                path = self.root / filename
+                path.write_bytes(_mark_encrypted(buf.getvalue()))
+                with self.assertRaises(ArchiveIntegrityError):
+                    resource_store.validate_file_signature(path)
+
+    def test_external_document_acquisition_hashes_once_without_subprocess(self):
+        import zipfile
+        from blackboard import external_documents as ed
+        from blackboard import safe_fetch
+        from blackboard.content_rules import sha256_file as real_sha256_file
+
+        self.capture()
+        buf_docx = io.BytesIO()
+        with zipfile.ZipFile(buf_docx, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', '<Types/>')
+            zf.writestr('word/document.xml', '<w:document/>')
+        buf_epub = io.BytesIO()
+        with zipfile.ZipFile(buf_epub, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('mimetype', b'application/epub+zip')
+            zf.writestr('META-INF/container.xml', '<container/>')
+
+        docs = [
+            ('https://example.com/files/reading.pdf', PDF, '.pdf'),
+            ('https://example.com/files/notes.docx', buf_docx.getvalue(), '.docx'),
+            ('https://example.com/files/book.epub', buf_epub.getvalue(), '.epub'),
+        ]
+
+        runner = MagicMock()
+        runner.run.side_effect = AssertionError('CommandRunner.run must not be called')
+        doc_sha_calls: list[Path] = []
+
+        def counted_sha256(path):
+            p = Path(path)
+            if p.suffix.lower() != '.json':
+                doc_sha_calls.append(p)
+            return real_sha256_file(p)
+
+        for url, payload, suffix in docs:
+            doc_sha_calls.clear()
+
+            def fake_download(_self, _url, dest, *, headers=None, _payload=payload):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(_payload)
+
+            with (
+                patch.object(safe_fetch.HttpFetcher, 'download', new=fake_download),
+                patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
+                patch.object(ed, 'sha256_file', side_effect=counted_sha256),
+            ):
+                with Store(self.root, create=True) as db:
+                    key = db.asset('external-docs', url)
+                    with db.acquisition(key, 'snapshot') as acq:
+                        doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='10_Week_01')
+                        acq.result = ed.download_document(doc, runner=runner)
+                    self.assertEqual(acq.outcome['status'], 'downloaded')
+
+            self.assertEqual(len(doc_sha_calls), 1, f'Expected 1 sha256_file call for {suffix}, got {doc_sha_calls}')
+
+        runner.run.assert_not_called()
+        state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
+        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+
     def test_validate_skips_sha256_and_preserves_signature_checks(self):
         import zipfile
 
@@ -1277,6 +1607,162 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             any('Week_1/archive.zip: ZIP compression ratio exceeds limit' in issue for issue in damaged['issues']),
             damaged['issues'],
         )
+
+    def test_fetch_reuses_single_store_across_modes(self):
+        from blackboard import panopto_transcripts as pan
+        from blackboard.ultra_content import canonical_ultra_course_url
+
+        self.capture()
+        discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
+        recording_url = f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=11111111-1111-1111-1111-111111111111'
+        discovery_key = asset_id('panopto-discovery', discovery_url)
+        attachment_key = asset_id('attachments', URL)
+
+        def fake_download(url, dest, **_kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF)
+            return SimpleNamespace(content_disposition='', effective_url='https://cdn.example.edu/files/v1/reading.pdf')
+
+        session = SimpleNamespace(
+            transport=lambda: (MagicMock(), SimpleNamespace(
+                download=fake_download,
+                probe=lambda _url, **_kw: {'effective_url': 'https://cdn.example.edu/files/v1/reading.pdf'},
+            )),
+            runner=MagicMock(),
+            close=lambda: None,
+        )
+
+        # Prime attachment so incremental fetch exercises reuse + probe path.
+        with patch.object(pan, 'discover_course_menu_panopto_links', return_value=[]):
+            first = svc.fetch(self.root, args(kind=['attachments', 'panopto']), session, site_config=EXAMPLE_SITE)
+        self.assertEqual(first['outcome'], 'complete')
+
+        orig_init = Store.__init__
+        orig_check = Store.check
+
+        def run_counted(fn):
+            init_calls = []
+            full_check_calls = 0
+
+            def wrapped_init(store_self, *a, **kw):
+                orig_init(store_self, *a, **kw)
+                init_calls.append(store_self.writable)
+
+            def wrapped_check(store_self, *, keys=None):
+                nonlocal full_check_calls
+                if keys is None:
+                    full_check_calls += 1
+                return orig_check(store_self, keys=keys)
+
+            with patch.object(Store, '__init__', wrapped_init), patch.object(Store, 'check', wrapped_check):
+                result = fn()
+            return result, init_calls, full_check_calls
+
+        with self.subTest('incremental'):
+            with patch.object(pan, 'discover_course_menu_panopto_links', return_value=[]):
+                res, inits, full_checks = run_counted(
+                    lambda: svc.fetch(self.root, args(kind=['attachments', 'panopto']), session, site_config=EXAMPLE_SITE)
+                )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+
+        with self.subTest('dry-run'):
+            res, inits, full_checks = run_counted(
+                lambda: svc.fetch(self.root, args(kind=['attachments', 'panopto'], dry_run=True), session, site_config=EXAMPLE_SITE)
+            )
+            self.assertTrue(res['dry_run'])
+            self.assertEqual(inits, [False])
+            self.assertEqual(full_checks, 1)
+
+        with self.subTest('panopto-discovery-only-retry'):
+            discovered = [pan.PanoptoLink(recording_url, course_root=self.root, link_title='Lecture 1')]
+            with patch.object(pan, 'discover_course_menu_panopto_links', return_value=discovered):
+                res, inits, full_checks = run_counted(
+                    lambda: svc.fetch(
+                        self.root,
+                        args(kind=['panopto'], asset=[discovery_key], refresh=True),
+                        session,
+                        site_config=EXAMPLE_SITE,
+                    )
+                )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+            with Store(self.root) as db:
+                self.assertIn(asset_id('panopto', recording_url), db.registered_resources())
+
+        with self.subTest('decided-only'):
+            self.exclude([attachment_key], 'excluded for test')
+            res, inits, full_checks = run_counted(
+                lambda: svc.fetch(self.root, args(asset=[attachment_key]), session, site_config=EXAMPLE_SITE)
+            )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(res['results'][0]['status'], 'exclude')
+            self.assertEqual(inits, [True])
+            self.assertEqual(full_checks, 1)
+
+    def test_cli_fetch_loads_archive_state_and_store_once(self):
+        from blackboard.archive_repository import ArchiveState
+
+        self.capture()
+        orig_archive_init = ArchiveState.__init__
+        orig_store_init = Store.__init__
+        archive_inits = 0
+        store_inits = 0
+
+        def counted_archive_init(arch_self, *a, **kw):
+            nonlocal archive_inits
+            archive_inits += 1
+            return orig_archive_init(arch_self, *a, **kw)
+
+        def counted_store_init(store_self, *a, **kw):
+            nonlocal store_inits
+            store_inits += 1
+            return orig_store_init(store_self, *a, **kw)
+
+        output = io.StringIO()
+        with patch.object(ArchiveState, '__init__', counted_archive_init), \
+                patch.object(Store, '__init__', counted_store_init), \
+                contextlib.redirect_stdout(output):
+            code = main(['fetch', '--root', str(self.root), '--kind', 'attachments', '--dry-run'])
+        self.assertEqual(code, 0)
+        self.assertEqual(archive_inits, 1)
+        self.assertEqual(store_inits, 1)
+
+    def test_cli_sync_does_not_pass_stale_archive_state_to_fetch(self):
+        self.capture()
+        captured_kwargs = {}
+
+        def fake_fetch(root, request, session, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {'snapshot': 'new-snap', 'results': [], 'recovered': [], 'complete': True, 'outcome': 'complete'}
+
+        output = io.StringIO()
+        with patch.object(svc, 'Session'), \
+                patch.object(svc, 'capture', return_value={'snapshot': 'new-snap', 'published': True, 'outcome': 'complete'}), \
+                patch.object(svc, 'fetch', side_effect=fake_fetch) as fetch_mock, \
+                contextlib.redirect_stdout(output):
+            code = main(['sync', '_1_1', '--root', str(self.root)])
+        self.assertEqual(code, 0)
+        fetch_mock.assert_called_once()
+        self.assertIsNone(captured_kwargs.get('archive'))
+
+    def test_store_writable_flag_and_missing_tree_precedence(self):
+        with self.assertRaises(ArchiveIntegrityError):
+            Store(self.root, create=False, writable=True)
+
+        # Missing course-tree.json takes precedence over missing state.json in fetch().
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            svc.fetch(self.root, args(), None, site_config=EXAMPLE_SITE)
+        self.assertNotIn('State missing', str(ctx.exception))
+
+        # Dry-run Store enforces read-only mode even when state.json exists.
+        self.capture()
+        with Store(self.root, create=False, writable=False) as ro_db:
+            self.assertFalse(ro_db.writable)
+            with self.assertRaises(ArchiveIntegrityError):
+                ro_db.save()
 
 
 if __name__=='__main__': unittest.main()

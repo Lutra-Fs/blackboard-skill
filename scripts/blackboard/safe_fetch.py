@@ -483,6 +483,7 @@ class HttpFetcher:
         url_policy: Callable[[str], bool] = is_safe_public_https_url,
         headers: dict[str, str] | None = None,
         timeout: int = 180,
+        max_bytes: int | None = None,
     ) -> DownloadOutcome:
         """Download once, streaming to ``destination``, returning the outcome.
 
@@ -493,6 +494,9 @@ class HttpFetcher:
         atomically renames on success so a crash never leaves a half-file at
         the target path.
         """
+        if max_bytes is not None and max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        limit = self.max_bytes if max_bytes is None else min(self.max_bytes, max_bytes)
         if not _allowed_target(url, url_policy, self.auth_origin, self.site):
             raise FetchError("URL rejected by HTTPS origin policy")
         if destination.is_symlink():
@@ -517,23 +521,25 @@ class HttpFetcher:
             try:
                 with temporary.open("wb") as handle:
                     while True:
-                        chunk = response.read(self._CHUNK)
+                        read_size = min(self._CHUNK, max(1, limit - wire_bytes + 1))
+                        chunk = response.read(read_size)
                         if not chunk:
                             break
                         wire_bytes += len(chunk)
-                        if wire_bytes > self.max_bytes:
+                        if wire_bytes > limit:
                             raise FetchError(
-                                f"response exceeds max bytes ({self.max_bytes})"
+                                f"response exceeds max bytes ({limit})"
                             )
                         while chunk:
-                            remaining = self.max_bytes - written + 1
-                            decoded = decompressor.decompress(chunk, remaining) if decompressor is not None else chunk
-                            if len(decoded) > self.max_bytes - written:
+                            step_limit = min(self._CHUNK, limit - written + 1)
+                            decoded = decompressor.decompress(chunk, step_limit) if decompressor is not None else chunk
+                            if len(decoded) > limit - written:
                                 raise FetchError(
-                                    f"decoded response exceeds max bytes ({self.max_bytes})"
+                                    f"decoded response exceeds max bytes ({limit})"
                                 )
-                            handle.write(decoded)
-                            written += len(decoded)
+                            if decoded:
+                                handle.write(decoded)
+                                written += len(decoded)
                             if decompressor is None:
                                 break
                             chunk = decompressor.unconsumed_tail
@@ -643,8 +649,8 @@ class HttpFetcher:
                     if wire_bytes > limit:
                         raise FetchError("JSON response exceeds size limit", http_status=http_status)
                     while chunk:
-                        remaining = limit - decoded_bytes + 1
-                        decoded = decompressor.decompress(chunk, remaining)
+                        step_limit = min(self._CHUNK, limit - decoded_bytes + 1)
+                        decoded = decompressor.decompress(chunk, step_limit)
                         if len(decoded) > limit - decoded_bytes:
                             raise FetchError("JSON response exceeds size limit", http_status=http_status)
                         if decoded:
@@ -672,6 +678,8 @@ class HttpFetcher:
             response.close()
         try:
             return json.loads(body)
+        except RecursionError as exc:
+            raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FetchError(f"non-JSON response: {exc}", http_status=http_status) from exc
 
