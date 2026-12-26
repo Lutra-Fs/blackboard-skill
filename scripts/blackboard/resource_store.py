@@ -184,16 +184,24 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
         try:
             with zipfile.ZipFile(path) as z:
                 _validate_zip_container(z, size, prefix=prefix)
-        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        except ArchiveIntegrityError:
+            raise
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
             raise ArchiveIntegrityError('Expected Office/ZIP container') from exc
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
     elif name.endswith('.ris'):
-        body = path.read_text(encoding='utf-8-sig')
+        try:
+            body = path.read_text(encoding='utf-8-sig')
+        except UnicodeDecodeError as exc:
+            raise ArchiveIntegrityError('Invalid RIS encoding') from exc
         if not re.search(r'^TY  - ', body, re.MULTILINE) or not re.search(r'^ER  -', body, re.MULTILINE):
             raise ArchiveIntegrityError('Invalid RIS records')
     elif name.endswith('.json'):
-        json.loads(path.read_text())  # Lists are valid caption documents.
+        try:
+            json.loads(path.read_text(encoding='utf-8'))  # Lists are valid caption documents.
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ArchiveIntegrityError('Invalid JSON document') from exc
     elif head.lstrip().lower().startswith((b'<!doctype html', b'<html')) and not name.endswith(('.html', '.htm')):
         raise ArchiveIntegrityError('Unexpected HTML response')
     return size
@@ -776,12 +784,15 @@ class Store:
             if not path.is_file() or path.name.endswith(('.part', '.tmp')) or path.name == 'manifest.json':
                 continue
             if path.suffix.lower() in ('.json', '.md', '.vtt', '.srt'):
-                body = path.read_text(encoding='utf-8')
-                body = body.replace(str(stage), str(self.root))
-                if path.suffix.lower() == '.json':
-                    body = dumps(json.loads(body)) + '\n'
-                else:
-                    body = clean(body)
+                try:
+                    body = path.read_text(encoding='utf-8')
+                    body = body.replace(str(stage), str(self.root))
+                    if path.suffix.lower() == '.json':
+                        body = dumps(json.loads(body)) + '\n'
+                    else:
+                        body = clean(body)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                    raise ArchiveIntegrityError(f'Invalid staged text/JSON file: {path.name}') from exc
                 path.write_text(body, encoding='utf-8')
                 if verified_evidence is not None:
                     verified_evidence.pop(path.resolve(), None)
