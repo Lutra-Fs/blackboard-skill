@@ -1,9 +1,14 @@
+"""ego-browser is the sole browser backend.
+
+Every test here drives :class:`BrowserSession` through fakes at the single
+subprocess seam (``_run_cli`` / the ``CommandRunner``), so no ego-browser
+binary, daemon, or network is ever touched.
+"""
 from __future__ import annotations
 
 import contextlib
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -15,475 +20,324 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-# Keep standalone (`python3 tests/test_browser_backend.py`) runs offline too:
-# pin the chain to the kimi transport, whose I/O the fakes below intercept.
-os.environ.setdefault("BLACKBOARD_BROWSER_BACKEND", "kimi")
-
 from blackboard import browser_backend
-from blackboard.browser_backend import BrowserSession, probe_kimi_health
-
-
-def _ok(data) -> bytes:
-    return json.dumps({"ok": True, "data": data}).encode("utf-8")
-
-
+from blackboard.browser_backend import (
+    BrowserSession,
+    BrowserUnavailable,
+    SessionRequired,
+    probe_ego_health,
+)
+from blackboard.cli_requests import LockBusyError
 from site_fixture import EXAMPLE_SITE
+
+EGO_TOOL = "/fake/ego-browser"
+
+
+def _result(returncode: int = 0, stdout: str = "", stderr: str = "") -> browser_backend._CliResult:
+    return browser_backend._CliResult(returncode, stdout, stderr)
+
+
+def _ok(value: str, *, stderr: bool = True) -> browser_backend._CliResult:
+    """A successful ``__BB_RESULT__`` marker; ego-browser's nodejs mode logs to stderr."""
+    line = f'__BB_RESULT__ {{"ok": true, "value": {json.dumps(value)}}}\n'
+    return _result(0, "" if stderr else line, line if stderr else "")
+
+
+class _FakeCli:
+    """Records _run_cli calls and replays canned results."""
+
+    def __init__(self, results=()) -> None:
+        self.results = list(results)
+        self.calls: list[dict] = []
+
+    def __call__(self, cmd, *, timeout=None, input_text=None):
+        self.calls.append({"cmd": cmd, "timeout": timeout, "input_text": input_text})
+        result = self.results.pop(0) if self.results else _result(0, "", "")
+        return result
+
+
+class _FakeCommandRunner:
+    """Stand-in for ``runtime.CommandRunner``: the one subprocess boundary."""
+
+    def __init__(self, results=()) -> None:
+        self.results = list(results)
+        self.calls: list[tuple[list[str], float, str | None]] = []
+
+    def run_cli(self, cmd, *, timeout, input_text=None):
+        self.calls.append((cmd, timeout, input_text))
+        return self.results.pop(0) if self.results else _result(0, "", "")
+
+
+class _ego_tool:
+    """Context manager pointing the tool lookup at a fake binary (or none)."""
+
+    def __init__(self, path: str | None = EGO_TOOL) -> None:
+        self.path = path
+
+    def __enter__(self):
+        self._patch = patch.object(browser_backend, "_resolve_tool", return_value=self.path)
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._patch.stop()
+
+
+class SingleBackendTests(unittest.TestCase):
+    def test_ego_is_the_only_backend_and_construction_runs_no_subprocess(self) -> None:
+        with patch.object(browser_backend, "_run_cli", side_effect=AssertionError("construction must not run a CLI")):
+            self.assertEqual(BrowserSession().backend, "ego")
+            self.assertEqual(BrowserSession(session="t").backend, "ego")
+        self.assertEqual(BrowserSession(session="t").session, "t")
+        self.assertEqual(BrowserSession().session, "blackboard-sync")
+
+    def test_backend_selector_is_gone(self) -> None:
+        # The constructor no longer accepts a backend selector of any kind, and
+        # no chain/pin/alias routing survives: ego is the only backend.
+        with self.assertRaises(TypeError):
+            BrowserSession(session="t", backend="ego")  # type: ignore[call-arg]
+        for removed in ("BACKEND_ENV_VAR", "DEFAULT_BACKEND_CHAIN", "_BACKEND_ALIASES", "_IMPL_FACTORIES",
+                        "_make_impl", "_PROBE_CACHE", "_PROBE_FUNCTIONS", "probe_backend_health",
+                        "resolve_backend", "resolve_session_backend", "effective_backend_chain",
+                        "normalize_backend_name"):
+            self.assertFalse(hasattr(browser_backend, removed), removed)
+
+    def test_missing_cli_raises_browser_unavailable_on_first_operation(self) -> None:
+        with _ego_tool(None):
+            session = BrowserSession(session="t")  # construction still succeeds
+            with self.assertRaises(BrowserUnavailable) as ctx:
+                session.open("https://learn.example.edu/ultra/")
+        self.assertEqual(ctx.exception.code, "browser.unavailable")
+        self.assertIn("ego-browser CLI not found", str(ctx.exception))
+
+
+class CommandRunnerBoundaryTests(unittest.TestCase):
+    def test_operations_go_through_the_single_command_runner_seam(self) -> None:
+        runner = _FakeCommandRunner([_ok("clicked")])
+        with _ego_tool(), patch.object(browser_backend, "_COMMAND_RUNNER", runner):
+            value = BrowserSession(session="t").eval_text("(function(){return 'clicked';})();")
+        self.assertEqual(value, "clicked")
+        self.assertEqual(len(runner.calls), 1)
+        cmd, timeout, script = runner.calls[0]
+        self.assertEqual(cmd, [EGO_TOOL, "nodejs"])
+        self.assertEqual(timeout, 90)
+        self.assertIn('taskSpace("t")', script)
+        self.assertIn('page("p1")', script)
+        self.assertIn('page.evaluate("(function(){return \'clicked\';})();")', script)
+
+    def test_run_cli_is_the_command_runner_method(self) -> None:
+        from blackboard.runtime import CliResult, CommandRunner
+
+        self.assertIsInstance(browser_backend._COMMAND_RUNNER, CommandRunner)
+        self.assertIs(browser_backend._CliResult, CliResult)
+        self.assertIs(browser_backend._COMMAND_RUNNER.run_cli.__func__, CommandRunner.run_cli)
+
 
 class BrowserSessionTransportTests(unittest.TestCase):
     def _session(self) -> BrowserSession:
-        return BrowserSession(session="t", backend="kimi")
+        return BrowserSession(session="t")
 
-    def test_open_timeout_is_not_serialized_into_request_body(self) -> None:
-        # _command's private _timeout kwarg must only set the urlopen timeout,
-        # never leak into the JSON body sent to the daemon.
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok({"tabId": "tab-9"})
+    def test_open_returns_page_label_and_navigates_target_url(self) -> None:
+        fake = _FakeCli([_result(0, '__BB_RESULT__ {"ok": true, "url": "https://learn.example.edu/ultra"}\n', "")])
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
             tab = self._session().open("https://learn.example.edu/ultra/")
-        self.assertEqual(tab, "tab-9")
-        request = mock_open.call_args.args[0]
-        body = json.loads(request.data.decode("utf-8"))
-        self.assertNotIn("_timeout", body)
-        self.assertEqual(mock_open.call_args.kwargs["timeout"], 30)
+        self.assertEqual(tab, "p1")
+        self.assertEqual(fake.calls[0]["cmd"], [EGO_TOOL, "nodejs"])
+        self.assertEqual(fake.calls[0]["timeout"], 60)
+        script = fake.calls[0]["input_text"]
+        self.assertIn('page.goto("https://learn.example.edu/ultra/", {timeout: 30000, waitUntil: "domcontentloaded"})', script)
+
+    def test_goto_navigates_through_open(self) -> None:
+        fake = _FakeCli([_result(0, '__BB_RESULT__ {"ok": true, "url": "https://x/next"}\n', "")])
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
+            self._session().goto("https://x/next")
+        self.assertIn('page.goto("https://x/next"', fake.calls[0]["input_text"])
+
+    def test_eval_text_returns_string_value(self) -> None:
+        # ego-browser routes console.log to stderr; the marker is scanned there too.
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_ok("clicked")])):
+            self.assertEqual(self._session().eval_text("(function(){return 'clicked';})();"), "clicked")
+
+    def test_eval_text_stringifies_non_string_values(self) -> None:
+        for value, expected in ((None, ""), (7, "7"), ({"a": [1]}, '{"a": [1]}')):
+            with self.subTest(value=value), _ego_tool(), \
+                    patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_ok(value)])):
+                self.assertEqual(self._session().eval_text("x"), expected)
 
     def test_eval_json_parses_json_value(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok(
-                {"value": '{"authenticated": true}'}
-            )
-            value = self._session().eval_json("JSON.stringify({authenticated: true})")
-        self.assertEqual(value, {"authenticated": True})
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_ok('{"authenticated": true}')])):
+            self.assertEqual(self._session().eval_json("JSON.stringify({authenticated: true})"), {"authenticated": True})
 
-    def test_non_ok_error_raises_redacted_message(self) -> None:
-        err = json.dumps({
-            "ok": False,
-            "error": {"message": "evaluate blew up at https://learn.example.edu/p?token=secret&sig=abc"},
-        }).encode("utf-8")
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = err
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().eval_text("x")
+    def test_eval_json_rejects_non_json_with_redacted_error(self) -> None:
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_ok("<html>token=secret</html>")])), \
+                self.assertRaises(RuntimeError) as ctx:
+            self._session().eval_json("x")
+        self.assertIn("Could not parse browser eval JSON", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+
+    def test_marker_is_scanned_on_stdout_too(self) -> None:
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_ok("from-stdout", stderr=False)])):
+            self.assertEqual(self._session().eval_text("x"), "from-stdout")
+
+    def test_non_ok_payload_raises_redacted_message(self) -> None:
+        payload = '__BB_RESULT__ {"ok": false, "error": "evaluate blew up at https://learn.example.edu/p?token=secret&sig=abc"}'
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_result(0, payload + "\n", "noise\n")])), \
+                self.assertRaises(RuntimeError) as ctx:
+            self._session().eval_text("x")
         message = str(ctx.exception)
         self.assertIn("evaluate blew up", message)
         self.assertIn("https://learn.example.edu/p", message)
         self.assertNotIn("secret", message)
         self.assertNotIn("abc", message)
 
+    def test_nonzero_exit_raises_redacted_output(self) -> None:
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_result(2, "", "boom at https://cdn.example.com/f?token=verysecret")])), \
+                self.assertRaises(RuntimeError) as ctx:
+            self._session().open("https://learn.example.edu/")
+        self.assertIn("ego-browser open failed", str(ctx.exception))
+        self.assertNotIn("verysecret", str(ctx.exception))
 
-class ProbeHealthTests(unittest.TestCase):
-    def test_probe_ok_when_daemon_returns_ok(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok([])
-            health = probe_kimi_health()
-        self.assertTrue(health["ok"])
-
-    def test_probe_unreachable_returns_false(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen", side_effect=OSError("refused")):
-            health = probe_kimi_health()
-        self.assertFalse(health["ok"])
-        self.assertFalse(health["daemon"])
-
-
-class ChainResolutionTests(unittest.TestCase):
-    AUTO_CHAIN = ("ego", "browser-use", "kimi")
-
-    def test_effective_backend_chain_resolution(self) -> None:
-        cases = [
-            ("", self.AUTO_CHAIN),
-            ("auto", self.AUTO_CHAIN),
-            ("kimi", ("kimi",)),
-            ("Kimi-Webbridge", ("kimi",)),
-            ("browser-use,kimi", ("browser-use", "kimi")),
-            ("kimi,webbridge", ("kimi",)),
-        ]
-        for env_value, expected in cases:
-            with self.subTest(env=env_value):
-                with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": env_value}):
-                    self.assertEqual(browser_backend.effective_backend_chain(), expected)
-        # A constructor argument takes precedence over the environment.
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "kimi"}):
-            self.assertEqual(browser_backend.effective_backend_chain("ego"), ("ego",))
-        with self.assertRaises(ValueError):
-            browser_backend.effective_backend_chain("mosaic")
-
-    def test_pinned_backend_selection_skips_probing(self) -> None:
-        # Both pin levels (constructor argument, single-name env var) select
-        # the backend without health probing.
-        with patch.object(browser_backend, "probe_backend_health") as probe:
-            session = BrowserSession(session="t", backend="ego")
-        self.assertEqual(session.backend, "ego")
-        probe.assert_not_called()
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "kimi"}), \
-                patch.object(browser_backend, "probe_backend_health") as probe:
-            session = BrowserSession(session="t")
-        self.assertEqual(session.backend, "kimi")
-        probe.assert_not_called()
-
-    def test_unknown_backend_name_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            BrowserSession(session="t", backend="netscape")
-
-    def test_auto_resolution_walks_default_chain_order(self) -> None:
-        probed: list[str] = []
-
-        def fake_probe(name: str) -> dict:
-            probed.append(name)
-            return {"ok": name == "kimi"}
-
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "auto"}), \
-                patch.object(browser_backend, "probe_backend_health", side_effect=fake_probe):
-            session = BrowserSession(session="t")
-        self.assertEqual(session.backend, "kimi")
-        self.assertEqual(probed, ["ego", "browser-use", "kimi"])
-
-    def test_auto_resolution_reports_unavailable(self) -> None:
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "auto"}), \
-                patch.object(browser_backend, "probe_backend_health", return_value={"ok": False}) as probe:
-            with self.assertRaises(browser_backend.BrowserUnavailable):
-                BrowserSession(session="t")
-        self.assertEqual([call.args[0] for call in probe.call_args_list], list(self.AUTO_CHAIN))
-
-    def test_resolve_backend_returns_name_only(self) -> None:
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "kimi"}):
-            self.assertEqual(browser_backend.resolve_backend(None), "kimi")
-        with patch.dict(os.environ, {"BLACKBOARD_BROWSER_BACKEND": "auto"}), \
-                patch.object(browser_backend, "probe_backend_health",
-                             side_effect=lambda name: {"ok": name == "browser-use"}):
-            self.assertEqual(browser_backend.resolve_backend(None), "browser-use")
-
-
-class ProbeCacheTests(unittest.TestCase):
-    def test_probe_backend_health_caches_per_name(self) -> None:
-        calls: list[list[str]] = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return browser_backend._CliResult(0, '{"ok": true}\n', "")
-
-        with patch.dict(browser_backend._PROBE_CACHE, clear=True), \
-                patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake_run):
-            first = browser_backend.probe_backend_health("browser-use")
-            second = browser_backend.probe_backend_health("browser-use")
-        self.assertTrue(first["ok"])
-        self.assertTrue(second["ok"])
-        self.assertEqual(len(calls), 1)
-
-
-class _FakeCli:
-    """Records _run_cli calls and replays canned results."""
-
-    def __init__(self, results) -> None:
-        self.results = list(results)
-        self.calls: list[dict] = []
-
-    def __call__(self, cmd, *, timeout=None, input_text=None):
-        self.calls.append({"cmd": cmd, "timeout": timeout, "input_text": input_text})
-        result = self.results.pop(0) if self.results else browser_backend._CliResult(0, "", "")
-        return result
-
-
-class EgoBackendTests(unittest.TestCase):
-    def _session(self) -> BrowserSession:
-        return BrowserSession(session="t", backend="ego")
-
-    def test_open_returns_page_label_and_navigates_target_url(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, '__BB_RESULT__ {"ok": true, "url": "https://x/ultra"}\n', "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            tab = self._session().open("https://learn.example.edu/ultra/")
-        self.assertEqual(tab, "p1")
-        self.assertEqual(fake.calls[0]["cmd"], ["/fake/ego-browser", "nodejs"])
-        self.assertIn("https://learn.example.edu/ultra/", fake.calls[0]["input_text"])
-
-    def test_eval_text_returns_string_value(self) -> None:
-        # ego-browser routes console.log to stderr; the marker is scanned there too.
-        fake = _FakeCli([browser_backend._CliResult(0, "", '__BB_RESULT__ {"ok": true, "value": "clicked"}\n')])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            value = self._session().eval_text("(function(){return 'clicked';})();")
-        self.assertEqual(value, "clicked")
-
-    def test_missing_marker_raises(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, "nothing here\n", "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            with self.assertRaises(RuntimeError):
+    def test_missing_or_malformed_marker_raises(self) -> None:
+        for result in (_result(0, "nothing here\n", ""), _result(0, "__BB_RESULT__ not json\n", ""),
+                       _result(0, "__BB_RESULT__ [1, 2]\n", "")):
+            with self.subTest(stdout=result.stdout.strip()), _ego_tool(), \
+                    patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([result])), \
+                    self.assertRaises(RuntimeError) as ctx:
                 self._session().eval_text("x")
+            self.assertIn("produced no result marker", str(ctx.exception))
 
     def test_close_finishes_task_and_swallows_errors(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(1, "", "space gone")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
+        fake = _FakeCli([_result(1, "", "space gone")])
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
             self._session().close()  # must not raise
         self.assertEqual(len(fake.calls), 1)
         self.assertIn("task.finish({keep: []})", fake.calls[0]["input_text"])
         self.assertEqual(fake.calls[0]["timeout"], 30)
 
-
-class BrowserUseBackendTests(unittest.TestCase):
-    def _session(self) -> BrowserSession:
-        return BrowserSession(session="t", backend="browser-use")
-
-    def test_open_parses_tab_id_and_falls_back_to_constant_tab(self) -> None:
-        tab_json = browser_backend._CliResult(0, '{"tab_id": "tab-7"}\n', "")
-        plain = browser_backend._CliResult(0, "navigated\n", "")
-        for result, expected in ((tab_json, "tab-7"), (plain, "browser-use")):
-            with self.subTest(stdout=result.stdout.strip()):
-                fake = _FakeCli([result])
-                with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                        patch.object(browser_backend, "_run_cli", side_effect=fake):
-                    tab = self._session().open("https://learn.example.edu/ultra/")
-                self.assertEqual(tab, expected)
-                self.assertEqual(
-                    fake.calls[0]["cmd"],
-                    ["/fake/browser-use", "--session", "t", "--json", "open", "https://learn.example.edu/ultra/"],
-                )
-
-    def test_eval_text_unwraps_payload_shapes(self) -> None:
-        # Real observed shape is {"id", "success", "data": {"result": <value>}};
-        # other builds hoist the value to the top level, print it as plain
-        # text, or exit non-zero.
-        cases = [
-            ('{"id": "r1", "success": true, "data": {"result": "1"}}', "1"),
-            ('{"success": true, "result": "1"}', "1"),
-            ("0\n", "0"),
-        ]
-        for stdout, expected in cases:
-            with self.subTest(stdout=stdout):
-                fake = _FakeCli([browser_backend._CliResult(0, stdout, "")])
-                with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                        patch.object(browser_backend, "_run_cli", side_effect=fake):
-                    self.assertEqual(self._session().eval_text("window.authenticated"), expected)
-
-    def test_eval_text_unknown_payload_shape_raises(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, '{"weird": 1}\n', "ignored")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            with self.assertRaises(RuntimeError):
-                self._session().eval_text("x")
-
-    def test_close_is_a_noop(self) -> None:
-        fake = _FakeCli([])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            self._session().close()
-        self.assertEqual(fake.calls, [])
+    def test_close_is_idempotent(self) -> None:
+        fake = _FakeCli([_result(0, '__BB_RESULT__ {"ok": true}\n', "")])
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
+            session = self._session()
+            session.close()
+            session.close()
+        self.assertEqual(len(fake.calls), 1)
 
 
-class KimiCookieTests(unittest.TestCase):
-    def _session(self) -> BrowserSession:
-        return BrowserSession(session="t", backend="kimi")
+class EgoProbeHealthTests(unittest.TestCase):
+    def test_probe_ok_when_marker_roundtrips(self) -> None:
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", return_value=_result(0, "", "__BB_PROBE__ ego-ok\n")) as run:
+            health = probe_ego_health()
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["bin"], EGO_TOOL)
+        self.assertEqual(health["detail"], "roundtrip ok")
+        self.assertEqual(run.call_args.args[0], [EGO_TOOL, "nodejs"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 20)
+        self.assertIn('taskSpace("blackboard-probe")', run.call_args.kwargs["input_text"])
 
-    def test_cookies_posts_cdp_getcookies_with_urls(self) -> None:
-        urls = ["https://learn.example.edu/", "https://example.leganto.exlibrisgroup.com/"]
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok(
-                {"cookies": [{"name": "BbRouter", "value": "x"}]}
-            )
-            cookies = self._session().cookies(urls)
-        self.assertEqual(cookies, [{"name": "BbRouter", "value": "x"}])
-        body = json.loads(mock_open.call_args.args[0].data.decode("utf-8"))
-        self.assertEqual(body["action"], "cdp")
-        self.assertEqual(body["args"]["method"], "Network.getCookies")
-        self.assertEqual(body["args"]["params"]["urls"], urls)
-        self.assertEqual(body["session"], "t")
-        self.assertEqual(mock_open.call_args.kwargs["timeout"], 15)
+    def test_probe_fails_when_cli_is_missing(self) -> None:
+        with _ego_tool(None), patch.object(browser_backend, "_run_cli", side_effect=AssertionError("must not run")):
+            self.assertEqual(probe_ego_health(), {"ok": False, "detail": "ego-browser CLI not found"})
 
-    def test_cookies_filters_entries_without_name_or_value(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok(
-                {"cookies": [
-                    {"name": "good", "value": "v"},
-                    {"name": "empty", "value": ""},
-                    {"value": "no-name"},
-                    {},
-                    "not-a-dict",
-                ]}
-            )
-            cookies = self._session().cookies(["https://learn.example.edu/"])
-        self.assertEqual(cookies, [{"name": "good", "value": "v"}])
-
-    def test_cookies_empty_set_is_a_valid_read(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok({"cookies": []})
-            self.assertEqual(self._session().cookies(["https://learn.example.edu/"]), [])
-
-    def test_cookies_daemon_unreachable_raises(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen", side_effect=OSError("refused")):
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().cookies(["https://learn.example.edu/"])
-        self.assertIn("unreachable", str(ctx.exception))
-
-    def test_cookies_missing_cookies_key_raises(self) -> None:
-        with patch("blackboard.browser_backend.urllib.request.urlopen") as mock_open:
-            mock_open.return_value.__enter__.return_value.read.return_value = _ok({"nomatch": 1})
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().cookies(["https://learn.example.edu/"])
-        self.assertIn("returned no cookies", str(ctx.exception))
+    def test_probe_fails_on_nonzero_exit_or_missing_marker(self) -> None:
+        for result in (_result(1, "", "__BB_PROBE__ ego-ok"), _result(0, "no marker", ""), _result(124, "", "timed out")):
+            with self.subTest(returncode=result.returncode, stderr=result.stderr.strip()), _ego_tool(), \
+                    patch.object(browser_backend, "_run_cli", return_value=result):
+                self.assertFalse(probe_ego_health()["ok"])
 
 
 class EgoCookieTests(unittest.TestCase):
     def _session(self) -> BrowserSession:
-        return BrowserSession(session="blackboard-sync", backend="ego")
+        return BrowserSession(session="blackboard-sync")
 
     def test_cookies_parses_marker_cookies(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(
+        fake = _FakeCli([_result(
             0,
             "",
             # ego-browser routes console.log to stderr; markers are scanned there too.
             '__BB_RESULT__ {"ok": true, "cookies": ['
             '{"name": "BbRouter", "value": "bb", "domain": "learn.example.edu", "path": "/", "secure": true}]}',
         )])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
             cookies = self._session().cookies(["https://learn.example.edu/"])
         self.assertEqual(cookies[0]["name"], "BbRouter")
-        self.assertEqual(fake.calls[0]["cmd"], ["/fake/ego-browser", "nodejs"])
+        self.assertEqual(fake.calls[0]["cmd"], [EGO_TOOL, "nodejs"])
+        self.assertEqual(fake.calls[0]["timeout"], 30)
         script = fake.calls[0]["input_text"]
         self.assertIn('taskSpace("blackboard-sync")', script)
         self.assertIn('page("p1")', script)
         self.assertIn("Network.getCookies", script)
         self.assertIn('"https://learn.example.edu/"', script)
 
+    def test_cookies_filters_entries_without_name_or_value(self) -> None:
+        payload = ('__BB_RESULT__ {"ok": true, "cookies": ['
+                   '{"name": "good", "value": "v"}, {"name": "empty", "value": ""}, {"value": "no-name"}, {}, "not-a-dict"]}')
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_result(0, payload, "")])):
+            self.assertEqual(self._session().cookies(["https://learn.example.edu/"]), [{"name": "good", "value": "v"}])
+
     def test_cookies_empty_set_is_a_valid_read(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, '__BB_RESULT__ {"ok": true, "cookies": []}', "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_result(0, '__BB_RESULT__ {"ok": true, "cookies": []}', "")])):
             self.assertEqual(self._session().cookies(["https://learn.example.edu/"]), [])
 
     def test_cookies_failure_redacts_signed_url(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(
-            1, "", "fetch failed at https://cdn.example.com/f?token=verysecret")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/ego-browser"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().cookies(["https://learn.example.edu/"])
+        fake = _FakeCli([_result(1, "", "fetch failed at https://cdn.example.com/f?token=verysecret")])
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake), \
+                self.assertRaises(RuntimeError) as ctx:
+            self._session().cookies(["https://learn.example.edu/"])
         self.assertIn("ego-browser cookie fetch failed", str(ctx.exception))
         self.assertNotIn("verysecret", str(ctx.exception))
 
+    def test_cookies_missing_cookies_key_raises(self) -> None:
+        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=_FakeCli([_result(0, '__BB_RESULT__ {"ok": true, "nomatch": 1}', "")])), \
+                self.assertRaises(RuntimeError) as ctx:
+            self._session().cookies(["https://learn.example.edu/"])
+        self.assertIn("returned no cookies", str(ctx.exception))
 
-class BrowserUseCookieTests(unittest.TestCase):
-    def _session(self) -> BrowserSession:
-        return BrowserSession(session="t", backend="browser-use")
 
-    def test_cookies_normalizes_and_returns_cdp_shape(self) -> None:
-        payload = {
-            "id": "r1",
-            "success": True,
-            "data": {"cookies": [
-                {"name": "BbRouter", "value": "bb", "domain": "learn.example.edu",
-                 "path": "/", "secure": True, "host_only": False},
-                {"name": "default", "value": "1"},
-                {"name": "", "value": "1"},
-                {"name": "empty", "value": ""},
-            ]},
-        }
-        fake = _FakeCli([browser_backend._CliResult(0, json.dumps(payload), "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            cookies = self._session().cookies(["https://learn.example.edu/"])
-        self.assertEqual(
-            fake.calls[0]["cmd"],
-            ["/fake/browser-use", "--session", "t", "--json", "cookies", "get"],
-        )
-        self.assertEqual(cookies[0]["hostOnly"], False)
-        self.assertEqual(cookies[0]["path"], "/")
-        self.assertIs(cookies[0]["secure"], True)
-        self.assertEqual(cookies[1:], [{"name": "default", "value": "1", "domain": "", "path": "/", "secure": False}])
-
-    def test_cookies_accepts_observed_payload_shapes(self) -> None:
-        # Observed shape is {"id", "success", "data": {"cookies": [...]}};
-        # other builds emit a top-level "cookies" key or a bare list.
-        payloads = [
-            json.dumps({"id": "r1", "success": True, "data": {"cookies": [
-                {"name": "a", "value": "1", "domain": "learn.example.edu"},
-            ]}}),
-            json.dumps({"cookies": [
-                {"name": "a", "value": "1", "domain": "learn.example.edu"},
-            ]}),
-            json.dumps([
-                {"name": "a", "value": "1", "url": "https://learn.example.edu/ultra"},
-            ]),
-        ]
-        for stdout in payloads:
-            with self.subTest(stdout=stdout[:40]):
-                fake = _FakeCli([browser_backend._CliResult(0, stdout, "")])
-                with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                        patch.object(browser_backend, "_run_cli", side_effect=fake):
-                    cookies = self._session().cookies(["https://learn.example.edu/"])
-                expected = {"name": "a", "value": "1", "domain": "learn.example.edu", "path": "/", "secure": False}
-                if stdout.startswith("["):
-                    expected["url"] = "https://learn.example.edu/ultra"
-                self.assertEqual(cookies, [expected])
-
-    def test_cookies_unrecognized_payload_raises(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, '{"nope": true}', "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().cookies(["https://learn.example.edu/"])
-        self.assertIn("unrecognized payload", str(ctx.exception))
-
-    def test_cookies_nonzero_exit_raises_redacted(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(3, "", "cookies blew up at https://x/p?sig=abc123")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                self._session().cookies(["https://learn.example.edu/"])
-        self.assertIn("browser-use cookies get failed", str(ctx.exception))
-        self.assertNotIn("abc123", str(ctx.exception))
-
-    def test_cookies_empty_set_is_a_valid_read(self) -> None:
-        fake = _FakeCli([browser_backend._CliResult(0, '{"cookies": []}', "")])
-        with patch.object(browser_backend, "_resolve_tool", return_value="/fake/browser-use"), \
-                patch.object(browser_backend, "_run_cli", side_effect=fake):
-            self.assertEqual(self._session().cookies(["https://learn.example.edu/"]), [])
-
-class CliBackendFlagTests(unittest.TestCase):
-    def test_browser_backend_flag_parses_on_browser_commands(self) -> None:
-        from blackboard.cli import build_parser, main
+class CliBrowserFlagTests(unittest.TestCase):
+    def test_browser_session_flag_reaches_the_service_without_a_backend_selector(self) -> None:
         from blackboard import course_service as svc
+        from blackboard.cli import build_parser, main
 
         with tempfile.TemporaryDirectory() as tmp:
-            cases = [
-                (["capture", "_1_1", "--root", tmp, "--dry-run", "--browser-backend", "ego,browser-use"], "ego,browser-use"),
-                (["sync", "_1_1", "--root", tmp, "--dry-run", "--browser-backend", "auto"], "auto"),
-                (["fetch", "--root", tmp, "--dry-run", "--browser-backend", "kimi"], "kimi"),
-            ]
-            for argv, expected in cases:
+            for command in ("capture", "sync", "fetch"):
+                argv = [command, "--root", tmp, "--dry-run", "--browser-session", "shared session"]
+                if command in ("capture", "sync"):
+                    argv.insert(1, "_1_1")
                 argv.extend(["--site", EXAMPLE_SITE.origin])
-                with self.subTest(argv=argv):
+                with self.subTest(command=command):
                     args = build_parser().parse_args(argv)
-                    self.assertEqual(args.browser_backend, expected)
+                    self.assertEqual(args.browser_session, "shared session")
+                    self.assertFalse(hasattr(args, "browser_backend"))
                     session = MagicMock()
                     session.site = EXAMPLE_SITE
                     with patch.object(svc, "Session", return_value=session) as factory, \
                             patch.object(svc, "capture", return_value={"outcome": "complete"}) as capture, \
                             patch.object(svc, "fetch", return_value={"outcome": "complete"}) as fetch, \
                             contextlib.redirect_stdout(io.StringIO()):
-                        code = main(argv)
-                    self.assertEqual(code, 0)
-                    if argv[0] in ("capture", "sync"):
+                        self.assertEqual(main(argv), 0)
+                    if command in ("capture", "sync"):
                         self.assertIs(capture.call_args.args[2], session)
-                        self.assertTrue(capture.call_args.kwargs['dry_run'])
-                        self.assertEqual(factory.call_args.args[1].browser_backend, expected)
+                        self.assertEqual(factory.call_args.args[1].browser_session, "shared session")
+                        self.assertFalse(hasattr(factory.call_args.args[1], "browser_backend"))
                         fetch.assert_not_called()  # sync --dry-run previews capture only
                     else:
-                        self.assertEqual(fetch.call_args.args[1].browser_backend, expected)
+                        self.assertEqual(fetch.call_args.args[1].browser_session, "shared session")
+                        self.assertFalse(hasattr(fetch.call_args.args[1], "browser_backend"))
 
-    def test_invalid_browser_backend_exits_invalid_input(self) -> None:
-        # Reject invalid pins before any archive or browser activity.
+    def test_browser_backend_flag_is_rejected_as_invalid_input(self) -> None:
         from blackboard.cli import main
-        for name in ("bogus", "browse-now", "browsenow"):
-            with self.subTest(backend=name), \
-                    patch.object(browser_backend, "probe_backend_health", return_value={"ok": True}) as probe, \
-                    contextlib.redirect_stdout(io.StringIO()) as captured:
-                code = main(["fetch", "--root", "/tmp/course", "--browser-backend", name])
-            self.assertEqual(code, 2)
-            payload = json.loads(captured.getvalue())
+
+        for command in ("capture", "sync", "fetch"):
+            argv = [command, "--root", "/tmp/course", "--dry-run", "--browser-backend", "ego"]
+            if command in ("capture", "sync"):
+                argv.insert(1, "_1_1")
+            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(browser_backend, "_run_cli", side_effect=AssertionError("no browser may run")):
+                self.assertEqual(main(argv), 2)
+            payload = json.loads(out.getvalue())
             self.assertFalse(payload["ok"])
-            self.assertIn(name, payload["errors"][0]["message"])
-            probe.assert_not_called()
+            self.assertIn("--browser-backend", payload["errors"][0]["message"])
 
     def test_login_is_not_a_blackboard_command(self) -> None:
         from blackboard.cli import UsageError, build_parser
@@ -499,8 +353,8 @@ class CliBackendFlagTests(unittest.TestCase):
 class OutcomeMappingTests(unittest.TestCase):
     def test_exit_code_by_reported_outcome(self) -> None:
         # main()'s exit code must follow the outcome the service reports.
-        from blackboard.cli import main
         from blackboard import course_service as svc
+        from blackboard.cli import main
 
         cases = [("complete", 0), ("partial", 1), ("blocked", 3), ("needs-action", 4), ("failed", 1)]
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,11 +369,33 @@ class OutcomeMappingTests(unittest.TestCase):
         from blackboard.cli import main
         from blackboard import course_service as svc
 
-        with patch.object(svc, "request_get", side_effect=browser_backend.BrowserUnavailable("chain down")), \
+        with patch.object(svc, "request_get", side_effect=BrowserUnavailable("ego-browser CLI not found")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
         self.assertEqual(code, 4)
         self.assertIn("browser.unavailable", out.getvalue())
+
+    def test_lock_busy_exits_writer_lock_code(self) -> None:
+        # A same-named exception from another module must not be mistaken for it.
+        from blackboard.cli import main
+        from blackboard import course_service as svc
+
+        with patch.object(svc, "request_get", side_effect=LockBusyError(Path("/tmp/course"), {"operation": "fetch", "pid": 42})), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+        self.assertEqual(code, 75)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["status"], "locked")
+        self.assertEqual(payload["errors"][0]["code"], "LockBusyError")
+        self.assertIn("pid 42", payload["errors"][0]["message"])
+
+        decoy = type("LockBusyError", (RuntimeError,), {})  # same class name, different class
+
+        with patch.object(svc, "request_get", side_effect=decoy("decoy")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+        self.assertEqual(code, 1)  # matched by isinstance, never by class name
+        self.assertEqual(json.loads(out.getvalue())["status"], "failed")
 
     def test_internal_value_error_is_not_invalid_input(self) -> None:
         from blackboard.cli import main
@@ -538,7 +414,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         for retryable, expected in ((True, 4), (False, 1)):
             with self.subTest(retryable=retryable):
-                with patch.object(svc, "request_get", side_effect=browser_backend.SessionRequired("Sign in first", retryable=retryable)), contextlib.redirect_stdout(io.StringIO()) as out:
+                with patch.object(svc, "request_get", side_effect=SessionRequired("Sign in first", retryable=retryable)), contextlib.redirect_stdout(io.StringIO()) as out:
                     code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
                 self.assertEqual(code, expected)
                 payload = json.loads(out.getvalue())

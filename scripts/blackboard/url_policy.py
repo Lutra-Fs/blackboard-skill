@@ -105,6 +105,45 @@ def is_safe_public_https_url(url: str) -> bool:
     return _safe_https_host(url) is not None
 
 
+def _resolve_host_ips(host: str, port: int) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve *host* to its stream-capable A/AAAA answers.
+
+    A patchable seam so the test suite never reaches a resolver. Raises
+    ``OSError`` (``socket.gaierror``) when the name does not resolve. Scoped
+    IPv6 literals (``fe80::1%en0``) are reduced to the bare address.
+    """
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return {ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos}
+
+
+def is_resolved_public_https_url(url: str) -> bool:
+    """``True`` only when *url* is a public HTTPS URL whose DNS answers are all public.
+
+    Extends :func:`is_safe_public_https_url` (syntax only) with a resolver
+    check, closing the SSRF/DNS-rebinding path where a public-looking hostname
+    answers with a loopback, private, or link-local address. IP literals are
+    checked directly, without the resolver. Fails closed: an empty answer set,
+    or any ``OSError``/``ValueError`` from the resolver, rejects the URL.
+    """
+    host = _safe_https_host(url)
+    if host is None:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        return is_public_ip_address(address)
+    try:
+        port = urlparse(url).port or 443
+        resolved = _resolve_host_ips(host, port)
+    except (OSError, ValueError):
+        return False
+    if not resolved:
+        return False
+    return all(is_public_ip_address(ip) for ip in resolved)
+
+
 def is_valid_http_url(url: str) -> bool:
     """Syntax check for a user-selected site, including internal addresses."""
     try:

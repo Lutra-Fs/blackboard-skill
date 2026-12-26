@@ -1,7 +1,7 @@
 """Completeness and explicit identity differences, independent of downloads."""
 from __future__ import annotations
 from typing import Any
-from .resource_store import stable_url
+from .redaction import stable_url
 from .content_rules import normalize_block, sha256_text
 from .sync_models import Page
 
