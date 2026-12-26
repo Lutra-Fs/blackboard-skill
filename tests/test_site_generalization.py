@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -26,7 +27,9 @@ from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Attachment, Page
 from blackboard.ultra_content import canonical_ultra_course_url, parse_course_id
 from blackboard.url_policy import is_blackboard_url, is_trusted_attachment_source_url
-from blackboard.content_rules import embedded_html_linked_download
+from blackboard.content_rules import MAX_EMBEDDED_HTML_BYTES, embedded_html_linked_download
+from blackboard.providers import attachment_download
+from blackboard.safe_fetch import FetchError, HttpFetcher
 
 
 CUSTOM = SiteConfig(
@@ -107,6 +110,146 @@ class SiteGeneralizationTests(unittest.TestCase):
             )
             path.write_text(wrapper.format(href="https://documents.example.edu/guide.pdf"))
             self.assertIsNone(embedded_html_linked_download(path, site_config=CUSTOM))
+
+    def test_embedded_html_linked_download_enforces_size_cap(self):
+        prefix = '<div class="bb-embedded-html">'
+        link = f'<a href="{CUSTOM_FILE}" aria-label="Download the file">Guide</a></div>'
+        base_len = len(prefix.encode("utf-8")) + len(link.encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            exact_path = Path(temp_dir) / "exact.html"
+            exact_pad = " " * (MAX_EMBEDDED_HTML_BYTES - base_len)
+            exact_path.write_bytes((prefix + exact_pad + link).encode("utf-8"))
+            self.assertEqual(exact_path.stat().st_size, MAX_EMBEDDED_HTML_BYTES)
+            self.assertEqual(
+                embedded_html_linked_download(exact_path, site_config=CUSTOM),
+                (CUSTOM_FILE, "guide.pdf"),
+            )
+
+            oversized_path = Path(temp_dir) / "oversized.html"
+            oversized_pad = " " * (MAX_EMBEDDED_HTML_BYTES - base_len + 1)
+            oversized_path.write_bytes((prefix + oversized_pad + link).encode("utf-8"))
+            self.assertEqual(oversized_path.stat().st_size, MAX_EMBEDDED_HTML_BYTES + 1)
+            self.assertIsNone(embedded_html_linked_download(oversized_path, site_config=CUSTOM))
+
+            # Concurrent growth past MAX_EMBEDDED_HTML_BYTES after stat() is still rejected.
+            fake_stat = SimpleNamespace(st_size=128)
+            with patch.object(Path, "stat", return_value=fake_stat):
+                self.assertIsNone(embedded_html_linked_download(oversized_path, site_config=CUSTOM))
+
+            # Missing files continue to return None.
+            self.assertIsNone(
+                embedded_html_linked_download(Path(temp_dir) / "missing.html", site_config=CUSTOM)
+            )
+
+    def test_attachment_download_rejects_oversized_unsafe_html_with_bounded_memory(self):
+        class _StreamingResponse:
+            def __init__(self, total_bytes: int, url: str) -> None:
+                self._remaining = total_bytes
+                self._url = url
+                self.status = 200
+                self.headers = {"Content-Length": str(total_bytes)}
+                self.closed = False
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, amt: int = -1) -> bytes:
+                if self._remaining <= 0:
+                    return b""
+                size = self._remaining if (amt is None or amt < 0) else min(amt, self._remaining)
+                self._remaining -= size
+                return b"A" * size
+
+            def close(self) -> None:
+                self.closed = True
+
+        wrapper_url = f"{CUSTOM.origin}/bbcswebdav/xid-1"
+        attachment = Attachment("UNSAFE_HTML_1.html", wrapper_url, original_filename="UNSAFE_HTML_1.html")
+        response = _StreamingResponse(32 * 1024 * 1024, wrapper_url)
+        fetcher = HttpFetcher(site_config=CUSTOM)
+        opener = MagicMock()
+        opener.open.return_value = response
+        fetcher._opener = opener
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stage_dir = Path(temp_dir)
+            tracemalloc.start()
+            try:
+                with self.assertRaises(FetchError):
+                    attachment_download(
+                        session,
+                        attachment,
+                        Path("00_Admin/UNSAFE_HTML_1.html"),
+                        stage_dir,
+                        site_config=CUSTOM,
+                    )
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertLess(peak_bytes, 4 * 1024 * 1024)
+            self.assertTrue(response.closed)
+            leftover = [p for p in stage_dir.rglob("*") if p.is_file()]
+            self.assertEqual(leftover, [])
+
+    def test_attachment_download_cleans_part_file_on_invalid_or_oversized_wrapper(self):
+        wrapper_url = f"{CUSTOM.origin}/bbcswebdav/xid-2"
+        attachment = Attachment("UNSAFE_HTML_2.html", wrapper_url, original_filename="UNSAFE_HTML_2.html")
+
+        def fake_download(url, dest, *, url_policy=None, max_bytes=None):
+            self.assertEqual(max_bytes, MAX_EMBEDDED_HTML_BYTES)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Simulate a wrapper that exceeded the cap despite a custom fetcher.
+            dest.write_bytes(b'<div class="bb-embedded-html">' + (b"x" * MAX_EMBEDDED_HTML_BYTES))
+            return SimpleNamespace(effective_url=url, content_disposition=None)
+
+        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stage_dir = Path(temp_dir)
+            with self.assertRaises(ArchiveIntegrityError):
+                attachment_download(
+                    session,
+                    attachment,
+                    Path("00_Admin/UNSAFE_HTML_2.html"),
+                    stage_dir,
+                    site_config=CUSTOM,
+                )
+            leftover = [p for p in stage_dir.rglob("*") if p.is_file()]
+            self.assertEqual(leftover, [])
+
+    def test_attachment_download_resolves_small_unsafe_html_wrapper(self):
+        wrapper_url = f"{CUSTOM.origin}/bbcswebdav/xid-3"
+        attachment = Attachment("UNSAFE_HTML_3.html", wrapper_url, original_filename="UNSAFE_HTML_3.html")
+        wrapper_html = (
+            f'<div class="bb-embedded-html">'
+            f'<a href="{CUSTOM_FILE}" aria-label="Download the file">Guide</a>'
+            f"</div>"
+        ).encode("utf-8")
+        pdf_bytes = b"%PDF-1.7\nfixture\n%%EOF\n"
+        seen_calls: list[tuple[str, int | None]] = []
+
+        def fake_download(url, dest, *, url_policy=None, max_bytes=None):
+            seen_calls.append((url, max_bytes))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(wrapper_html if url == wrapper_url else pdf_bytes)
+            return SimpleNamespace(effective_url=url, content_disposition=None)
+
+        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stage_dir = Path(temp_dir)
+            result = attachment_download(
+                session,
+                attachment,
+                Path("00_Admin/UNSAFE_HTML_3.html"),
+                stage_dir,
+                site_config=CUSTOM,
+            )
+            self.assertEqual(result["status"], "downloaded")
+            self.assertEqual(seen_calls, [(wrapper_url, MAX_EMBEDDED_HTML_BYTES), (CUSTOM_FILE, None)])
+            self.assertEqual((stage_dir / "00_Admin/guide.pdf").read_bytes(), pdf_bytes)
+            self.assertEqual(list(stage_dir.rglob("*.part")), [])
 
     def test_capture_binds_site_and_course_identity(self):
         with tempfile.TemporaryDirectory() as temp_dir:

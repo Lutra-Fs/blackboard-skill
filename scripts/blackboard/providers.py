@@ -21,7 +21,12 @@ from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
 from .attachment_plan import plan_unique_attachments
 from .cli_requests import FetchRequest
-from .content_rules import embedded_html_linked_download, is_unsafe_html_attachment_name, safe_filename
+from .content_rules import (
+    MAX_EMBEDDED_HTML_BYTES,
+    embedded_html_linked_download,
+    is_unsafe_html_attachment_name,
+    safe_filename,
+)
 from . import external_documents as ext
 from . import panopto_transcripts as pan
 from . import reading_lists as rl
@@ -138,20 +143,31 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
     _, fetcher = session.transport()
     target = safe_archive_path(stage, destination)
     temp = target.with_name(target.name + '.part')
-    outcome = fetcher.download(attachment.href, temp, url_policy=is_safe_public_https_url)
-    if is_unsafe_html_attachment_name(attachment.original_filename or attachment.text):
-        linked = embedded_html_linked_download(temp, site_config=site_config)
-        if not linked:
-            raise ArchiveIntegrityError('HTML wrapper has no trusted document link')
-        url, name = linked
-        fetcher.download(url, temp, url_policy=lambda value: is_trusted_attachment_source_url(value, site_config=site_config))
-        target = target.with_name(safe_filename(name, url))
-    else:
-        real = filename_from_content_disposition(outcome.content_disposition)
-        if real:
-            target = target.with_name(safe_filename(real, attachment.href))
-    evidence = file_evidence(temp, target.name)
-    temp.replace(target)  # Only inside an empty per-attempt staging directory.
+    is_unsafe_html = is_unsafe_html_attachment_name(attachment.original_filename or attachment.text)
+    try:
+        if is_unsafe_html:
+            outcome = fetcher.download(
+                attachment.href,
+                temp,
+                url_policy=is_safe_public_https_url,
+                max_bytes=MAX_EMBEDDED_HTML_BYTES,
+            )
+            linked = embedded_html_linked_download(temp, site_config=site_config)
+            if not linked:
+                raise ArchiveIntegrityError('HTML wrapper has no trusted document link')
+            url, name = linked
+            fetcher.download(url, temp, url_policy=lambda value: is_trusted_attachment_source_url(value, site_config=site_config))
+            target = target.with_name(safe_filename(name, url))
+        else:
+            outcome = fetcher.download(attachment.href, temp, url_policy=is_safe_public_https_url)
+            real = filename_from_content_disposition(outcome.content_disposition)
+            if real:
+                target = target.with_name(safe_filename(real, attachment.href))
+        evidence = file_evidence(temp, target.name)
+        temp.replace(target)  # Only inside an empty per-attempt staging directory.
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     result: dict[str, Any] = {'status': 'downloaded', 'cdn_path': cdn_path_key(outcome.effective_url)}
     stat_key = file_stat_key(target)
     if stat_key is not None:

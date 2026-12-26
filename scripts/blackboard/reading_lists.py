@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from . import resource_store
 from .archive_io import (
     atomic_write_json,
     safe_artifact_name,
@@ -57,13 +58,25 @@ def leganto_excel_export_url(list_url: str, *, site_config: SiteConfig) -> str |
     )
 
 
-def ris_entry_count(path: Path) -> int:
+def ris_entry_count(path: Path, *, max_bytes: int | None = None) -> int:
+    limit = resource_store.MAX_IN_MEMORY_TEXT_BYTES if max_bytes is None else max_bytes
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        if path.stat().st_size > limit:
+            return 0
+        starts = 0
+        ends = 0
+        total_chars = 0
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                total_chars += len(line)
+                if total_chars > limit:
+                    return 0
+                if line.startswith("TY  - "):
+                    starts += 1
+                elif line.startswith("ER  -") and line[5:].strip() == "":
+                    ends += 1
     except OSError:
         return 0
-    starts = len(re.findall(r"(?m)^TY  - ", text))
-    ends = len(re.findall(r"(?m)^ER  -\s*$", text))
     return starts if starts > 0 and starts == ends else 0
 
 
@@ -164,14 +177,18 @@ def export_leganto_excel(
     if temporary.stat().st_size <= 0:
         temporary.unlink(missing_ok=True)
         return {"status": "failed", "reason": "leganto-excel-empty"}
-    from .resource_store import file_evidence
+    from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
     try:
-        file_evidence(temporary, out_path.name)
+        evidence = file_evidence(temporary, out_path.name)
     except (RuntimeError, ValueError) as exc:
         temporary.unlink(missing_ok=True)
         return {"status": "failed", "reason": str(exc)}
     temporary.replace(out_path)
-    return {"status": "downloaded", "source_path": str(out_path)}
+    result: dict[str, Any] = {"status": "downloaded", "source_path": str(out_path)}
+    stat_key = file_stat_key(out_path)
+    if stat_key is not None:
+        result[VERIFIED_EVIDENCE_KEY] = {out_path.resolve(): (stat_key, evidence)}
+    return result
 
 
 def export_reading_list(
@@ -266,6 +283,8 @@ def export_reading_list(
     temporary.replace(out_path)
     excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
     excel_result = export_leganto_excel(fetcher, list_url, excel_path, site_config=site) if "xlsx" in formats else {"status": "not-requested"}
+    from .resource_store import VERIFIED_EVIDENCE_KEY
+    verified_evidence = excel_result.pop(VERIFIED_EVIDENCE_KEY, None)
     manifest = {
         **base,
         "captured_at": utc_now_iso(),
@@ -277,4 +296,12 @@ def export_reading_list(
         "excel_status": excel_result.get("status"),
     }
     atomic_write_json(manifest_path, manifest)
-    return {**manifest, "status": "downloaded" if excel_result.get("status") in {"downloaded", "not-requested"} else "partial", "excel": excel_result, "manifest": str(manifest_path)}
+    result: dict[str, Any] = {
+        **manifest,
+        "status": "downloaded" if excel_result.get("status") in {"downloaded", "not-requested"} else "partial",
+        "excel": excel_result,
+        "manifest": str(manifest_path),
+    }
+    if verified_evidence:
+        result[VERIFIED_EVIDENCE_KEY] = verified_evidence
+    return result

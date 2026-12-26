@@ -32,6 +32,7 @@ MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_COMPRESSION_RATIO = 100
 ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
 _ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+MAX_IN_MEMORY_TEXT_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory text/JSON reads
 
 
 def file_stat_key(path: Path) -> FileStatKey | None:
@@ -162,6 +163,32 @@ def _validate_zip_container(
                     )
 
 
+def _validate_ris_file(path: Path, size: int, *, max_bytes: int | None = None) -> None:
+    """Stream-validate RIS markers without loading the entire file into memory."""
+    limit = MAX_IN_MEMORY_TEXT_BYTES if max_bytes is None else max_bytes
+    if size > limit:
+        raise ArchiveIntegrityError(f'RIS file exceeds size limit ({limit} bytes)')
+    has_ty = False
+    has_er = False
+    total_chars = 0
+    try:
+        with path.open('r', encoding='utf-8-sig') as f:
+            for line in f:
+                total_chars += len(line)
+                if total_chars > limit:
+                    raise ArchiveIntegrityError(f'RIS file exceeds size limit ({limit} bytes)')
+                if not has_ty and line.startswith('TY  - '):
+                    has_ty = True
+                if not has_er and line.startswith('ER  -'):
+                    has_er = True
+                if has_ty and has_er:
+                    return
+    except UnicodeDecodeError as exc:
+        raise ArchiveIntegrityError('Invalid RIS records') from exc
+    if not (has_ty and has_er):
+        raise ArchiveIntegrityError('Invalid RIS records')
+
+
 def validate_file_signature(path: Path, expected_name: str | None = None) -> int:
     """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
     name = (expected_name or path.name).lower()
@@ -188,16 +215,27 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
             raise
         except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
             raise ArchiveIntegrityError('Expected Office/ZIP container') from exc
+    elif name.endswith('.epub'):
+        try:
+            with zipfile.ZipFile(path) as z:
+                _validate_zip_container(z, size)
+                try:
+                    mimetype_bytes = z.read('mimetype')
+                except KeyError as exc:
+                    raise ArchiveIntegrityError('Expected EPUB mimetype entry') from exc
+                if mimetype_bytes.strip() != b'application/epub+zip':
+                    raise ArchiveIntegrityError('Expected EPUB mimetype entry')
+        except ArchiveIntegrityError:
+            raise
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+            raise ArchiveIntegrityError('Expected EPUB container') from exc
     elif name.endswith(('.doc', '.xls', '.ppt')) and not head.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
         raise ArchiveIntegrityError('Expected legacy Office signature')
     elif name.endswith('.ris'):
-        try:
-            body = path.read_text(encoding='utf-8-sig')
-        except UnicodeDecodeError as exc:
-            raise ArchiveIntegrityError('Invalid RIS encoding') from exc
-        if not re.search(r'^TY  - ', body, re.MULTILINE) or not re.search(r'^ER  -', body, re.MULTILINE):
-            raise ArchiveIntegrityError('Invalid RIS records')
+        _validate_ris_file(path, size)
     elif name.endswith('.json'):
+        if size > MAX_IN_MEMORY_TEXT_BYTES:
+            raise ArchiveIntegrityError(f'JSON file exceeds size limit ({MAX_IN_MEMORY_TEXT_BYTES} bytes)')
         try:
             json.loads(path.read_text(encoding='utf-8'))  # Lists are valid caption documents.
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -259,6 +297,13 @@ class Store:
         self._attempt_index: dict[str, tuple[str, str]] = {}
         self._files_by_path: dict[str, list[dict[str, Any]]] = {}
         self._file_keys_by_path: dict[str, set[str]] = {}
+        self._batch_depth = 0
+        self._batch_flush_every = 32
+        self._batch_queue: list[str] = []
+        self._batch_attempts: set[str] = set()
+        self._batch_keys: set[str] = set()
+        self._batch_files_by_path: dict[str, list[dict[str, Any]]] = {}
+        self._last_batch_flush_exc: BaseException | None = None
         data = load_json_object(self.path)
         if data is None:
             if not create:
@@ -421,9 +466,135 @@ class Store:
             raise
 
     def flush(self):
-        """Persist deferred in-memory metadata updates (e.g. batched probe checks)."""
+        """Persist deferred in-memory metadata updates and any buffered batch commits."""
+        if self._batch_queue:
+            self._flush_batch()
         if self._dirty:
             self.save()
+
+    def _clear_batch_tracking(self) -> None:
+        self._batch_queue.clear()
+        self._batch_attempts.clear()
+        self._batch_keys.clear()
+        self._batch_files_by_path.clear()
+
+    @contextmanager
+    def batch(self, flush_every: int = 32) -> Iterator[Store]:
+        """Buffer prepared acquisitions and commit them in bounded two-phase chunks.
+
+        Reentrant: nested ``batch()`` blocks tighten ``flush_every`` if smaller
+        and defer the final flush until the outermost batch exits.
+        """
+        if flush_every < 1:
+            raise ValueError('flush_every must be at least 1')
+        prev_flush_every = self._batch_flush_every
+        if self._batch_depth == 0:
+            self._batch_flush_every = flush_every
+        else:
+            self._batch_flush_every = min(self._batch_flush_every, flush_every)
+        self._batch_depth += 1
+        try:
+            yield self
+        finally:
+            self._batch_depth -= 1
+            self._batch_flush_every = prev_flush_every
+            if self._batch_depth == 0:
+                try:
+                    self.flush()
+                finally:
+                    self._last_batch_flush_exc = None
+
+    def _flush_batch(self) -> None:
+        """Execute one two-phase commit (prepare save, link+fsync, final commit) for buffered attempts."""
+        if not self._batch_queue:
+            return
+        self._last_batch_flush_exc = None
+        chunk = list(self._batch_queue)
+        self._clear_batch_tracking()
+
+        # Phase A: persist all buffered prepared attempts to state.json in one atomic write.
+        try:
+            self.save()
+        except BaseException as exc:
+            self._last_batch_flush_exc = exc
+            for attempt in chunk:
+                self._prepared_source_hashes.pop(attempt, None)
+                self._remove_stage(attempt)
+            raise
+
+        # Phase B: fsync staged source files, hard-link targets, and fsync unique parent directories.
+        try:
+            verified_dirs: set[str] = set()
+            dirs_to_fsync: set[Path] = set()
+            resolved_chunk: list[tuple[str, str, dict[str, Any]]] = []
+            for attempt in chunk:
+                attempt_hashes = self._prepared_source_hashes.get(attempt)
+                key, pending = self.attempt(attempt)
+                if pending['status'] != 'prepared':
+                    raise ArchiveIntegrityError('Publication requires a prepared acquisition')
+                for item in pending['files']:
+                    source = safe_archive_path(self.root, item['source'], root_resolved=True, verified_dirs=verified_dirs)
+                    target = safe_archive_path(self.root, item['path'], root_resolved=True, verified_dirs=verified_dirs)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target.exists():
+                        registered = self._files_by_path.get(item['path'], [])
+                        if not self._matches_existing_target(target, item['sha256'], item['size'], registered):
+                            raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
+                    else:
+                        if not _verify_file_sha256(source, item['sha256'], attempt_hashes):
+                            raise ArchiveIntegrityError('Prepared source missing or changed')
+                        with source.open('rb') as f:
+                            os.fsync(f.fileno())
+                        os.link(source, target)
+                        dirs_to_fsync.add(target.parent)
+                resolved_chunk.append((attempt, key, pending))
+
+            directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+            for parent in sorted(dirs_to_fsync):
+                fd = os.open(parent, directory_flags)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+            # Phase C: settle all published attempts in memory and persist state.json once.
+            for attempt, key, pending in resolved_chunk:
+                resource = self._data['resources'][key]
+                paths = {f['path']: f for f in resource['files']}
+                for item in pending['files']:
+                    previous = paths.get(item['path'])
+                    if previous and previous['sha256'] != item['sha256']:
+                        raise ArchiveIntegrityError('Registered original hash disagrees with publication')
+                    if not previous:
+                        entry = {k: item[k] for k in ('path', 'sha256', 'size', 'validation')} | {
+                            'attempt_id': attempt,
+                            'snapshot': pending['snapshot'],
+                        }
+                        resource['files'].append(entry)
+                        paths[entry['path']] = entry
+                        self._files_by_path.setdefault(entry['path'], []).append(entry)
+                        self._file_keys_by_path.setdefault(entry['path'], set()).add(key)
+                if 'revision' in pending:
+                    resource['revision'] = pending['revision']
+                self._dirty_keys.add(key)
+                self.finish(attempt, pending['final_status'], {}, save=False)
+
+            self.save()
+        except BaseException as exc:
+            self._last_batch_flush_exc = exc
+            if self._dirty:
+                self._data = load_json_object(self.path) or {'schema_version': 1, 'resources': {}, 'runs': []}
+                self._dirty = False
+                self._dirty_keys.clear()
+                self._rebuild_indexes()
+            raise
+        finally:
+            for attempt in chunk:
+                self._prepared_source_hashes.pop(attempt, None)
+
+        # Staging directories are removed only after settled success state is durable on disk.
+        for attempt in chunk:
+            self._remove_stage(attempt)
 
     def ensure_identity(self, origin: str, course_id: str) -> dict[str, str]:
         """Bind this state file to one site origin and course id.
@@ -555,6 +726,8 @@ class Store:
         raise ArchiveIntegrityError('Unknown acquisition attempt: ' + attempt)
 
     def start(self, key, snapshot, *, save: bool = True):
+        if self._batch_depth > 0 and key in self._batch_keys:
+            self._flush_batch()
         resource = self._data['resources'][key]
         if 'pending' in resource:
             raise ArchiveIntegrityError('Recover unfinished acquisition before retrying')
@@ -562,13 +735,13 @@ class Store:
         resource['pending'] = {'id': attempt, 'snapshot': snapshot, 'started_at': datetime.now(timezone.utc).isoformat(), 'status': 'running'}
         self._attempt_index[attempt] = (key, 'pending')
         self._dirty_keys.add(key)
-        if save:
+        if save and self._batch_depth == 0:
             self.save()
         else:
             self._dirty = True
         return attempt
 
-    def finish(self, attempt, status, result):
+    def finish(self, attempt, status, result, *, save: bool = True):
         key, pending = self.attempt(attempt)
         resource = self._data['resources'][key]
         outcome = {k: pending[k] for k in ('id', 'snapshot', 'started_at')}
@@ -590,9 +763,14 @@ class Store:
         resource.pop('pending', None)
         self._attempt_index[attempt] = (key, target_slot)
         self._dirty_keys.add(key)
-        self.save()
+        if save and self._batch_depth == 0:
+            self.save()
+        else:
+            self._dirty = True
 
     def reusable(self, key, snapshot=None, *, _verified_dirs: set[str] | None = None):
+        if self._batch_depth > 0 and key in self._batch_keys:
+            self._flush_batch()
         outcome = self.success(key)
         if not outcome or (snapshot is not None and outcome['snapshot'] != snapshot):
             return None
@@ -618,6 +796,7 @@ class Store:
         key, pending = self.attempt(attempt)
         prepared = []
         attempt_hashes: dict[Path, tuple[FileStatKey, str]] = {}
+        has_path_dependency = False
         for source, relative in sources:
             source = Path(source)
             resolved_source = source.resolve()
@@ -632,31 +811,62 @@ class Store:
             if stat_key is not None:
                 attempt_hashes[resolved_source] = (stat_key, evidence['sha256'])
             target = safe_archive_path(self.root, relative, label='published file')
-            registered = self._files_by_path.get(str(relative), [])
-            known_different = any(f['sha256'] != evidence['sha256'] for f in registered)
+            rel_str = str(relative)
+            registered = self._files_by_path.get(rel_str, [])
+            in_flight = self._batch_files_by_path.get(rel_str, []) if self._batch_depth > 0 else []
+            known_different = (
+                any(f['sha256'] != evidence['sha256'] for f in registered)
+                or any(f['sha256'] != evidence['sha256'] for f in in_flight)
+            )
             if known_different or (target.exists() and not self._matches_existing_target(
                 target, evidence['sha256'], evidence['size'], registered
             )):
                 stem = target.stem.encode('utf-8')[:150].decode('utf-8', errors='ignore')
                 target = target.with_name(f'{stem} [{evidence["sha256"]}]{target.suffix}')
+            target_rel = str(target.relative_to(self.root))
             if target.exists():
-                target_rel = str(target.relative_to(self.root))
                 target_registered = self._files_by_path.get(target_rel, [])
                 if not self._matches_existing_target(target, evidence['sha256'], evidence['size'], target_registered):
                     raise ArchiveIntegrityError('Content-addressed destination collision')
-            prepared.append({**evidence, 'source': str(resolved_source.relative_to(self.root)), 'path': str(target.relative_to(self.root))})
+            if self._batch_depth > 0:
+                in_flight_target = self._batch_files_by_path.get(target_rel, [])
+                if any(f['sha256'] != evidence['sha256'] for f in in_flight_target):
+                    raise ArchiveIntegrityError('Content-addressed destination collision')
+                if in_flight_target:
+                    has_path_dependency = True
+            prepared.append({**evidence, 'source': str(resolved_source.relative_to(self.root)), 'path': target_rel})
+        if self._batch_depth > 0 and has_path_dependency and self._batch_queue:
+            self._flush_batch()
+            key, pending = self.attempt(attempt)
         pending.update(status='prepared', files=prepared, final_status=status)
         if result and result.get('cdn_path'):
             pending['revision'] = {'cdn_path': stable_url(result['cdn_path']), 'checked_snapshot': pending['snapshot']}
         self._dirty_keys.add(key)
-        self.save()
         if attempt_hashes:
             self._prepared_source_hashes[attempt] = attempt_hashes
         else:
             self._prepared_source_hashes.pop(attempt, None)
+        if self._batch_depth > 0:
+            self._dirty = True
+            if attempt not in self._batch_attempts:
+                self._batch_queue.append(attempt)
+                self._batch_attempts.add(attempt)
+            self._batch_keys.add(key)
+            for item in prepared:
+                self._batch_files_by_path.setdefault(item['path'], []).append(item)
+        else:
+            self.save()
         return prepared
 
     def publish(self, attempt):
+        if self._batch_depth > 0 and attempt in self._batch_attempts:
+            _, pending = self.attempt(attempt)
+            if pending['status'] != 'prepared':
+                raise ArchiveIntegrityError('Publication requires a prepared acquisition')
+            prepared = list(pending['files'])
+            if len(self._batch_queue) >= self._batch_flush_every:
+                self._flush_batch()
+            return prepared
         attempt_hashes = self._prepared_source_hashes.get(attempt)
         try:
             key, pending = self.attempt(attempt)
@@ -740,6 +950,9 @@ class Store:
                 published = self.publish(attempt)
                 record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
         except _acquisition_errors() as exc:
+            if exc is self._last_batch_flush_exc:
+                self._last_batch_flush_exc = None
+                raise
             if attempt in self._attempt_index:
                 _, row = self.attempt(attempt)
                 if row['status'] != 'prepared':
@@ -747,7 +960,7 @@ class Store:
             record.outcome = {'asset_id': key, 'status': 'failed', 'error': clean(str(exc)),
                               'needs_action': _needs_action(exc)}
         except BaseException:
-            if attempt in self._attempt_index:
+            if self._batch_depth == 0 and attempt in self._attempt_index:
                 _, row = self.attempt(attempt)
                 if row['status'] == 'running' and self._dirty:
                     self.save()
@@ -784,6 +997,10 @@ class Store:
             if not path.is_file() or path.name.endswith(('.part', '.tmp')) or path.name == 'manifest.json':
                 continue
             if path.suffix.lower() in ('.json', '.md', '.vtt', '.srt'):
+                if path.stat().st_size > MAX_IN_MEMORY_TEXT_BYTES:
+                    raise ArchiveIntegrityError(
+                        f'Staged text/JSON file exceeds size limit ({MAX_IN_MEMORY_TEXT_BYTES} bytes): {path.name}'
+                    )
                 try:
                     body = path.read_text(encoding='utf-8')
                     body = body.replace(str(stage), str(self.root))
