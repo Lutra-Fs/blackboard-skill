@@ -63,7 +63,6 @@ Add a focused regression test when behavior changes.
 Document changes need no new tests.
 Keep tests independent of live browsers and network access.
 Update the contract or relevant reference when behavior changes.
-Use Conventional Commits for commit messages.
 
 ## Write readable documents
 
