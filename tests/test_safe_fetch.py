@@ -936,12 +936,11 @@ class DnsRebindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, resolver as resolve:
             outcome = fetcher.download("https://origin.example.edu/go", Path(tmp) / "final.pdf")
         self.assertEqual(outcome.effective_url, f"https://{self.REBINDING_HOST}/final.pdf")
-        # download() checks the initial target itself and again inside _open(),
-        # then every redirect hop: two resolutions of the origin, one of the hop.
-        self.assertEqual(resolve.call_count, 3)
+        # download() validates the initial origin once and then validates each
+        # redirect hop once: one resolution of the origin, one of the hop.
+        self.assertEqual(resolve.call_count, 2)
         self.assertEqual(resolve.call_args_list[0].args, ("origin.example.edu", 443))
-        self.assertEqual(resolve.call_args_list[1].args, ("origin.example.edu", 443))
-        self.assertEqual(resolve.call_args_list[2].args, (self.REBINDING_HOST, 443))
+        self.assertEqual(resolve.call_args_list[1].args, (self.REBINDING_HOST, 443))
 
     def test_explicit_site_configuration_is_the_trust_anchor_and_is_never_resolved(self) -> None:
         # An operator's SiteConfig (origin, integration origins, trusted hosts) may
@@ -1586,6 +1585,124 @@ class RedirectAndTransportInvariantTests(unittest.TestCase):
             with self.subTest(status=reply.status_code):
                 fetcher = HttpFetcher(auth_origin=origin, transport=ScriptedTransport(reply).transport)
                 self.assertIsNone(fetcher.probe(api))
+
+
+class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
+    def test_probe_drains_206_body_and_reuses_keep_alive_connection(self) -> None:
+        import http.server
+        import threading
+
+        accepted_peers: list[tuple[str, int]] = []
+
+        class _KeepAliveProbeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                accepted_peers.append(self.client_address)
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-0/1024")
+                self.send_header("Content-Length", "1")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(b"%")
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveProbeHandler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        fetcher = HttpFetcher(auth_origin=origin)
+        try:
+            r1 = fetcher.probe(f"{origin}/a")
+            r2 = fetcher.probe(f"{origin}/b")
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r2)
+            assert r1 is not None and r2 is not None
+            self.assertEqual(r1["content_length"], 1024)
+            self.assertEqual(r2["content_length"], 1024)
+            # Both probes reused the exact same client TCP socket (Keep-Alive).
+            self.assertEqual(len(accepted_peers), 2)
+            self.assertEqual(accepted_peers[0], accepted_peers[1])
+        finally:
+            fetcher.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_dns_validation_is_deduplicated_and_cached_per_fetcher(self) -> None:
+        import ipaddress
+
+        mock = ScriptedTransport(
+            mock_response(200, body=b'{"ok": 1}'),
+            mock_response(200, body=b'{"ok": 2}'),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        with patch(
+            "blackboard.url_policy._resolve_host_ips",
+            return_value={ipaddress.ip_address("93.184.216.34")},
+        ) as resolve:
+            self.assertEqual(fetcher.fetch_json("https://cdn.example.edu/1"), {"ok": 1})
+            self.assertEqual(fetcher.fetch_json("https://cdn.example.edu/2"), {"ok": 2})
+        # Two requests to the same host resolve DNS once (not 4 times).
+        self.assertEqual(resolve.call_count, 1)
+
+    def test_http_429_honors_retry_after_and_succeeds(self) -> None:
+        mock = ScriptedTransport(
+            mock_response(429, headers={"Retry-After": "3"}),
+            mock_response(200, body=b'{"ok": true}'),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        sleeps: list[float] = []
+        with patch("blackboard.safe_fetch.time.sleep", side_effect=sleeps.append):
+            data = fetcher.fetch_json("https://example.com/api")
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(len(mock.requests), 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 0.0)
+        self.assertLessEqual(sleeps[0], 3.1)
+
+    def test_sustained_429_trips_circuit_breaker_and_stops_subsequent_calls(self) -> None:
+        from blackboard.fetch_errors import RateLimitedError
+
+        mock = ScriptedTransport(
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(429, headers={"Retry-After": "0"}),
+            mock_response(200, body=b'{"never": true}'),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        with patch("blackboard.safe_fetch.time.sleep"):
+            with self.assertRaises(RateLimitedError):
+                fetcher.fetch_json("https://example.com/1")
+            with self.assertRaises(RateLimitedError):
+                fetcher.fetch_json("https://example.com/2")
+            sent_before_tripped = len(mock.requests)
+            # Circuit breaker is now open: third call fails fast without hitting transport.
+            with self.assertRaises(RateLimitedError):
+                fetcher.fetch_json("https://example.com/3")
+            self.assertIsNone(fetcher.probe("https://example.com/4"))
+        self.assertEqual(len(mock.requests), sent_before_tripped)
+
+    def test_oversized_retry_after_fails_fast_and_trips_immediately(self) -> None:
+        from blackboard.fetch_errors import RateLimitedError
+
+        mock = ScriptedTransport(
+            mock_response(429, headers={"Retry-After": "300"}),
+            mock_response(200, body=b'{"never": true}'),
+        )
+        fetcher = HttpFetcher(transport=mock.transport)
+        with patch("blackboard.safe_fetch.time.sleep") as mock_sleep:
+            with self.assertRaises(RateLimitedError) as ctx:
+                fetcher.fetch_json("https://example.com/1")
+            self.assertEqual(ctx.exception.retry_after, 300.0)
+            with self.assertRaises(RateLimitedError):
+                fetcher.fetch_json("https://example.com/2")
+        mock_sleep.assert_not_called()
+        self.assertEqual(len(mock.requests), 1)
 
 
 if __name__ == "__main__":

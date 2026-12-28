@@ -15,6 +15,7 @@ from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
+from .fetch_errors import RateLimitedError
 from .redaction import clean, redact_urls_for_error, stable_url
 from .resource_store import (
     Acquisition,
@@ -575,9 +576,9 @@ def _partition_selected(work, selected_ids, decided, decided_row, answered_ids=(
     return retained, decided_work
 
 
-_PROBE_WORKERS = 6
-_PANOPTO_WORKERS = 4
-_DOWNLOAD_WORKERS = 6
+_PROBE_WORKERS = 3
+_PANOPTO_WORKERS = 3
+_DOWNLOAD_WORKERS = 3
 _CONCURRENT_DOWNLOAD_KINDS = frozenset(('attachments', 'external-docs'))
 
 
@@ -746,6 +747,9 @@ def _materialize_concurrent_run(db: Store, ctx, run, registry, prefetched) -> li
                     first_exc = finalize_exc
                 stop_submitting = True
             else:
+                if isinstance(exc, RateLimitedError):
+                    outcome = {**outcome, 'rate_limited': True}
+                    stop_submitting = True
                 slots[idx] = outcome
                 if outcome.get('needs_action'):
                     stop_submitting = True
@@ -814,7 +818,7 @@ def _materialize_work(db, ctx, work, prefix):
         with batch_ctx:
             i = 0
             while i < len(work):
-                if any(row.get('needs_action') for row in results):
+                if any(row.get('needs_action') or row.get('rate_limited') for row in results):
                     break
                 k, u, m, callback = work[i]
                 if db is not None and k in _CONCURRENT_DOWNLOAD_KINDS:

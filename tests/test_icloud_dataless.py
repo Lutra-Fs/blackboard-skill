@@ -649,7 +649,7 @@ class ICloudDatalessTests(unittest.TestCase):
         from blackboard import providers
         from blackboard.cli_requests import FetchRequest
 
-        urls = [f"{self.site.origin}/bbcswebdav/file_{i}.pdf" for i in range(4)]
+        urls = [f"{self.site.origin}/bbcswebdav/file_{i}.pdf" for i in range(service._PROBE_WORKERS)]
         page = Page(
             content_id="_10_1",
             title="Week 1",
@@ -674,7 +674,7 @@ class ICloudDatalessTests(unittest.TestCase):
                 db.publish(attempt)
 
         second = self._capture([page])
-        barrier = threading.Barrier(4, timeout=5)
+        barrier = threading.Barrier(service._PROBE_WORKERS, timeout=5)
         probe_threads: set[int] = set()
 
         def fake_probe(url, **_kwargs):
@@ -700,10 +700,10 @@ class ICloudDatalessTests(unittest.TestCase):
                 results, failed, outcome = service._materialize_work(db, ctx, work, [])
             self.assertFalse(failed)
             self.assertEqual(outcome, "complete")
-            self.assertEqual(len(results), 4)
+            self.assertEqual(len(results), service._PROBE_WORKERS)
             self.assertTrue(all(r["status"] == "skipped" for r in results))
-            # All 4 probes met at the barrier concurrently, and state.json was saved once.
-            self.assertEqual(len(probe_threads), 4)
+            # All probes met at the barrier concurrently, and state.json was saved once.
+            self.assertEqual(len(probe_threads), service._PROBE_WORKERS)
             self.assertEqual(save_spy.call_count, 1)
             for u in urls:
                 key = f"attachments:{__import__('hashlib').sha256(u.encode()).hexdigest()[:24]}"

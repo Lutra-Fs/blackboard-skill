@@ -2219,7 +2219,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
     def test_attachments_download_concurrently_with_barrier(self):
         import threading
 
-        count = 4
+        count = svc._DOWNLOAD_WORKERS
         _snap, urls = self._capture_attachments(count)
         barrier = threading.Barrier(count, timeout=5)
         worker_threads: set[int] = set()
@@ -2302,9 +2302,9 @@ class ConcurrentDownloadTests(unittest.TestCase):
     def test_concurrent_downloads_preserve_original_work_order(self):
         import threading
 
-        count = 4
+        count = svc._DOWNLOAD_WORKERS
         _snap, urls = self._capture_attachments(count)
-        # Force reverse completion order: 3 -> 2 -> 1 -> 0.
+        # Force reverse completion order: (count-1) -> ... -> 0.
         release = [threading.Event() for _ in range(count)]
         release[-1].set()
         completion_order: list[int] = []
@@ -2325,7 +2325,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         session = SimpleNamespace(transport=lambda: (None, fetcher))
         res = svc.fetch(self.root, args(), session)
         self.assertTrue(res['complete'], res)
-        self.assertEqual(completion_order, [3, 2, 1, 0])
+        self.assertEqual(completion_order, list(reversed(range(count))))
         expected_ids = [asset_id('attachments', u) for u in urls]
         self.assertEqual([r['asset_id'] for r in res['results']], expected_ids)
 
@@ -2399,8 +2399,9 @@ class ConcurrentDownloadTests(unittest.TestCase):
     def test_concurrent_unexpected_error_drains_active_futures_without_leaking_staging(self):
         import threading
 
-        snap, urls = self._capture_attachments(4)
-        barrier = threading.Barrier(4, timeout=5)
+        count = svc._DOWNLOAD_WORKERS
+        snap, urls = self._capture_attachments(count)
+        barrier = threading.Barrier(count, timeout=5)
         completed_siblings: list[int] = []
         lock = threading.Lock()
 
@@ -2427,9 +2428,47 @@ class ConcurrentDownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'unexpected worker crash'):
                 svc._materialize_work(db, ctx, work, [])
         # All sibling futures finished and were finalized; staging dirs were cleaned up.
-        self.assertEqual(sorted(completed_siblings), [0, 2, 3])
+        self.assertEqual(sorted(completed_siblings), [i for i in range(count) if i != 1])
         staging_root = self.root / '_blackboard/staging'
         self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
+
+    def test_concurrent_rate_limited_stops_submitting_and_drains_cleanly(self):
+        import threading
+        import time
+        from blackboard.fetch_errors import RateLimitedError
+
+        count = 8
+        _snap, urls = self._capture_attachments(count)
+        started: list[int] = []
+        lock = threading.Lock()
+        first_wave_ready = threading.Barrier(svc._DOWNLOAD_WORKERS, timeout=5)
+        throttled = threading.Event()
+
+        def download(url, dest, **kw):
+            idx = urls.index(url)
+            with lock:
+                started.append(idx)
+            if idx < svc._DOWNLOAD_WORKERS:
+                first_wave_ready.wait()
+            if idx == 0:
+                throttled.set()
+                raise RateLimitedError('HTTP 429 Too Many Requests', retry_after=15.0)
+            throttled.wait(timeout=5)
+            time.sleep(0.05)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(PDF + f'ok-{idx}'.encode())
+            return SimpleNamespace(content_disposition=None, effective_url=url)
+
+        fetcher = SimpleNamespace(download=download)
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        res = svc.fetch(self.root, args(), session)
+        self.assertFalse(res['complete'])
+        self.assertEqual(sorted(started), list(range(svc._DOWNLOAD_WORKERS)))
+        self.assertEqual(len(res['results']), svc._DOWNLOAD_WORKERS)
+        self.assertEqual(res['results'][0]['status'], 'failed')
+        self.assertTrue(res['results'][0].get('rate_limited'))
+        with Store(self.root) as db:
+            self.assertEqual(db.pending_ids(), [])
 
     def test_concurrent_duplicate_asset_id_never_runs_simultaneously(self):
         snap, urls = self._capture_attachments(2)

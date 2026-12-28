@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import email.utils
+import ipaddress
 import json
 import os
 import re
+import threading
+import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
@@ -17,8 +22,15 @@ try:
 except ModuleNotFoundError as exc:  # offline commands never load this module
     raise ModuleNotFoundError(f"Network acquisition needs httpx. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
-from .fetch_errors import FetchError
-from .url_policy import is_resolved_public_https_url, is_safe_public_https_url, is_valid_http_url, is_trusted_attachment_source_url
+from .fetch_errors import FetchError, RateLimitedError
+from .url_policy import (
+    _safe_https_host,
+    is_public_ip_address,
+    is_resolved_public_https_url,
+    is_safe_public_https_url,
+    is_trusted_attachment_source_url,
+    is_valid_http_url,
+)
 from .browser_backend import SessionRequired
 
 
@@ -159,6 +171,38 @@ _STALE_CONNECTION_MESSAGE = "Server disconnected without sending a response."
 # httpx raises this while computing `response.next_request` (never used here)
 # for a Location header it cannot parse at all.
 _INVALID_LOCATION_PREFIX = "Invalid URL in location header"
+# Shared rate-limit (HTTP 429 / Retry-After) guardrails across worker threads so
+# institutional WAFs are never hammered after a throttle response.
+_RATE_LIMIT_MAX_RETRIES = 2
+_RATE_LIMIT_BASE_DELAY_SECONDS = 1.0
+_RATE_LIMIT_MAX_DELAY_SECONDS = 30.0
+_RATE_LIMIT_TRIP_THRESHOLD = 2
+# Per-fetcher DNS validation cache so repeated downloads/probes to the same CDN
+# host do not repeat blocking getaddrinfo calls on every hop.
+_DNS_CACHE_TTL_SECONDS = 60.0
+_DNS_CACHE_MAX_ENTRIES = 256
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header into non-negative delay seconds."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, seconds)
 
 
 class HttpFetcher:
@@ -203,10 +247,90 @@ class HttpFetcher:
         # so httpx's own cookie jar can never replay a Set-Cookie value: the only
         # Cookie header ever sent is the one scoped per hop below.
         self._client = httpx.Client(transport=transport, follow_redirects=False)
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: float = 0.0
+        self._consecutive_rate_limits: int = 0
+        self._rate_limit_tripped: bool = False
+        self._dns_lock = threading.Lock()
+        self._dns_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 
     def close(self) -> None:
         """Close all idle Keep-Alive connections held by this fetcher."""
         self._client.close()
+
+    def _is_resolved_public_cached(self, url: str) -> bool:
+        """Per-fetcher short-TTL wrapper around :func:`is_resolved_public_https_url`."""
+        host = _safe_https_host(url)
+        if host is None:
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None:
+            return is_public_ip_address(address)
+        try:
+            port = urlsplit(url).port or 443
+        except ValueError:
+            return False
+        cache_key = (host, port)
+        now = time.monotonic()
+        with self._dns_lock:
+            entry = self._dns_cache.get(cache_key)
+            if entry is not None and entry[0] > now:
+                return entry[1]
+        allowed = is_resolved_public_https_url(url)
+        if allowed:
+            with self._dns_lock:
+                if len(self._dns_cache) >= _DNS_CACHE_MAX_ENTRIES:
+                    self._dns_cache.clear()
+                self._dns_cache[cache_key] = (time.monotonic() + _DNS_CACHE_TTL_SECONDS, True)
+        return allowed
+
+    def _is_allowed_target(self, url: str, policy: Callable[[str], bool]) -> bool:
+        selected = is_valid_http_url(url) and (
+            _at_origin(url, self.auth_origin) or bool(self.site and (
+                any(self.site.matches_origin(url, origin) for origin in self.site.cookie_origins())
+                or is_trusted_attachment_source_url(url, site_config=self.site))))
+        if not (selected or self._is_resolved_public_cached(url)):
+            return False
+        return policy(url) or (selected and policy is is_safe_public_https_url)
+
+    def _wait_rate_limit_cooldown(self) -> None:
+        """Respect shared 429 cooldown across threads and fail fast once tripped."""
+        slept_until = 0.0
+        while True:
+            with self._rate_limit_lock:
+                if self._rate_limit_tripped:
+                    raise RateLimitedError(
+                        "Rate limit circuit breaker open after repeated HTTP 429 responses"
+                    )
+                until = self._rate_limit_until
+            if until <= slept_until:
+                return
+            wait = until - time.monotonic()
+            if wait <= 0:
+                return
+            time.sleep(wait)
+            slept_until = until
+
+    def _schedule_rate_limit_cooldown(self, delay: float) -> None:
+        if delay <= 0:
+            return
+        deadline = time.monotonic() + delay
+        with self._rate_limit_lock:
+            if deadline > self._rate_limit_until:
+                self._rate_limit_until = deadline
+
+    def _record_rate_limit_exhausted(self, *, trip_immediately: bool = False) -> None:
+        with self._rate_limit_lock:
+            self._consecutive_rate_limits += 1
+            if trip_immediately or self._consecutive_rate_limits >= _RATE_LIMIT_TRIP_THRESHOLD:
+                self._rate_limit_tripped = True
+
+    def _record_non_rate_limited(self) -> None:
+        with self._rate_limit_lock:
+            self._consecutive_rate_limits = 0
 
     @staticmethod
     def _new_request(
@@ -321,16 +445,20 @@ class HttpFetcher:
         *,
         timeout: float,
         url_policy: Callable[[str], bool],
+        validated: bool = False,
     ) -> tuple[httpx.Response, str]:
         """Send *request* for *url*, following redirects hop by hop under policy.
 
         Returns the final streaming response and its effective URL. The caller
         owns closing the response.
         """
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+        if not validated and not self._is_allowed_target(url, url_policy):
             raise FetchError("Request URL rejected before dispatch")
         current_url, current = url, request
-        for _ in range(_MAX_REDIRECT_HOPS + 1):
+        rate_retries = 0
+        hops = 0
+        while hops <= _MAX_REDIRECT_HOPS:
+            self._wait_rate_limit_cooldown()
             response = self._dispatch(current)
             location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
             if location:
@@ -338,20 +466,44 @@ class HttpFetcher:
                 self._discard(response)
                 if _protected(current_url, self.auth_origin) and _login_target(new_url, self.auth_origin):
                     raise SessionRequired('Blackboard redirected a protected request to sign-in')
-                if not _allowed_target(new_url, url_policy, self.auth_origin, self.site):
+                if not self._is_allowed_target(new_url, url_policy):
                     raise FetchError("Redirect target rejected before dispatch")
                 current = self._redirect_request(
                     current, response.status_code, new_url, from_url=current_url, timeout=timeout,
                 )
                 current_url = new_url
+                hops += 1
                 continue
+            if response.status_code == 429:
+                reason = response.reason_phrase
+                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                self._discard(response)
+                if retry_after is not None and retry_after > _RATE_LIMIT_MAX_DELAY_SECONDS:
+                    self._record_rate_limit_exhausted(trip_immediately=True)
+                    raise RateLimitedError(
+                        f"{reason or 'HTTP 429'} (Retry-After {int(retry_after)}s exceeds limit)",
+                        retry_after=retry_after,
+                    )
+                if rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else _RATE_LIMIT_BASE_DELAY_SECONDS * (2 ** rate_retries)
+                    )
+                    rate_retries += 1
+                    self._schedule_rate_limit_cooldown(delay)
+                    continue
+                self._record_rate_limit_exhausted()
+                raise RateLimitedError(reason or "HTTP 429", retry_after=retry_after)
             if response.status_code >= 400:
                 status_code, reason = response.status_code, response.reason_phrase
+                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                 self._discard(response)
                 if (status_code == 401 and _protected(url, self.auth_origin)
                         and _protected(current_url, self.auth_origin)):
                     raise SessionRequired('Blackboard rejected the browser session (HTTP 401)')
-                raise FetchError(reason or f"HTTP {status_code}", http_status=status_code)
+                raise FetchError(reason or f"HTTP {status_code}", http_status=status_code, retry_after=retry_after)
+            self._record_non_rate_limited()
             return response, current_url
         raise FetchError("Too many HTTP redirects")
 
@@ -433,14 +585,14 @@ class HttpFetcher:
         if max_bytes is not None and max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
         limit = self.max_bytes if max_bytes is None else min(self.max_bytes, max_bytes)
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+        if not self._is_allowed_target(url, url_policy):
             raise FetchError("URL rejected by HTTPS origin policy")
         if destination.is_symlink():
             raise FetchError("Download destination is a symlink")
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(f".{destination.name}.tmp")
         request = self._build_request(url, headers=headers, timeout=timeout)
-        response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy)
+        response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
         renamed = False
         try:
             content_disposition = response.headers.get("Content-Disposition")
@@ -485,14 +637,14 @@ class HttpFetcher:
         full object size comes from ``Content-Range``; its one-byte
         ``Content-Length`` is never mistaken for the object size.
         """
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+        if not self._is_allowed_target(url, url_policy):
             return None
         try:
             request = self._build_request(
                 url, method="GET", timeout=timeout,
                 headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
             )
-            response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy)
+            response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
         except (FetchError, httpx.HTTPError, OSError):
             return None
         try:
@@ -507,8 +659,13 @@ class HttpFetcher:
                     content_length = int(raw) if raw else None
                 except (TypeError, ValueError):
                     content_length = None
-            # Start the body so a truncated transfer surfaces here, not later.
-            next(response.iter_raw(), b"")
+            # Drain small probe bodies (1 byte on 206) to EOF so httpcore
+            # returns the connection to the Keep-Alive pool instead of closing it.
+            drained = 0
+            for chunk in response.iter_raw(chunk_size=_DRAIN_LIMIT):
+                drained += len(chunk)
+                if drained >= _DRAIN_LIMIT:
+                    break
             encoded = (response.headers.get("Content-Encoding") or "").strip().lower()
             return {
                 "effective_url": effective_url,
@@ -558,12 +715,12 @@ class HttpFetcher:
         response code so callers can distinguish 404 (resource absent) from
         401 (cookie expired) from 500 (server).
         """
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+        if not self._is_allowed_target(url, url_policy):
             raise FetchError("URL rejected by HTTPS origin policy")
         merged = httpx.Headers({"Accept": "application/json", "Accept-Encoding": "gzip"})
         merged.update(headers)
         request = self._build_request(url, headers=merged, timeout=timeout)
-        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
         return self._read_json_response(response)
 
     def post_form_json(
@@ -581,7 +738,7 @@ class HttpFetcher:
         attaches origin-scoped cookies from ``cookie_store``, and applies the
         same 32 MiB JSON response limit as :meth:`fetch_json`.
         """
-        if not _allowed_target(url, url_policy, self.auth_origin, self.site):
+        if not self._is_allowed_target(url, url_policy):
             raise FetchError("URL rejected by HTTPS origin policy")
         payload = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         merged = httpx.Headers({
@@ -591,5 +748,5 @@ class HttpFetcher:
         })
         merged.update(headers)
         request = self._build_request(url, method="POST", headers=merged, data=payload, timeout=timeout)
-        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
         return self._read_json_response(response)

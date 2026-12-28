@@ -30,7 +30,7 @@ from .bbml import (
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
 from .redaction import redact_urls_for_error, stable_url
-from .fetch_errors import FetchError
+from .fetch_errors import FetchError, RateLimitedError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
 from .ultra_content import build_lti_launch_url
@@ -694,11 +694,20 @@ class RestCrawler:
                 return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
             except FetchError as exc:
                 status = exc.http_status
-                if status not in _REST_RETRYABLE_HTTP_STATUSES or attempt >= _REST_MAX_RETRIES:
+                # HttpFetcher already retried HTTP 429 with shared Retry-After backoff.
+                if (
+                    isinstance(exc, RateLimitedError)
+                    or status not in _REST_RETRYABLE_HTTP_STATUSES
+                    or attempt >= _REST_MAX_RETRIES
+                ):
                     safe_path = stable_url(validated_path)
                     safe_exc = redact_urls_for_error(str(exc))
                     raise RestError(f"REST {safe_path} failed: {safe_exc}", http_status=status) from exc
-                backoff = _REST_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+                backoff = (
+                    min(exc.retry_after, 30.0)
+                    if exc.retry_after is not None
+                    else _REST_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+                )
                 time.sleep(backoff)
         raise AssertionError("unreachable")
 
