@@ -16,6 +16,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
+from .browser_backend import has_browser_method
 from .fetch_errors import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
@@ -150,57 +151,75 @@ def archived_panopto_tools(
 
 def blackboard_course_menu_script(course_id: str) -> str:
     return f"""
-(() => {{
+(async () => {{
   const courseId = {json.dumps(course_id)};
-  let rows = [];
-  try {{
-    const xhr = new XMLHttpRequest();
-    const url = `/webapps/blackboard/content/courseMenu.jsp?course_id=${{encodeURIComponent(courseId)}}`;
-    xhr.open('GET', url, false);
-    xhr.send(null);
-    const doc = new DOMParser().parseFromString(xhr.responseText || '', 'text/html');
-    rows = [...doc.querySelectorAll('a')].map(a => {{
-      const text = (a.textContent || '').replace(/\\s+/g, ' ').trim();
-      const href = a.getAttribute('href') ? new URL(a.getAttribute('href'), location.origin).href : '';
-      return {{ text, href, source: 'classic-course-menu' }};
-    }});
-  }} catch (_) {{}}
-  const classicTools = rows.filter(item => {{
-    const haystack = `${{item.text}} ${{item.href}}`.toLowerCase();
-    return haystack.includes('panopto') ||
-      haystack.includes('tool_id=_8082_1') ||
-      haystack.includes('launchplacement') && haystack.includes('panopto');
-  }});
-  let ultraTools = [];
-  try {{
-    const xhr = new XMLHttpRequest();
-    xhr.open('GET', `/learn/api/public/v1/lti/placements?courseId=${{encodeURIComponent(courseId)}}&type=Application`, false);
-    xhr.send(null);
-    const placements = xhr.status >= 200 && xhr.status < 300
-      ? (JSON.parse(xhr.responseText || '{{}}').results || []) : [];
-    ultraTools = placements.filter(item => {{
-      const haystack = `${{item.name || ''}} ${{item.handle || ''}} ${{item.url || ''}}`.toLowerCase();
-      return item.allowStudents !== false && haystack.includes('panopto');
-    }}).map(item => {{
-      const launch = new URL(item.launchLink || '', location.origin);
-      launch.searchParams.set('course_id', courseId);
-      launch.searchParams.set('from_ultra', 'true');
-      return {{
-        text: item.name || 'Panopto',
-        href: launch.href,
-        placementId: item.id || '',
-        handle: item.handle || '',
-        source: 'ultra-books-and-tools'
-      }};
-    }});
-  }} catch (_) {{}}
+  const [classicResult, ultraResult] = await Promise.all([
+    (async () => {{
+      try {{
+        const url = `/webapps/blackboard/content/courseMenu.jsp?course_id=${{encodeURIComponent(courseId)}}`;
+        const resp = await fetch(url, {{ credentials: 'same-origin' }});
+        const status = resp.status;
+        if (!resp.ok) return {{ status, tools: [] }};
+        const html = await resp.text();
+        const doc = new DOMParser().parseFromString(html || '', 'text/html');
+        const rows = [...doc.querySelectorAll('a')].map(a => {{
+          const text = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+          const href = a.getAttribute('href') ? new URL(a.getAttribute('href'), location.origin).href : '';
+          return {{ text, href, source: 'classic-course-menu' }};
+        }});
+        const tools = rows.filter(item => {{
+          const haystack = `${{item.text}} ${{item.href}}`.toLowerCase();
+          return haystack.includes('panopto') ||
+            haystack.includes('tool_id=_8082_1') ||
+            (haystack.includes('launchplacement') && haystack.includes('panopto'));
+        }});
+        return {{ status, tools }};
+      }} catch (_) {{
+        return {{ status: 0, tools: [] }};
+      }}
+    }})(),
+    (async () => {{
+      try {{
+        const url = `/learn/api/public/v1/lti/placements?courseId=${{encodeURIComponent(courseId)}}&type=Application`;
+        const resp = await fetch(url, {{ credentials: 'same-origin' }});
+        const status = resp.status;
+        if (!resp.ok) return {{ status, tools: [] }};
+        const payload = JSON.parse((await resp.text()) || '{{}}');
+        const placements = payload.results || [];
+        const tools = placements.filter(item => {{
+          const haystack = `${{item.name || ''}} ${{item.handle || ''}} ${{item.url || ''}}`.toLowerCase();
+          return item.allowStudents !== false && haystack.includes('panopto');
+        }}).map(item => {{
+          const launch = new URL(item.launchLink || '', location.origin);
+          launch.searchParams.set('course_id', courseId);
+          launch.searchParams.set('from_ultra', 'true');
+          return {{
+            text: item.name || 'Panopto',
+            href: launch.href,
+            placementId: item.id || '',
+            handle: item.handle || '',
+            source: 'ultra-books-and-tools'
+          }};
+        }});
+        return {{ status, tools }};
+      }} catch (_) {{
+        return {{ status: 0, tools: [] }};
+      }}
+    }})()
+  ]);
   const seen = new Set();
-  const panoptoTools = [...classicTools, ...ultraTools].filter(item => {{
+  const panoptoTools = [...classicResult.tools, ...ultraResult.tools].filter(item => {{
     if (!item.href || seen.has(item.href)) return false;
     seen.add(item.href);
     return true;
   }});
-  return JSON.stringify({{ courseId, panoptoTools }});
+  return JSON.stringify({{
+    courseId,
+    panoptoTools,
+    classicStatus: classicResult.status,
+    ultraStatus: ultraResult.status,
+    settled: classicResult.status === 200 && ultraResult.status === 200
+  }});
 }})()
 """
 
@@ -268,6 +287,16 @@ def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) ->
     return list(links.values())
 
 
+def _course_menu_ready(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("panoptoTools"):
+        return True
+    if payload.get("settled") is True:
+        return True
+    return payload.get("classicStatus") == 200 and payload.get("ultraStatus") == 200
+
+
 def resolve_panopto_tool_links(
     browser: BrowserSession,
     root: Path,
@@ -285,6 +314,39 @@ def resolve_panopto_tool_links(
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
         return []
+    budget = wait_seconds * max(1, retry_count)
+    if has_browser_method(browser, "open_and_poll_json"):
+        panopto_origin = json.dumps(site.panopto_origin or "")
+        ready_js = (
+            "(data) => {"
+            " if (!data) return false;"
+            " if (Array.isArray(data.links) && data.links.length > 0) return true;"
+            f" const panoptoOrigin = {panopto_origin};"
+            " if (!panoptoOrigin || !matchesOrigin(data.url, panoptoOrigin)) return false;"
+            " try {"
+            "  const parsed = new URL(String(data.url));"
+            "  if (parsed.pathname !== '/Panopto/Pages/Viewer.aspx' && parsed.pathname !== '/Panopto/Pages/Embed.aspx') return false;"
+            "  return Boolean(parsed.searchParams.get('id') || parsed.searchParams.get('tid'));"
+            " } catch (_) { return false; }"
+            "}"
+        )
+        iframe_follow = {
+            "skip_origins": [site.panopto_origin] if site.panopto_origin else [],
+            "allow_origins": [site.panopto_origin] if site.panopto_origin else [],
+            "allow_origin_prefixes": [
+                {"origin": site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
+            ],
+        }
+        final_info, _ = browser.open_and_poll_json(
+            tool_url,
+            panopto_page_info_script(),
+            ready_js=ready_js,
+            timeout_seconds=budget,
+            poll_interval_seconds=POLL_INTERVAL_SECONDS,
+            iframe_follow=iframe_follow,
+        )
+        return _page_links(final_info, root, site_config=site) if isinstance(final_info, dict) else []
+
     browser.open(tool_url)
     info: dict[str, Any] = browser.eval_json(panopto_page_info_script())
     if _links_on_page(info, site_config=site):
@@ -303,7 +365,7 @@ def resolve_panopto_tool_links(
         current: dict[str, Any] = browser.eval_json(panopto_page_info_script())
         return current if _links_on_page(current, site_config=site) else None
 
-    final_info = poll_until(settled, budget=wait_seconds * max(1, retry_count))
+    final_info = poll_until(settled, budget=budget)
     return _page_links(final_info, root, site_config=site) if final_info is not None else []
 
 
@@ -323,11 +385,33 @@ def discover_course_menu_panopto_links(
     if not tools:
         # The Ultra outline settles after navigation. Its menu was read once
         # after ``wait_seconds``; it is now polled within that same budget.
-        browser.open(f"{site.origin}/ultra/courses/{course_id}/outline")
-        tools = poll_until(
-            lambda: browser.eval_json(blackboard_course_menu_script(course_id)).get("panoptoTools") or None,
-            budget=wait_seconds,
-        ) or []
+        outline_url = f"{site.origin}/ultra/courses/{course_id}/outline"
+        menu_script = blackboard_course_menu_script(course_id)
+        if has_browser_method(browser, "open_and_poll_json"):
+            menu_info, _ = browser.open_and_poll_json(
+                outline_url,
+                menu_script,
+                ready_js=(
+                    "(data) => Boolean("
+                    "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
+                    " || data.settled === true"
+                    " || (data.classicStatus === 200 && data.ultraStatus === 200))"
+                    ")"
+                ),
+                timeout_seconds=wait_seconds,
+                poll_interval_seconds=POLL_INTERVAL_SECONDS,
+            )
+            tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
+        else:
+            browser.open(outline_url)
+
+            def _read_menu() -> list[dict[str, Any]] | None:
+                payload = browser.eval_json(menu_script)
+                if _course_menu_ready(payload):
+                    return list(payload.get("panoptoTools") or [])
+                return None
+
+            tools = poll_until(_read_menu, budget=wait_seconds) or []
     for tool in tools:
         href = tool.get("href") or ""
         if not href:

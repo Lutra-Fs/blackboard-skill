@@ -83,6 +83,26 @@ class CookieStore:
             self._cache_at = time.time()
         return self._all_cookies_header(cached)
 
+    def cached_cookie_header(self, url: str = "") -> str | None:
+        """Return the filtered header from the current cache without fetching, or ``None`` if cold."""
+        cached = self._cached
+        if cached is None:
+            return None
+        if not url:
+            return self._all_cookies_header(cached)
+        return self._filtered_header(url, cached)
+
+    def update(self, cookies: list[dict[str, Any]]) -> str:
+        """Inject a freshly fetched CDP cookie snapshot into the cache."""
+        valid = [
+            dict(c) for c in cookies
+            if isinstance(c, dict) and c.get("name") and c.get("value")
+        ]
+        with self._lock:
+            self._cached = valid
+            self._cache_at = time.time()
+        return self._all_cookies_header(valid)
+
     def _all_cookies_header(self, cookies: list[dict[str, Any]] | None = None) -> str:
         cookie_list = self._cached if cookies is None else cookies
         pairs = [f"{c['name']}={c['value']}" for c in (cookie_list or []) if c.get("name") and c.get("value")]
