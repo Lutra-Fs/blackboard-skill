@@ -153,6 +153,98 @@ class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
                     bytes_b = (root_b / rel).read_bytes().replace(str(root_b).encode(), b"<ROOT>")
                     self.assertEqual(bytes_a, bytes_b, f"Mismatch in {rel}")
 
+    def test_malformed_delivery_and_available_captions_do_not_crash_acquisition(self) -> None:
+        from blackboard.resource_store import Store
+
+        malformed_payloads: list[tuple[str, dict]] = [
+            ("delivery-null", {"Delivery": None}),
+            ("delivery-list", {"Delivery": ["unexpected"]}),
+            ("delivery-str", {"Delivery": "unexpected"}),
+            ("delivery-int", {"Delivery": 42}),
+            ("captions-int", {"Delivery": {"AvailableCaptions": 1}}),
+            ("captions-bool", {"Delivery": {"AvailableCaptions": True}}),
+            ("captions-str", {"Delivery": {"AvailableCaptions": "en-AU"}}),
+            ("captions-dict", {"Delivery": {"AvailableCaptions": {"Language": "en-AU"}}}),
+        ]
+
+        for case_name, payload in malformed_payloads:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                url = f"{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id={case_name}"
+                link = pan.PanoptoLink(url, course_root=root, link_title="Week 2", page_title="Lectures")
+                calls: list[str] = []
+
+                def fake_post(endpoint: str, body: str, **kwargs):
+                    calls.append(body)
+                    return payload
+
+                fetcher = SimpleNamespace(post_form_json=fake_post)
+
+                with Store(root, create=True) as store:
+                    key = store.asset("panopto", url)
+                    with store.acquisition(key, "snap-1") as acq:
+                        stage_link = pan.PanoptoLink(
+                            url,
+                            course_root=acq.stage,
+                            link_title=link.link_title,
+                            page_title=link.page_title,
+                        )
+                        data = pan.fetch_delivery_info(fetcher, link, site_config=EXAMPLE_SITE)
+                        acq.result = pan.save_transcripts(stage_link, data, site_config=EXAMPLE_SITE)
+
+                    self.assertIsNotNone(acq.outcome)
+                    assert acq.outcome is not None
+                    self.assertEqual(acq.outcome["status"], "no-captions")
+                    # Malformed AvailableCaptions must never trigger caption POST requests.
+                    self.assertEqual(len(calls), 1)
+                    # Attempt must be settled, never left stuck in 'running'.
+                    self.assertEqual(store.pending_ids(), [])
+                    state = json.loads((root / "_blackboard" / "state.json").read_text(encoding="utf-8"))
+                    self.assertNotIn("pending", state["resources"][key])
+
+                summary = pan.safe_delivery_summary(payload)
+                self.assertEqual(summary["caption_languages"], [])
+
+    def test_save_transcripts_handles_non_dict_delivery_non_list_captions_and_title_fallbacks(self) -> None:
+        url = f"{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-fallback"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link = pan.PanoptoLink(url, course_root=root, link_title="", page_title="Page Title")
+            res = pan.save_transcripts(
+                link,
+                {"ok": True, "delivery": ["not-a-dict"], "captions": "not-a-list"},
+                site_config=EXAMPLE_SITE,
+            )
+            self.assertEqual(res["status"], "no-captions")
+            self.assertIn("Page Title", Path(res["out_dir"]).name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link = pan.PanoptoLink(url, course_root=root, link_title="", page_title="")
+            res = pan.save_transcripts(
+                link,
+                {
+                    "ok": True,
+                    "delivery": {"Delivery": {"SessionName": 123, "Title": "   "}},
+                    "captions": ["not-a-dict", None],
+                },
+                site_config=EXAMPLE_SITE,
+            )
+            self.assertEqual(res["status"], "no-captions")
+            self.assertIn("rec-fallback", Path(res["out_dir"]).name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link = pan.PanoptoLink(url, course_root=root, link_title="Link Title")
+            res = pan.save_transcripts(
+                link,
+                {"ok": False, "delivery": "not-a-dict", "captions": []},
+                site_config=EXAMPLE_SITE,
+            )
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(res["reason"], "delivery-error")
+
 
 class PanoptoBatchAndBootstrapTests(unittest.TestCase):
     def setUp(self) -> None:
