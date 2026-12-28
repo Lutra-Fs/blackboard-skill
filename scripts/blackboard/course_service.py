@@ -425,7 +425,7 @@ def _local_size(db, key, paths):
     """Registered size of the one local file an attachment published, or None."""
     if len(paths) != 1:
         return None
-    sizes = [row['size'] for row in db.files(key=key) if row['path'] == paths[0]]
+    sizes = [row['size'] for row in db.registered_files(key) if row['path'] == paths[0]]
     return sizes[0] if len(sizes) == 1 else None
 
 

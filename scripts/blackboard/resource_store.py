@@ -408,6 +408,13 @@ class Store:
                       'metadata': resource.get('revision', {})}
                 for key, resource in self._data['resources'].items()}
 
+    def registered_files(self, key: str) -> list[dict[str, Any]]:
+        """Registered file evidence rows for *key* without filesystem checks."""
+        resource = self._data['resources'].get(key)
+        if resource is None:
+            return []
+        return [dict(evidence) for evidence in resource['files']]
+
     @staticmethod
     def _require(condition: Any) -> None:
         if not condition:
@@ -1173,11 +1180,17 @@ class Store:
         self, key: str | None = None, *, offset: int = 0, limit: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         resources = self._data['resources']
-        entries = [
-            (identity, evidence)
-            for identity, resource in resources.items() if not key or identity == key
-            for evidence in resource['files']
-        ]
+        if key:
+            resource = resources.get(key)
+            if resource is None:
+                return [], 0
+            entries = [(key, evidence) for evidence in resource['files']]
+        else:
+            entries = [
+                (identity, evidence)
+                for identity, resource in resources.items()
+                for evidence in resource['files']
+            ]
         entries.sort(key=lambda entry: (entry[1]['path'], entry[0]))
         end = None if limit is None else offset + limit
         out = []

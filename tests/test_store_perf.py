@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from blackboard import course_service
 from blackboard import external_documents as ext
 from blackboard import resource_store as store
 from blackboard import youtube_transcripts as yt
@@ -98,6 +99,91 @@ def test_files_cli_only_stats_requested_page(tmp_path, capsys, monkeypatch):
     assert checked == ['b.md']
     assert (page['total'], page['next_offset']) == (3, 2)
     assert page['files'][0]['status'] == 'missing'
+
+
+def test_files_page_uses_direct_lookup_for_single_key(tmp_path):
+    class NoScanDict(dict):
+        def items(self):
+            raise AssertionError('unexpected full resource scan via items()')
+
+        def __iter__(self):
+            raise AssertionError('unexpected full resource scan via __iter__()')
+
+    with store.Store(tmp_path, create=True) as db:
+        first = db.asset('attachments', 'https://example.com/first.pdf')
+        with db.acquisition(first, 'snapshot') as acq:
+            (acq.stage / 'b.md').write_text('bravo')
+            (acq.stage / 'a.md').write_text('alpha')
+            acq.result = {'status': 'downloaded'}
+        second = db.asset('attachments', 'https://example.com/second.pdf')
+        with db.acquisition(second, 'snapshot') as acq:
+            (acq.stage / 'c.md').write_text('charlie')
+            acq.result = {'status': 'downloaded'}
+
+        original = db._data['resources']
+        db._data['resources'] = NoScanDict(original)
+        try:
+            rows, total = db.files_page(key=first)
+            assert total == 2
+            assert [row['path'] for row in rows] == ['a.md', 'b.md']
+            assert all(row['asset_id'] == first and row['present'] for row in rows)
+
+            sliced, sliced_total = db.files_page(key=first, offset=1, limit=1)
+            assert sliced_total == 2
+            assert [row['path'] for row in sliced] == ['b.md']
+
+            assert db.files_page(key='attachments:missing') == ([], 0)
+            assert db.files_page(key='attachments:missing', offset=2, limit=5) == ([], 0)
+        finally:
+            db._data['resources'] = original
+
+        all_none, total_none = db.files_page(key=None)
+        all_empty, total_empty = db.files_page(key='')
+        assert total_none == total_empty == 3
+        assert [row['path'] for row in all_none] == ['a.md', 'b.md', 'c.md']
+        assert all_empty == all_none
+
+
+def test_registered_files_and_local_size_avoid_scans_and_stats(tmp_path, monkeypatch):
+    class NoScanDict(dict):
+        def items(self):
+            raise AssertionError('unexpected full resource scan via items()')
+
+        def __iter__(self):
+            raise AssertionError('unexpected full resource scan via __iter__()')
+
+    with store.Store(tmp_path, create=True) as db:
+        key = db.asset('attachments', URL)
+        with db.acquisition(key, 'snapshot') as acq:
+            (acq.stage / 'guide.md').write_text('hello world')
+            acq.result = {'status': 'downloaded'}
+        other = db.asset('attachments', 'https://example.com/other.pdf')
+        with db.acquisition(other, 'snapshot') as acq:
+            (acq.stage / 'other.md').write_text('other')
+            acq.result = {'status': 'downloaded'}
+
+        original = db._data['resources']
+        db._data['resources'] = NoScanDict(original)
+        stat_calls = []
+        monkeypatch.setattr(Path, 'is_file', lambda self: stat_calls.append(self) or True)
+        try:
+            reg = db.registered_files(key)
+            assert len(reg) == 1
+            assert reg[0]['path'] == 'guide.md'
+            assert reg[0]['size'] == len('hello world')
+            reg[0]['size'] = -1
+            reg.clear()
+            assert db.registered_files(key)[0]['size'] == len('hello world')
+            assert db.registered_files('attachments:missing') == []
+
+            assert course_service._local_size(db, key, ['guide.md']) == len('hello world')
+            assert course_service._local_size(db, key, []) is None
+            assert course_service._local_size(db, key, ['guide.md', 'extra.md']) is None
+            assert course_service._local_size(db, key, ['wrong.md']) is None
+            assert course_service._local_size(db, 'attachments:missing', ['guide.md']) is None
+            assert stat_calls == []
+        finally:
+            db._data['resources'] = original
 
 
 def test_private_providers_defer_fsync_to_publish(tmp_path):
