@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Callable
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from . import resource_store
+from .browser_backend import has_browser_method
 from .archive_io import (
     atomic_write_json,
     safe_artifact_name,
@@ -144,6 +146,7 @@ def resolve_leganto_list(
     wait_seconds: float,
     retry_count: int,
     site_config: SiteConfig,
+    cookie_store: Any = None,
 ) -> tuple[str, str, int] | None:
     """Open the LTI launch and read the list once the browser has settled on it.
 
@@ -151,8 +154,44 @@ def resolve_leganto_list(
     within ``wait_seconds * retry_count``; no sleep follows the last read, so a
     settled launch costs no wait and an unsettled one costs at most the budget.
     """
+    budget = wait_seconds * max(1, retry_count)
+    if has_browser_method(browser, "open_and_poll_json"):
+        leganto_origin = json.dumps(site_config.leganto_origin or "")
+        ready_js = (
+            "(info) => {"
+            " if (!info || !info.url) return false;"
+            f" const legantoOrigin = {leganto_origin};"
+            " if (!legantoOrigin || !matchesOrigin(info.url, legantoOrigin)) return false;"
+            " try {"
+            "  return /\\/leganto\\/nui\\/lists\\/(\\d+)(?:\\/|$)/.test(new URL(String(info.url)).pathname);"
+            " } catch (_) { return false; }"
+            "}"
+        )
+        can_update_cookies = (
+            cookie_store is not None
+            and hasattr(cookie_store, "domains")
+            and callable(getattr(cookie_store, "update", None))
+        )
+        cookie_urls = list(cookie_store.domains) if can_update_cookies else None
+        info, cookies = browser.open_and_poll_json(
+            tool.launch_url,
+            leganto_page_info_script(),
+            ready_js=ready_js,
+            timeout_seconds=budget,
+            poll_interval_seconds=POLL_INTERVAL_SECONDS,
+            cookie_urls=cookie_urls,
+        )
+        if not isinstance(info, dict):
+            return None
+        current_url = str(info.get("url") or "")
+        if not leganto_list_id(current_url, site_config=site_config):
+            return None
+        if can_update_cookies and cookies is not None:
+            cookie_store.update(cookies)
+        return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
+
     browser.open(tool.launch_url)
-    deadline = time.monotonic() + wait_seconds * max(1, retry_count)
+    deadline = time.monotonic() + budget
     while True:
         info = browser.eval_json(leganto_page_info_script())
         current_url = str(info.get("url") or "")
@@ -218,12 +257,29 @@ def export_reading_list(
     if cached is not None:
         resolved = cached
     else:
-        resolved = resolve_leganto_list(browser, tool, wait_seconds=wait_seconds, retry_count=retry_count, site_config=site)
+        cookie_store = getattr(fetcher, "cookie_store", None)
+        can_capture_cookies = (
+            has_browser_method(browser, "open_and_poll_json")
+            and cookie_store is not None
+            and hasattr(cookie_store, "domains")
+            and callable(getattr(cookie_store, "update", None))
+        )
+        if can_capture_cookies:
+            resolved = resolve_leganto_list(
+                browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
+                site_config=site, cookie_store=cookie_store,
+            )
+        else:
+            resolved = resolve_leganto_list(
+                browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
+                site_config=site,
+            )
         if not resolved:
             return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
-        # The LTI launch just established the Leganto session cookie. The caller
-        # supplies a refresh hook so the RIS/Excel downloads carry it.
-        if refresh_credentials is not None:
+        # The LTI launch just established the Leganto session cookie. When the
+        # compound browser helper already captured and injected cookies, skip
+        # the redundant refresh subprocess.
+        if not can_capture_cookies and refresh_credentials is not None:
             refresh_credentials()
         if resolved_cache is not None:
             resolved_cache[tool.launch_url] = resolved

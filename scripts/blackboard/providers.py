@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
 from .attachment_plan import plan_unique_attachments
+from .browser_backend import has_browser_method
 from .cli_requests import FetchRequest
 from .content_rules import (
     MAX_EMBEDDED_HTML_BYTES,
@@ -422,6 +423,25 @@ class PanoptoProvider(Provider):
         tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
         target_url = tools[0]['href'] if tools else link.url
         cookie_store = getattr(fetcher, 'cookie_store', None)
+        if (
+            cookie_store is not None
+            and has_browser_method(browser, 'open_and_poll_cookies')
+            and hasattr(cookie_store, 'domains')
+            and callable(getattr(cookie_store, 'update', None))
+        ):
+            match_url = pan.delivery_info_url(ctx.site)
+            cached_header_fn = getattr(cookie_store, 'cached_cookie_header', None)
+            previous_header = cached_header_fn(match_url) if callable(cached_header_fn) else None
+            cookies = browser.open_and_poll_cookies(
+                target_url,
+                list(cookie_store.domains),
+                match_url=match_url,
+                previous_header=previous_header,
+                timeout_seconds=_AUTH_TIMEOUT_SECONDS,
+                poll_interval_seconds=pan.POLL_INTERVAL_SECONDS,
+            )
+            cookie_store.update(cookies)
+            return
         before = pan.panopto_cookie_header(fetcher, site_config=ctx.site)
         browser.open(target_url)
         refresh = getattr(session, 'refresh_credentials', None)
