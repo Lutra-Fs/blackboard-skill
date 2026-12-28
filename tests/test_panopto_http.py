@@ -778,5 +778,107 @@ class PanoptoPollingTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class PanoptoCaptionTimestampSafetyTests(unittest.TestCase):
+    MALFORMED_ROWS: list[dict[str, object]] = [
+        {"Caption": "NaN time", "Time": "NaN", "CaptionDuration": 1.0},
+        {"Caption": "NaN duration", "Time": 1.0, "CaptionDuration": "NaN"},
+        {"Caption": "Inf time", "Time": "Infinity", "CaptionDuration": 1.0},
+        {"Caption": "NegInf time", "Time": "-Infinity", "CaptionDuration": 1.0},
+        {"Caption": "Inf duration", "Time": 1.0, "CaptionDuration": "Infinity"},
+        {"Caption": "NegInf duration", "Time": 1.0, "CaptionDuration": "-Infinity"},
+        {"Caption": "Negative start", "Time": -1.5, "CaptionDuration": 2.0},
+        {"Caption": "Negative duration", "Time": 1.5, "CaptionDuration": -0.5},
+        {"Caption": "Overflow sum", "Time": 1e308, "CaptionDuration": 1e308},
+    ]
+
+    def test_safe_caption_items_rejects_non_finite_negative_and_overflowing_rows(self) -> None:
+        from blackboard.captions import safe_caption_items
+
+        valid = {"Caption": "Valid line", "Time": 1.25, "CaptionDuration": 2.5}
+        for bad in self.MALFORMED_ROWS:
+            with self.subTest(bad=bad):
+                self.assertEqual(safe_caption_items([bad]), [])
+                self.assertEqual(safe_caption_items([bad, valid]), [valid])
+
+    def test_caption_formatters_drop_malformed_rows_for_direct_callers(self) -> None:
+        from blackboard.captions import captions_to_markdown, captions_to_srt
+
+        valid = {"Caption": "Valid line", "Time": 1.25, "CaptionDuration": 2.5}
+        url = "https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=rec-99"
+
+        self.assertEqual(captions_to_srt(self.MALFORMED_ROWS), "\n")
+        srt = captions_to_srt([*self.MALFORMED_ROWS, valid])
+        self.assertIn("00:00:01,250 --> 00:00:03,750", srt)
+        self.assertIn("Valid line", srt)
+        for bad in self.MALFORMED_ROWS:
+            self.assertNotIn(str(bad["Caption"]), srt)
+
+        md_empty = captions_to_markdown("Lecture 1", url, "en-AU", self.MALFORMED_ROWS)
+        self.assertNotIn("- `", md_empty)
+        md_mixed = captions_to_markdown("Lecture 1", url, "en-AU", [*self.MALFORMED_ROWS, valid])
+        self.assertIn("- `00:00:01.250` Valid line", md_mixed)
+        for bad in self.MALFORMED_ROWS:
+            self.assertNotIn(str(bad["Caption"]), md_mixed)
+
+    def test_caption_timestamp_guards_non_finite_negative_and_millis_rollover(self) -> None:
+        from blackboard.captions import caption_timestamp
+
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.001, -42.0, 0.0):
+            with self.subTest(seconds=bad):
+                self.assertEqual(caption_timestamp(bad), "00:00:00,000")
+
+        self.assertEqual(caption_timestamp(59.9999), "00:01:00,000")
+        self.assertEqual(caption_timestamp(3599.9999), "01:00:00,000")
+        self.assertEqual(caption_timestamp(3661.25), "01:01:01,250")
+
+    def test_save_transcripts_in_store_acquisition_handles_malformed_captions(self) -> None:
+        import math
+        from blackboard.resource_store import Store
+
+        url = "https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=rec-bad-ts"
+        delivery = _sample_delivery("rec-bad-ts", languages=("en-AU",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with Store(root, create=True) as db:
+                key = db.asset("panopto", url)
+                payload = {
+                    "ok": True,
+                    "delivery": delivery,
+                    "captions": [{"language": "en-AU", "content": list(self.MALFORMED_ROWS)}],
+                }
+                with db.acquisition(key, "snap-1") as acq:
+                    link = pan.PanoptoLink(url, course_root=acq.stage, link_title="Lecture 1")
+                    acq.result = pan.save_transcripts(link, payload, site_config=EXAMPLE_SITE)
+                assert acq.outcome is not None
+                self.assertEqual(acq.outcome["status"], "no-captions")
+                self.assertEqual(db.attempt(acq.attempt)[1]["status"], "no-captions")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid = {"Caption": "Kept cue", "Time": 2.5, "CaptionDuration": 1.5}
+            with Store(root, create=True) as db:
+                key = db.asset("panopto", url)
+                payload = {
+                    "ok": True,
+                    "delivery": delivery,
+                    "captions": [{"language": "en-AU", "content": [*self.MALFORMED_ROWS, valid]}],
+                }
+                with db.acquisition(key, "snap-2") as acq:
+                    link = pan.PanoptoLink(url, course_root=acq.stage, link_title="Lecture 1")
+                    acq.result = pan.save_transcripts(link, payload, site_config=EXAMPLE_SITE)
+                assert acq.outcome is not None
+                self.assertEqual(acq.outcome["status"], "downloaded")
+                self.assertEqual(db.attempt(acq.attempt)[1]["status"], "complete")
+
+            json_files = list(root.rglob("captions_en-AU.json"))
+            self.assertEqual(len(json_files), 1)
+            persisted = json.loads(json_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(persisted, [valid])
+            for row in persisted:
+                self.assertTrue(math.isfinite(row["Time"]))
+                self.assertTrue(math.isfinite(row["CaptionDuration"]))
+
+
 if __name__ == "__main__":
     unittest.main()
