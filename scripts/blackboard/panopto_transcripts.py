@@ -595,9 +595,10 @@ def fetch_delivery_info(
 
     detail = delivery.get("Delivery")
     raw_available = detail.get("AvailableCaptions") if isinstance(detail, dict) else None
+    available = raw_available if isinstance(raw_available, list) else []
     languages = [
         item["Language"]
-        for item in (raw_available or [])
+        for item in available
         if isinstance(item, dict) and item.get("Language") is not None and str(item.get("Language")) != ""
     ]
 
@@ -629,7 +630,8 @@ def safe_caption_items(captions_list: Any) -> list[dict[str, Any]]:
 
 
 def safe_delivery_summary(delivery: dict[str, Any], caption_languages: list[str] | None = None) -> dict[str, Any]:
-    detail = delivery.get("Delivery") if isinstance(delivery.get("Delivery"), dict) else {}
+    raw_detail = delivery.get("Delivery") if isinstance(delivery, dict) else None
+    detail = raw_detail if isinstance(raw_detail, dict) else {}
     recording: dict[str, Any] = {}
     for source_key, output_key in (
         ("SessionName", "title"),
@@ -642,9 +644,11 @@ def safe_delivery_summary(delivery: dict[str, Any], caption_languages: list[str]
         value = detail.get(source_key)
         if isinstance(value, (str, int, float, bool)) and value not in ("", None):
             recording[output_key] = value
+    raw_available = detail.get("AvailableCaptions")
+    available = raw_available if isinstance(raw_available, list) else []
     languages = caption_languages or [
         str(item.get("Language") or "").strip()
-        for item in (detail.get("AvailableCaptions") or [])
+        for item in available
         if isinstance(item, dict) and item.get("Language")
     ]
     return {
@@ -657,15 +661,27 @@ def safe_delivery_summary(delivery: dict[str, Any], caption_languages: list[str]
 
 def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: SiteConfig) -> dict[str, Any]:
     canonical_url = canonical_viewer_url(link.url, site_config=site_config)
-    delivery = data.get("delivery") or {}
-    if data.get("ok") is False:
+    raw_delivery = data.get("delivery") if isinstance(data, dict) else None
+    delivery = raw_delivery if isinstance(raw_delivery, dict) else {}
+    if isinstance(data, dict) and data.get("ok") is False:
         return {"url": canonical_url, "status": "failed", "reason": delivery.get("ErrorMessage") or "delivery-error"}
-    title = delivery.get("Delivery", {}).get("SessionName") or delivery.get("Delivery", {}).get("Title") or link.link_title or link.page_title or link.video_id
+    raw_detail = delivery.get("Delivery")
+    detail = raw_detail if isinstance(raw_detail, dict) else {}
+    session_name = detail.get("SessionName")
+    alt_title = detail.get("Title")
+    title = (
+        (session_name if isinstance(session_name, str) and session_name.strip() else "")
+        or (alt_title if isinstance(alt_title, str) and alt_title.strip() else "")
+        or link.link_title
+        or link.page_title
+        or link.video_id
+    )
     out_dir = link.course_root / "_blackboard" / "panopto" / safe_artifact_name(
         f"{title} {link.video_id}",
         fallback="panopto",
     )
-    caption_sets = data.get("captions") or []
+    raw_captions = data.get("captions") if isinstance(data, dict) else None
+    caption_sets = raw_captions if isinstance(raw_captions, list) else []
     out_dir.mkdir(parents=True, exist_ok=True)
     caption_languages = [str(item.get("language") or "") for item in caption_sets if isinstance(item, dict)]
     atomic_write_json(out_dir / "delivery.json", safe_delivery_summary(delivery, caption_languages))
@@ -682,6 +698,8 @@ def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: Si
     })
     written: list[str] = []
     for item in caption_sets:
+        if not isinstance(item, dict):
+            continue
         language = safe_artifact_name(str(item.get("language") or "unknown"), fallback="unknown")
         captions = safe_caption_items(item.get("content") or [])
         if not captions:
