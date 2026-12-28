@@ -4,7 +4,6 @@ import http.server
 import json
 import os
 import sys
-import threading
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar
@@ -24,6 +23,7 @@ from blackboard.crawl_policy import evaluate_crawl_completeness
 from blackboard.rest_crawler import RestCrawler, RestError
 from blackboard.safe_fetch import FetchError, HttpFetcher
 from blackboard.site_config import SiteConfig
+from http_fixture import local_http_server, start_local_http_server
 from site_fixture import EXAMPLE_SITE
 
 
@@ -142,6 +142,49 @@ def _recursive_response(course_id: str, nodes: list[dict[str, Any]]) -> dict[str
             "results": nodes
         }
     }
+
+
+def _message(message_id: str, subject: str, text: str, *, children: int = 0) -> dict[str, Any]:
+    """A discussion-board message (or reply) as the REST API returns it."""
+    return {
+        "id": message_id,
+        "subject": subject,
+        "body": {"rawText": f"<p>{text}</p>"},
+        "messageStatus": {"numberOfChildren": children},
+    }
+
+
+def _discussion_responses(
+    course_id: str,
+    forums: list[tuple[str, str]],
+    messages: dict[str, list[dict[str, Any]]],
+    replies: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Base discussion responses: INTERACTIVE forum links plus per-forum messages and replies.
+
+    ``messages`` is keyed by forum id; ``replies`` is keyed by the path after
+    ``.../forums/`` (for example ``_f1_1/messages/_10_1/replies``).
+    """
+    base = f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums"
+    responses: dict[str, Any] = {
+        f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
+        f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
+            "results": [
+                {
+                    "id": f"_fl{index}_1",
+                    "title": title,
+                    "contentHandler": {"id": "resource/x-bb-forumlink"},
+                    "contentDetailUrl": f"{base}/{forum_id}",
+                }
+                for index, (forum_id, title) in enumerate(forums, 1)
+            ]
+        },
+    }
+    for forum_id, rows in messages.items():
+        responses[f"{base}/{forum_id}/messages"] = {"results": rows}
+    for path, rows in (replies or {}).items():
+        responses[f"{base}/{path}"] = {"results": rows}
+    return responses
 
 
 class RestCrawlerThrottleAndRetryTests(unittest.TestCase):
@@ -531,160 +574,67 @@ class RestCrawlerTests(unittest.TestCase):
         self.assertEqual(discussion_errors, [], f"no forums should not produce errors: {discussion_errors}")
 
     def test_discussion_self_referential_reply_cycle_stops_safely(self) -> None:
-        course_id = "_1_1"
-        forum_id = "_f1_1"
-        reply_path = f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/_10_1/replies"
-        responses = {
-            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
-            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
-                "results": [
-                    {
-                        "id": "_fl1_1",
-                        "title": "General Forum",
-                        "contentHandler": {"id": "resource/x-bb-forumlink"},
-                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}",
-                    }
-                ]
-            },
-            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages": {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Cyclic Thread",
-                        "body": {"rawText": "<p>Self-referencing post</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
-            reply_path: {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Cyclic Thread",
-                        "body": {"rawText": "<p>Self-referencing post</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
-        }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        message = _message("_10_1", "Cyclic Thread", "Self-referencing post", children=1)
+        reply_path = "_f1_1/messages/_10_1/replies"
+        responses = _discussion_responses(
+            "_1_1", [("_f1_1", "General Forum")],
+            messages={"_f1_1": [message]}, replies={reply_path: [message]},
+        )
+        browser = _FakeBrowser(responses)
+        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual([m.content_id for m in messages], ["discussion-forum-_f1_1-_10_1"])
-        self.assertEqual(browser.calls.count(reply_path), 1)
+        self.assertEqual(
+            browser.calls.count(f"/learn/api/v1/courses/_1_1/discussionboards/default/forums/{reply_path}"), 1
+        )
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
         self.assertTrue(completeness["safe_to_replace"], completeness)
 
     def test_discussion_two_node_reply_cycle_fetches_each_message_once(self) -> None:
-        course_id = "_1_1"
-        forum_id = "_f1_1"
-        reply_10 = f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/_10_1/replies"
-        reply_20 = f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/_10_2/replies"
-        responses = {
-            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
-            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
-                "results": [
-                    {
-                        "id": "_fl1_1",
-                        "title": "General Forum",
-                        "contentHandler": {"id": "resource/x-bb-forumlink"},
-                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}",
-                    }
-                ]
+        reply_10 = "_f1_1/messages/_10_1/replies"
+        reply_20 = "_f1_1/messages/_10_2/replies"
+        responses = _discussion_responses(
+            "_1_1", [("_f1_1", "General Forum")],
+            messages={"_f1_1": [_message("_10_1", "Node A", "A", children=1)]},
+            replies={
+                reply_10: [_message("_10_2", "Node B", "B", children=1)],
+                reply_20: [_message("_10_1", "Node A", "A", children=1)],
             },
-            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages": {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Node A",
-                        "body": {"rawText": "<p>A</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
-            reply_10: {
-                "results": [
-                    {
-                        "id": "_10_2",
-                        "subject": "Node B",
-                        "body": {"rawText": "<p>B</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
-            reply_20: {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Node A",
-                        "body": {"rawText": "<p>A</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
-        }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        )
+        browser = _FakeBrowser(responses)
+        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual(
             [m.content_id for m in messages],
-            [
-                "discussion-forum-_f1_1-_10_1",
-                "discussion-forum-_f1_1-_10_1-_10_2",
-            ],
+            ["discussion-forum-_f1_1-_10_1", "discussion-forum-_f1_1-_10_1-_10_2"],
         )
-        self.assertEqual(browser.calls.count(reply_10), 1)
-        self.assertEqual(browser.calls.count(reply_20), 1)
+        base = "/learn/api/v1/courses/_1_1/discussionboards/default/forums/"
+        self.assertEqual(browser.calls.count(base + reply_10), 1)
+        self.assertEqual(browser.calls.count(base + reply_20), 1)
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
         self.assertTrue(completeness["safe_to_replace"], completeness)
 
     def test_discussion_linear_reply_chain_respects_max_depth_cap(self) -> None:
         course_id = "_1_1"
-        forum_id = "_f1_1"
         max_depth = rest_crawler._MAX_DISCUSSION_REPLY_DEPTH
         chain_len = max_depth + 5
-        responses: dict[str, Any] = {
-            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
-            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
-                "results": [
-                    {
-                        "id": "_fl1_1",
-                        "title": "Deep Forum",
-                        "contentHandler": {"id": "resource/x-bb-forumlink"},
-                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}",
-                    }
-                ]
-            },
-            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages": {
-                "results": [
-                    {
-                        "id": "_1_1",
-                        "subject": "Msg 1",
-                        "body": {"rawText": "<p>Msg 1</p>"},
-                        "messageStatus": {"numberOfChildren": 1},
-                    }
-                ]
-            },
+        replies = {
+            f"_f1_1/messages/_{i}_1/replies": [
+                _message(f"_{i + 1}_1", f"Msg {i + 1}", f"Msg {i + 1}", children=1 if i + 1 < chain_len else 0)
+            ]
+            for i in range(1, chain_len)
         }
-        for i in range(1, chain_len):
-            responses[
-                f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/_{i}_1/replies"
-            ] = {
-                "results": [
-                    {
-                        "id": f"_{i + 1}_1",
-                        "subject": f"Msg {i + 1}",
-                        "body": {"rawText": f"<p>Msg {i + 1}</p>"},
-                        "messageStatus": {"numberOfChildren": 1 if i + 1 < chain_len else 0},
-                    }
-                ]
-            }
+        responses = _discussion_responses(
+            course_id, [("_f1_1", "Deep Forum")],
+            messages={"_f1_1": [_message("_1_1", "Msg 1", "Msg 1", children=1)]},
+            replies=replies,
+        )
 
         browser = _FakeBrowser(responses, course_id=course_id)
         crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
@@ -705,45 +655,13 @@ class RestCrawlerTests(unittest.TestCase):
 
     def test_discussion_visited_ids_are_scoped_per_forum(self) -> None:
         course_id = "_1_1"
-        responses = {
-            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
-            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
-                "results": [
-                    {
-                        "id": "_fl1_1",
-                        "title": "Forum One",
-                        "contentHandler": {"id": "resource/x-bb-forumlink"},
-                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/_f1_1",
-                    },
-                    {
-                        "id": "_fl2_1",
-                        "title": "Forum Two",
-                        "contentHandler": {"id": "resource/x-bb-forumlink"},
-                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/_f2_1",
-                    },
-                ]
+        responses = _discussion_responses(
+            course_id, [("_f1_1", "Forum One"), ("_f2_1", "Forum Two")],
+            messages={
+                "_f1_1": [_message("_10_1", "Same ID in Forum 1", "One")],
+                "_f2_1": [_message("_10_1", "Same ID in Forum 2", "Two")],
             },
-            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/_f1_1/messages": {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Same ID in Forum 1",
-                        "body": {"rawText": "<p>One</p>"},
-                        "messageStatus": {"numberOfChildren": 0},
-                    }
-                ]
-            },
-            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/_f2_1/messages": {
-                "results": [
-                    {
-                        "id": "_10_1",
-                        "subject": "Same ID in Forum 2",
-                        "body": {"rawText": "<p>Two</p>"},
-                        "messageStatus": {"numberOfChildren": 0},
-                    }
-                ]
-            },
-        }
+        )
         browser = _FakeBrowser(responses, course_id=course_id)
         crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
         pages = crawler.crawl()
@@ -751,10 +669,7 @@ class RestCrawlerTests(unittest.TestCase):
         messages = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual(
             [m.content_id for m in messages],
-            [
-                "discussion-forum-_f1_1-_10_1",
-                "discussion-forum-_f2_1-_10_1",
-            ],
+            ["discussion-forum-_f1_1-_10_1", "discussion-forum-_f2_1-_10_1"],
         )
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
@@ -1215,10 +1130,9 @@ class RestCrawlerTests(unittest.TestCase):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
-        alt_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AltHandler)
-        alt_port = alt_server.server_address[1]
-        alt_thread = threading.Thread(target=alt_server.serve_forever, daemon=True)
-        alt_thread.start()
+        alt_server = start_local_http_server(_AltHandler)
+        self.addCleanup(alt_server.stop)
+        alt_port = alt_server.port
 
         login_redirect_mode = {"enabled": False}
 
@@ -1252,12 +1166,8 @@ class RestCrawlerTests(unittest.TestCase):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
-        origin_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
-        origin_port = origin_server.server_address[1]
-        origin_thread = threading.Thread(target=origin_server.serve_forever, daemon=True)
-        origin_thread.start()
-
-        try:
+        with local_http_server(_OriginHandler) as origin_server:
+            origin_port = origin_server.port
             site = SiteConfig(origin=f"http://127.0.0.1:{origin_port}")
             fake_browser = MagicMock()
             fake_browser.cookies.return_value = [
@@ -1276,11 +1186,6 @@ class RestCrawlerTests(unittest.TestCase):
             login_redirect_mode["enabled"] = True
             with self.assertRaises(SessionRequired):
                 RestCrawler(fetcher, "_1_1", site_config=site).crawl()
-        finally:
-            origin_server.shutdown()
-            origin_server.server_close()
-            alt_server.shutdown()
-            alt_server.server_close()
 
     def test_pagination_stops_at_max_collection_pages(self) -> None:
         course_id = "_1_1"
@@ -1457,13 +1362,8 @@ class RestCrawlerTests(unittest.TestCase):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-
-        try:
-            site = SiteConfig(origin=f"http://127.0.0.1:{port}")
+        with local_http_server(_ProbeHandler) as server:
+            site = SiteConfig(origin=server.origin)
             fake_browser = MagicMock()
             fake_browser.cookies.return_value = [
                 {"name": "BbRouter", "value": "probe-token", "domain": "127.0.0.1", "path": "/", "httpOnly": True, "secure": False},
@@ -1482,6 +1382,3 @@ class RestCrawlerTests(unittest.TestCase):
                 len([p for p in pages if p.node_type == "announcement"]),
                 rest_crawler._MAX_COLLECTION_PAGES,
             )
-        finally:
-            server.shutdown()
-            server.server_close()

@@ -1,6 +1,7 @@
 """The launcher's PEP 723 metadata is the runtime dependency contract."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import re
@@ -17,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = REPO_ROOT / "scripts/blackboard_cli.py"
 REQUIREMENTS = REPO_ROOT / "requirements-dev.txt"
 BLOCKED_THIRD_PARTY_MODULES = ("httpx", "httpcore", "filelock", "yt_dlp")
+DECLARED_RUNTIME_IMPORTS = frozenset({"filelock", "httpx"})
 
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -28,6 +30,39 @@ from site_fixture import EXAMPLE_SITE
 
 SAMPLE_URL = EXAMPLE_SITE.origin + "/bbcswebdav/xid-123_1"
 SAMPLE_PDF = b"%PDF-1.4\nexample\n%%EOF\n"
+
+
+def core_cli_files() -> list[Path]:
+    """Core CLI modules (``scripts/blackboard_cli.py`` plus ``scripts/blackboard/``), excluding plugins."""
+    files = [REPO_ROOT / "scripts/blackboard_cli.py"]
+    files.extend(
+        path
+        for path in sorted((REPO_ROOT / "scripts/blackboard").rglob("*.py"))
+        if "ytdlp-plugins" not in path.parts
+    )
+    return sorted(files)
+
+
+def undeclared_core_cli_imports() -> list[str]:
+    """Report imports that are neither stdlib, internal ``blackboard``, nor declared runtime dependencies."""
+    allowed = set(sys.stdlib_module_names) | {"blackboard"} | DECLARED_RUNTIME_IMPORTS
+    violations: list[str] = []
+    for path in core_cli_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [(alias.name, alias.name) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [(node.module, node.module)]
+            else:
+                continue
+            violations.extend(
+                f"{rel}:{node.lineno}: undeclared import '{module}' ({import_name})"
+                for module, import_name in names
+                if module.split(".", 1)[0] not in allowed
+            )
+    return violations
 
 
 def script_metadata(text: str) -> dict:
@@ -282,6 +317,30 @@ class OfflineStdlibAndMissingDependencyTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("ModuleNotFoundError", result.stderr)
                 self.assertIn(module_name, result.stderr)
+
+
+class CoreCliImportBoundaryTests(unittest.TestCase):
+    def test_core_cli_files_only_use_stdlib_internal_or_declared_imports(self) -> None:
+        scanned = core_cli_files()
+        rel_paths = {path.relative_to(REPO_ROOT).as_posix() for path in scanned}
+        self.assertIn("scripts/blackboard_cli.py", rel_paths)
+        self.assertIn("scripts/blackboard/cli.py", rel_paths)
+        self.assertIn("scripts/blackboard/bbml.py", rel_paths)
+        self.assertFalse(
+            any("ytdlp-plugins" in path.parts for path in scanned),
+            "ytdlp-plugins/ should be excluded from the core CLI import scan",
+        )
+        self.assertEqual(undeclared_core_cli_imports(), [])
+
+    def test_declared_runtime_imports_are_backed_by_pep723_metadata(self) -> None:
+        metadata = script_metadata(LAUNCHER.read_text(encoding="utf-8"))
+        pep723_names = {
+            re.split(r"[<>=!~\[\s]", dependency, maxsplit=1)[0].lower().replace("-", "_")
+            for dependency in metadata.get("dependencies", [])
+        }
+        for module_name in DECLARED_RUNTIME_IMPORTS:
+            with self.subTest(module=module_name):
+                self.assertIn(module_name.lower(), pep723_names)
 
 
 if __name__ == "__main__":

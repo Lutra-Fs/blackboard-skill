@@ -14,9 +14,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import cli
+from blackboard import cli_requests
 from blackboard import course_service as service
+from blackboard import providers
 from blackboard.browser_backend import BrowserUnavailable, SessionRequired
-from blackboard.cli_requests import FetchRequest, BrowserOptions
+from blackboard.cli_requests import FetchRequest, BrowserOptions, attach_error_context
 from blackboard.cookie_store import CookieStore
 from blackboard.rest_crawler import RestCrawler
 from blackboard.safe_fetch import FetchError, HttpFetcher
@@ -174,3 +176,53 @@ def test_auth_resource_result_emits_stable_code_and_solution():
     assert payload['data']['snapshot'] == 'snap'
     assert payload['errors'][0]['code'] == 'blackboard.browser_session_required'
     assert shlex.split(payload['errors'][0]['solution'].splitlines()[1])[2] == 'fetch'
+
+
+def test_session_required_solution_defaults_to_none_and_is_assignable():
+    exc = SessionRequired('Sign in required')
+    assert exc.solution is None
+    assert exc.code == 'blackboard.browser_session_required'
+    assert exc.retryable
+    exc.solution = 'Sign in and rerun fetch'
+    assert exc.solution == 'Sign in and rerun fetch'
+
+
+def test_session_required_keyword_arguments_are_preserved():
+    exc = SessionRequired('Expired', retryable=False, solution='Re-authenticate')
+    assert not exc.retryable
+    assert exc.solution == 'Re-authenticate'
+
+
+@pytest.mark.parametrize('error_type', [OSError, KeyboardInterrupt])
+def test_attach_error_context_attaches_solution_and_data(error_type):
+    exc = error_type('boom')
+    payload = {'pending': ['a.pdf']}
+    attach_error_context(exc, solution='Free space and retry', data=payload)
+    assert type(exc) is error_type
+    assert exc.solution == 'Free space and retry'
+    assert exc.data == payload
+
+
+def test_attach_error_context_none_arguments_do_not_overwrite():
+    exc = OSError('permission denied')
+    original_data = {'pending': ['old.pdf']}
+    attach_error_context(exc, solution='Original solution', data=original_data)
+    attach_error_context(exc, solution=None, data=None)
+    assert exc.solution == 'Original solution'
+    assert exc.data == original_data
+    attach_error_context(exc, solution='Updated solution')
+    assert exc.solution == 'Updated solution'
+    assert exc.data == original_data
+
+
+def test_attach_error_context_none_arguments_do_not_create_attributes():
+    exc = KeyboardInterrupt()
+    attach_error_context(exc, solution=None, data=None)
+    assert not hasattr(exc, 'solution')
+    assert not hasattr(exc, 'data')
+
+
+def test_registry_covers_every_kind_exactly_once():
+    # The CLI validates --kind against cli_requests.KINDS; fetch dispatches
+    # through providers.REGISTRY, so the two must cover the same kinds.
+    assert set(providers.REGISTRY) == set(cli_requests.KINDS)

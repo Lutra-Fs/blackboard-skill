@@ -5,11 +5,14 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from blackboard import cli, course_changes, course_service as service, resource_store
 from blackboard.archive_io import ArchiveIntegrityError, SF_DATALESS, is_dataless
@@ -551,164 +554,6 @@ class ICloudDatalessTests(unittest.TestCase):
         remaining = sorted(p.name for p in gens_dir.iterdir() if p.is_dir())
         self.assertEqual(remaining, sorted([second, third]))
         self.assertNotIn(first, remaining)
-
-    def test_cli_import_stays_lazy(self):
-        import subprocess
-        import sys
-
-        probe = (
-            "import sys; sys.path.insert(0, 'scripts'); "
-            "import blackboard.cli; "
-            "heavy = [m for m in ('ssl', 'urllib.request', 'http.cookiejar', "
-            "'httpx', 'httpcore', 'filelock', 'yt_dlp', "
-            "'blackboard.rest_crawler', 'blackboard.safe_fetch', 'blackboard.browser_backend', "
-            "'blackboard.course_lock') "
-            "if m in sys.modules]; "
-            "assert not heavy, f'eagerly loaded: {heavy}'"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-    def test_offline_service_import_needs_no_runtime_dependency(self):
-        """Offline read commands (status, files, validate, change diff) stay standard-library only."""
-        import subprocess
-        import sys
-
-        probe = (
-            "import sys; sys.path.insert(0, 'scripts'); "
-            "import blackboard.cli, blackboard.course_service, blackboard.course_changes; "
-            "heavy = [m for m in ('httpx', 'httpcore', 'filelock', 'yt_dlp', "
-            "'blackboard.safe_fetch', 'blackboard.course_lock') "
-            "if m in sys.modules]; "
-            "assert not heavy, f'eagerly loaded: {heavy}'"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-    def test_http_fetcher_reuses_keep_alive_connection(self):
-        import http.server
-        import threading
-        from blackboard.safe_fetch import HttpFetcher
-
-        accepted = []
-
-        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format, *args):
-                pass
-
-            def do_GET(self):
-                body = json.dumps({"path": self.path}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(body)
-
-        class CountingServer(http.server.ThreadingHTTPServer):
-            def get_request(self):
-                req, addr = super().get_request()
-                accepted.append(addr)
-                return req, addr
-
-        server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        fetcher = HttpFetcher(auth_origin=f"http://127.0.0.1:{port}")
-        try:
-            for i in range(5):
-                data = fetcher.fetch_json(
-                    f"http://127.0.0.1:{port}/item/{i}",
-                    url_policy=lambda u: u.startswith(f"http://127.0.0.1:{port}/"),
-                )
-                self.assertEqual(data["path"], f"/item/{i}")
-            # All 5 sequential requests reused 1 single Keep-Alive TCP connection.
-            self.assertEqual(len(accepted), 1)
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-
-    def test_materialize_batches_checked_snapshot_and_runs_probes_concurrently(self):
-        import threading
-        from blackboard import providers
-        from blackboard.cli_requests import FetchRequest
-
-        urls = [f"{self.site.origin}/bbcswebdav/file_{i}.pdf" for i in range(service._PROBE_WORKERS)]
-        page = Page(
-            content_id="_10_1",
-            title="Week 1",
-            parent_title="Content",
-            parent_id=None,
-            depth=1,
-            breadcrumbs=["Content", "Week 1"],
-            url=f"{self.site.origin}/ultra/courses/_10_1/outline",
-            body_text="Notes",
-            attachments=[Attachment(f"File_{i}.pdf", u) for i, u in enumerate(urls)],
-        )
-        first = self._capture([page])
-        with Store(self.root, create=True) as db:
-            for i, u in enumerate(urls):
-                key = db.asset("attachments", u, {"cdn_path": f"https://cdn.example/f{i}", "checked_snapshot": first["snapshot"]})
-                attempt = db.start(key, first["snapshot"])
-                rel = Path(f"11_Week_01/File_{i}.pdf")
-                stage = self.root / "_blackboard/staging" / attempt / self.root.name / rel
-                stage.parent.mkdir(parents=True, exist_ok=True)
-                stage.write_bytes(b"%PDF-1.4\nok\n%%EOF\n")
-                db.prepare(attempt, [(stage, rel)], result={"cdn_path": f"https://cdn.example/f{i}"})
-                db.publish(attempt)
-
-        second = self._capture([page])
-        barrier = threading.Barrier(service._PROBE_WORKERS, timeout=5)
-        probe_threads: set[int] = set()
-
-        def fake_probe(url, **_kwargs):
-            probe_threads.add(threading.get_ident())
-            idx = urls.index(url)
-            barrier.wait()
-            return {"effective_url": f"https://cdn.example/f{idx}?sig=new"}
-
-        fake_fetcher = SimpleNamespace(probe=fake_probe)
-        fake_session = SimpleNamespace(transport=lambda: (None, fake_fetcher), close=lambda: None)
-        ctx = providers.FetchContext(
-            root=self.root,
-            tree=json.loads((self.root / "_blackboard/course-tree.json").read_text()),
-            pages=[page],
-            site=self.site,
-            request=FetchRequest(kinds=("attachments",)),
-            snapshot=second["snapshot"],
-            session_factory=lambda: fake_session,
-        )
-        work = [("attachments", u, {}, lambda _s: {"status": "downloaded"}) for u in urls]
-        with Store(self.root, create=True) as db:
-            with patch.object(db, "save", wraps=db.save) as save_spy:
-                results, failed, outcome = service._materialize_work(db, ctx, work, [])
-            self.assertFalse(failed)
-            self.assertEqual(outcome, "complete")
-            self.assertEqual(len(results), service._PROBE_WORKERS)
-            self.assertTrue(all(r["status"] == "skipped" for r in results))
-            # All probes met at the barrier concurrently, and state.json was saved once.
-            self.assertEqual(len(probe_threads), service._PROBE_WORKERS)
-            self.assertEqual(save_spy.call_count, 1)
-            for u in urls:
-                key = f"attachments:{__import__('hashlib').sha256(u.encode()).hexdigest()[:24]}"
-                self.assertEqual(db.revision(key)["checked_snapshot"], second["snapshot"])
-
 
 if __name__ == "__main__":
     unittest.main()

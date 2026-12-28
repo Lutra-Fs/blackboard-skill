@@ -22,11 +22,13 @@ if str(SCRIPTS) not in sys.path:
 from blackboard import course_service as svc
 from blackboard import panopto_transcripts as pan
 from blackboard import providers
+from blackboard.browser_backend import SessionRequired
 from blackboard.cli_requests import FetchRequest
 from blackboard.cookie_store import CookieStore
 from blackboard.safe_fetch import FetchError, HttpFetcher
 from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Page
+from http_fixture import start_local_http_server
 from site_fixture import EXAMPLE_SITE
 
 
@@ -384,55 +386,69 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        return server, port, state
+        running = start_local_http_server(_Handler)
+        self.addCleanup(running.stop)
+        return running.server, running.port, state
+
+    def _batch_setup(
+        self,
+        *,
+        auth_mode: str = "valid",
+        link_ids: list[str] | None = None,
+        cookie_value: str = "warm-panopto",
+        cookie_jar: dict | None = None,
+        include_lti_tool: bool = False,
+        cache_discovery: bool = False,
+    ) -> SimpleNamespace:
+        """Start the local Panopto server and build the site, browser, cookies, fetcher and session."""
+        server, port, state = self._start_panopto_server(auth_mode=auth_mode)
+        site = SiteConfig(
+            origin="https://learn.example.edu",
+            panopto_origin=f"http://127.0.0.1:{port}",
+        )
+        if link_ids is None:
+            link_ids = [f"rec-{i:02d}" for i in range(1, 13)]
+        links = [f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id={recording}" for recording in link_ids]
+        self._capture_course(
+            site, links, include_lti_tool=include_lti_tool, cache_discovery=cache_discovery
+        )
+        browser = MagicMock()
+        if cookie_jar is not None:
+            browser.cookies.side_effect = lambda urls: list(cookie_jar["items"])
+        else:
+            browser.cookies.return_value = [
+                {"name": ".ASPXAUTH", "value": cookie_value, "domain": "127.0.0.1", "path": "/", "secure": False},
+            ]
+        cookies = CookieStore(browser, domains=site.cookie_origins())
+        fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+        session = SimpleNamespace(
+            transport=lambda: (browser, fetcher),
+            refresh_credentials=cookies.refresh,
+        )
+        return SimpleNamespace(
+            server=server, state=state, site=site, browser=browser,
+            cookies=cookies, fetcher=fetcher, session=session,
+        )
 
     def test_warm_cookies_12_recordings_zero_browser_calls_and_zero_sleep(self) -> None:
         """Regression test: 12 recordings with warm cookies make 0 browser/sleep calls."""
-        server, port, state = self._start_panopto_server(auth_mode="valid")
+        batch = self._batch_setup()
+        batch.browser.open.side_effect = AssertionError("browser.open must not be called on warm cookies")
+        batch.browser.eval_json.side_effect = AssertionError("browser.eval_json must not be called")
         try:
-            site = SiteConfig(
-                origin="https://learn.example.edu",
-                panopto_origin=f"http://127.0.0.1:{port}",
-            )
-            links = [
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
-                for i in range(1, 13)
-            ]
-            self._capture_course(site, links)
-
-            browser = MagicMock()
-            browser.open.side_effect = AssertionError("browser.open must not be called on warm cookies")
-            browser.eval_json.side_effect = AssertionError("browser.eval_json must not be called")
-            browser.cookies.return_value = [
-                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-            ]
-            cookies = CookieStore(browser, domains=site.cookie_origins())
-            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-            session = SimpleNamespace(
-                transport=lambda: (browser, fetcher),
-                refresh_credentials=MagicMock(),
-            )
-            try:
-                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                     patch.object(providers.time, "sleep", side_effect=AssertionError("time.sleep must not be called")):
-                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-            finally:
-                fetcher.close()
-
-            self.assertTrue(result["complete"], result)
-            self.assertEqual(len(result["results"]), 12)
-            self.assertTrue(all(r["status"] == "downloaded" for r in result["results"]))
-            # 12 metadata POSTs + 24 caption POSTs = 36 HTTP POSTs over Keep-Alive.
-            self.assertEqual(state["requests"], 36)
-            browser.open.assert_not_called()
-            browser.eval_json.assert_not_called()
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                 patch.object(providers.time, "sleep", side_effect=AssertionError("time.sleep must not be called")):
+                result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
-            server.shutdown()
-            server.server_close()
+            batch.fetcher.close()
+
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(len(result["results"]), 12)
+        self.assertTrue(all(r["status"] == "downloaded" for r in result["results"]))
+        # 12 metadata POSTs + 24 caption POSTs = 36 HTTP POSTs over Keep-Alive.
+        self.assertEqual(batch.state["requests"], 36)
+        batch.browser.open.assert_not_called()
+        batch.browser.eval_json.assert_not_called()
 
     def test_expand_refreshes_credentials_after_live_discovery(self) -> None:
         site = EXAMPLE_SITE
@@ -468,245 +484,144 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         self.assertEqual(events, ["discover", "refresh"])
 
     def test_missing_cookies_bootstraps_once_across_12_recordings(self) -> None:
-        server, port, state = self._start_panopto_server(auth_mode="401")
-        try:
-            site = SiteConfig(
-                origin="https://learn.example.edu",
-                panopto_origin=f"http://127.0.0.1:{port}",
-            )
-            links = [
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
-                for i in range(1, 13)
+        cookie_jar = {"items": []}  # No Panopto cookies initially.
+        batch = self._batch_setup(auth_mode="401", cookie_jar=cookie_jar, cache_discovery=True)
+
+        def fake_open(url: str):
+            cookie_jar["items"] = [
+                {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
             ]
-            self._capture_course(site, links, cache_discovery=True)
 
-            cookie_jar = {"items": []}  # No Panopto cookies initially.
-            browser = MagicMock()
-            browser.cookies.side_effect = lambda urls: list(cookie_jar["items"])
+        batch.browser.open.side_effect = fake_open
+        refresh_calls = 0
 
-            def fake_open(url: str):
-                cookie_jar["items"] = [
-                    {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-                ]
+        def refresh():
+            nonlocal refresh_calls
+            refresh_calls += 1
+            batch.cookies.refresh()
 
-            browser.open.side_effect = fake_open
-            cookies = CookieStore(browser, domains=site.cookie_origins())
-            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-            refresh_calls = 0
-
-            def refresh():
-                nonlocal refresh_calls
-                refresh_calls += 1
-                cookies.refresh()
-
-            session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh)
-            try:
-                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                     patch.object(providers.time, "sleep") as sleep_mock:
-                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-            finally:
-                fetcher.close()
-
-            self.assertTrue(result["complete"], result)
-            self.assertEqual(len(result["results"]), 12)
-            self.assertEqual(browser.open.call_count, 1)
-            self.assertEqual(refresh_calls, 1)
-            # The navigation minted the cookies: the first read ends the bootstrap.
-            self.assertEqual(sleep_mock.call_count, 0)
-            self.assertEqual(state["requests"], 36)
+        batch.session.refresh_credentials = refresh
+        try:
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                 patch.object(providers.time, "sleep") as sleep_mock:
+                result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
-            server.shutdown()
-            server.server_close()
+            batch.fetcher.close()
+
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(len(result["results"]), 12)
+        self.assertEqual(batch.browser.open.call_count, 1)
+        self.assertEqual(refresh_calls, 1)
+        # The navigation minted the cookies: the first read ends the bootstrap.
+        self.assertEqual(sleep_mock.call_count, 0)
+        self.assertEqual(batch.state["requests"], 36)
 
     def test_expired_cookies_bootstrap_once_for_all_auth_failure_modes(self) -> None:
         for mode in ("401", "redirect", "html-login", "error-code"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 self.root = Path(tmp)
-                server, port, state = self._start_panopto_server(auth_mode=mode)
-                try:
-                    site = SiteConfig(
-                        origin="https://learn.example.edu",
-                        panopto_origin=f"http://127.0.0.1:{port}",
-                    )
-                    links = [
-                        f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
-                        for i in range(1, 13)
+                # Start with stale/expired Panopto cookies.
+                cookie_jar = {
+                    "items": [
+                        {"name": ".ASPXAUTH", "value": "stale-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
                     ]
-                    self._capture_course(site, links, include_lti_tool=True, cache_discovery=True)
+                }
+                batch = self._batch_setup(
+                    auth_mode=mode, cookie_jar=cookie_jar, include_lti_tool=True, cache_discovery=True
+                )
 
-                    # Start with stale/expired Panopto cookies.
-                    cookie_jar = {
-                        "items": [
-                            {"name": ".ASPXAUTH", "value": "stale-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-                        ]
-                    }
-                    browser = MagicMock()
-                    browser.cookies.side_effect = lambda urls: list(cookie_jar["items"])
+                def fake_open(url: str):
+                    cookie_jar["items"] = [
+                        {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
+                    ]
 
-                    def fake_open(url: str):
-                        cookie_jar["items"] = [
-                            {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-                        ]
-
-                    browser.open.side_effect = fake_open
-                    cookies = CookieStore(browser, domains=site.cookie_origins())
-                    fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-                    refresh_mock = MagicMock(side_effect=cookies.refresh)
-                    session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh_mock)
-                    try:
-                        with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                             patch.object(providers.time, "sleep"):
-                            result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-                    finally:
-                        fetcher.close()
-
-                    self.assertTrue(result["complete"], result)
-                    self.assertEqual(len(result["results"]), 12)
-                    self.assertEqual(browser.open.call_count, 1)
-                    self.assertEqual(refresh_mock.call_count, 1)
+                batch.browser.open.side_effect = fake_open
+                refresh_mock = MagicMock(side_effect=batch.cookies.refresh)
+                batch.session.refresh_credentials = refresh_mock
+                try:
+                    with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                         patch.object(providers.time, "sleep"):
+                        result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
                 finally:
-                    server.shutdown()
-                    server.server_close()
+                    batch.fetcher.close()
+
+                self.assertTrue(result["complete"], result)
+                self.assertEqual(len(result["results"]), 12)
+                self.assertEqual(batch.browser.open.call_count, 1)
+                self.assertEqual(refresh_mock.call_count, 1)
 
     def test_unrecoverable_session_expiry_raises_session_required_and_halts_batch(self) -> None:
-        server, port, state = self._start_panopto_server(auth_mode="401")
+        batch = self._batch_setup(
+            auth_mode="401",
+            link_ids=[f"rec-{i:02d}" for i in range(1, 5)],
+            cookie_value="still-expired",
+        )
         try:
-            site = SiteConfig(
-                origin="https://learn.example.edu",
-                panopto_origin=f"http://127.0.0.1:{port}",
-            )
-            links = [
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-{i:02d}"
-                for i in range(1, 5)
-            ]
-            self._capture_course(site, links)
-
-            browser = MagicMock()
-            # Bootstrap never mints a valid cookie.
-            browser.cookies.return_value = [
-                {"name": ".ASPXAUTH", "value": "still-expired", "domain": "127.0.0.1", "path": "/", "secure": False},
-            ]
-            cookies = CookieStore(browser, domains=site.cookie_origins())
-            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-            session = SimpleNamespace(
-                transport=lambda: (browser, fetcher),
-                refresh_credentials=cookies.refresh,
-            )
-            try:
-                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                     virtual_clock() as (sleep_mock, clock):
-                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-            finally:
-                fetcher.close()
-
-            self.assertFalse(result["complete"])
-            self.assertEqual(result["outcome"], "needs-action")
-            self.assertEqual(len(result["results"]), 1)
-            self.assertTrue(result["results"][0]["needs_action"])
-            self.assertEqual(browser.open.call_count, 1)
-            # Bootstrap polled the unchanged cookies for at most 2 s, then handed the failure back.
-            self.assertEqual(clock[0], 2.0)
-            self.assertEqual(sleep_mock.call_count, 8)
-            # Only 2 HTTP requests (initial attempt + post-bootstrap retry) for rec-01; none for rec-02..04.
-            self.assertEqual(state["requests"], 2)
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                 virtual_clock() as (sleep_mock, clock):
+                result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
-            server.shutdown()
-            server.server_close()
+            batch.fetcher.close()
+
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["outcome"], "needs-action")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertTrue(result["results"][0]["needs_action"])
+        self.assertEqual(batch.browser.open.call_count, 1)
+        # Bootstrap polled the unchanged cookies for at most 2 s, then handed the failure back.
+        self.assertEqual(clock[0], 2.0)
+        self.assertEqual(sleep_mock.call_count, 8)
+        # Only 2 HTTP requests (initial attempt + post-bootstrap retry) for rec-01; none for rec-02..04.
+        self.assertEqual(batch.state["requests"], 2)
 
     def test_recording_level_delivery_error_reports_reason_without_needs_action(self) -> None:
-        server, port, _ = self._start_panopto_server(auth_mode="valid")
+        batch = self._batch_setup(
+            link_ids=["missing-rec", "good-rec"],
+        )
         try:
-            site = SiteConfig(
-                origin="https://learn.example.edu",
-                panopto_origin=f"http://127.0.0.1:{port}",
-            )
-            links = [
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=missing-rec",
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=good-rec",
-            ]
-            self._capture_course(site, links)
-
-            browser = MagicMock()
-            browser.cookies.return_value = [
-                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-            ]
-            cookies = CookieStore(browser, domains=site.cookie_origins())
-            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-            session = SimpleNamespace(
-                transport=lambda: (browser, fetcher),
-                refresh_credentials=cookies.refresh,
-            )
-            try:
-                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                     patch.object(providers.time, "sleep"):
-                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-            finally:
-                fetcher.close()
-
-            self.assertFalse(result["complete"])
-            self.assertEqual(result["outcome"], "partial")
-            self.assertEqual(len(result["results"]), 2)
-            self.assertEqual(result["results"][0]["status"], "failed")
-            self.assertFalse(result["results"][0].get("needs_action", False))
-            self.assertEqual(result["results"][0]["result"]["reason"], "Delivery not found")
-            self.assertEqual(result["results"][1]["status"], "downloaded")
-            browser.open.assert_not_called()
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                 patch.object(providers.time, "sleep"):
+                result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
-            server.shutdown()
-            server.server_close()
+            batch.fetcher.close()
+
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["outcome"], "partial")
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual(result["results"][0]["status"], "failed")
+        self.assertFalse(result["results"][0].get("needs_action", False))
+        self.assertEqual(result["results"][0]["result"]["reason"], "Delivery not found")
+        self.assertEqual(result["results"][1]["status"], "downloaded")
+        batch.browser.open.assert_not_called()
 
     def test_permission_denied_403_and_messages_do_not_halt_batch(self) -> None:
-        server, port, _ = self._start_panopto_server(auth_mode="valid")
+        batch = self._batch_setup(
+            link_ids=["http-403-rec", "forbidden-msg-rec", "access-denied-rec", "no-access-rec", "good-rec"],
+            cache_discovery=True,
+        )
         try:
-            site = SiteConfig(
-                origin="https://learn.example.edu",
-                panopto_origin=f"http://127.0.0.1:{port}",
-            )
-            links = [
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=http-403-rec",
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=forbidden-msg-rec",
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=access-denied-rec",
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=no-access-rec",
-                f"{site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=good-rec",
-            ]
-            self._capture_course(site, links, cache_discovery=True)
-
-            browser = MagicMock()
-            browser.cookies.return_value = [
-                {"name": ".ASPXAUTH", "value": "warm-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
-            ]
-            cookies = CookieStore(browser, domains=site.cookie_origins())
-            fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-            session = SimpleNamespace(
-                transport=lambda: (browser, fetcher),
-                refresh_credentials=cookies.refresh,
-            )
-            try:
-                with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                     patch.object(providers.time, "sleep"):
-                    result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
-            finally:
-                fetcher.close()
-
-            self.assertFalse(result["complete"])
-            self.assertEqual(result["outcome"], "partial")
-            self.assertEqual(len(result["results"]), 5)
-            expected_reasons = (
-                "Forbidden",
-                "Forbidden: viewer permission required",
-                "Access denied for this recording",
-                "You do not have access to this video",
-            )
-            for idx, expected_reason in enumerate(expected_reasons):
-                row = result["results"][idx]
-                self.assertEqual(row["status"], "failed", row)
-                self.assertFalse(row.get("needs_action", False), row)
-                self.assertIn(expected_reason, row["result"]["reason"])
-            self.assertEqual(result["results"][4]["status"], "downloaded")
-            browser.open.assert_not_called()
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
+                 patch.object(providers.time, "sleep"):
+                result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
-            server.shutdown()
-            server.server_close()
+            batch.fetcher.close()
+
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["outcome"], "partial")
+        self.assertEqual(len(result["results"]), 5)
+        expected_reasons = (
+            "Forbidden",
+            "Forbidden: viewer permission required",
+            "Access denied for this recording",
+            "You do not have access to this video",
+        )
+        for idx, expected_reason in enumerate(expected_reasons):
+            row = result["results"][idx]
+            self.assertEqual(row["status"], "failed", row)
+            self.assertFalse(row.get("needs_action", False), row)
+            self.assertIn(expected_reason, row["result"]["reason"])
+        self.assertEqual(result["results"][4]["status"], "downloaded")
+        batch.browser.open.assert_not_called()
 
     def test_auth_error_classification_distinguishes_401_from_403_and_permission_denials(self) -> None:
         self.assertTrue(pan._is_auth_fetch_error(FetchError("Unauthorized", http_status=401)))
@@ -970,6 +885,100 @@ class PanoptoCaptionTimestampSafetyTests(unittest.TestCase):
             for row in persisted:
                 self.assertTrue(math.isfinite(row["Time"]))
                 self.assertTrue(math.isfinite(row["CaptionDuration"]))
+
+
+class PanoptoProviderBuildTests(unittest.TestCase):
+    def _make_context(self, root: Path) -> providers.FetchContext:
+        return providers.FetchContext(
+            root=root,
+            tree={},
+            pages=[],
+            site=EXAMPLE_SITE,
+            request=FetchRequest(),
+            snapshot="snap-1",
+            session_factory=lambda: self.fail("session_factory should not be called"),
+        )
+
+    def test_build_exposes_panopto_link_and_uses_prefetched_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage"
+            link = pan.PanoptoLink(
+                url="https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=abc-123",
+                course_root=root,
+            )
+            key = "panopto:https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=abc-123"
+            ctx = self._make_context(root)
+            ctx.panopto_prefetched[key] = ("ok", {"Delivery": {"SessionName": "Lecture 1"}})
+
+            provider = providers.PanoptoProvider()
+            callback = provider.build(ctx, {"asset_id": key, "source": link})
+
+            self.assertTrue(callable(callback))
+            self.assertEqual(getattr(callback, "_panopto_link", None), link)
+
+            with (
+                patch.object(provider, "fetch_with_bootstrap", side_effect=AssertionError("should use prefetch")),
+                patch.object(pan, "save_transcripts", return_value={"status": "downloaded"}) as save_mock,
+            ):
+                result = callback(stage)
+
+            self.assertEqual(result, {"status": "downloaded"})
+            self.assertNotIn(key, ctx.panopto_prefetched)
+            saved_link, saved_data = save_mock.call_args.args
+            self.assertEqual(saved_link.course_root, stage)
+            self.assertEqual(saved_link.url, link.url)
+            self.assertEqual(saved_data, {"Delivery": {"SessionName": "Lecture 1"}})
+            self.assertEqual(save_mock.call_args.kwargs, {"site_config": EXAMPLE_SITE})
+
+    def test_build_reraises_prefetched_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link = pan.PanoptoLink(
+                url="https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=err-1",
+                course_root=root,
+            )
+            key = "panopto:err-1"
+            ctx = self._make_context(root)
+            prefetched_err = SessionRequired("Panopto session expired")
+            ctx.panopto_prefetched[key] = ("err", prefetched_err)
+
+            provider = providers.PanoptoProvider()
+            callback = provider.build(ctx, {"asset_id": key, "source": link})
+
+            with (
+                patch.object(pan, "save_transcripts", side_effect=AssertionError("should not save on error")),
+                self.assertRaises(SessionRequired) as raised,
+            ):
+                callback(root / "stage")
+
+            self.assertIs(raised.exception, prefetched_err)
+
+    def test_build_falls_back_to_fetch_with_bootstrap_when_not_prefetched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage"
+            link = pan.PanoptoLink(
+                url="https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=miss-1",
+                course_root=root,
+            )
+            key = "panopto:miss-1"
+            ctx = self._make_context(root)
+
+            provider = providers.PanoptoProvider()
+            callback = provider.build(ctx, {"asset_id": key, "source": link})
+
+            with (
+                patch.object(provider, "fetch_with_bootstrap", return_value={"Delivery": {"ok": True}}) as fetch_mock,
+                patch.object(pan, "save_transcripts", return_value={"status": "downloaded"}) as save_mock,
+            ):
+                result = callback(stage)
+
+            self.assertEqual(result, {"status": "downloaded"})
+            fetch_mock.assert_called_once_with(ctx, link)
+            saved_link, saved_data = save_mock.call_args.args
+            self.assertEqual(saved_link.course_root, stage)
+            self.assertEqual(saved_data, {"Delivery": {"ok": True}})
 
 
 if __name__ == "__main__":

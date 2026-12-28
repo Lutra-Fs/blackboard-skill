@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +25,13 @@ from blackboard.safe_fetch import (
     HttpFetcher,
     filename_from_content_disposition,
 )
-from http_fixture import RawBody, ScriptedTransport, mock_response
+from http_fixture import (
+    RawBody,
+    ScriptedTransport,
+    local_http_server,
+    mock_response,
+    start_local_http_server,
+)
 
 
 def _idle_keep_alive_connections(fetcher: HttpFetcher) -> int:
@@ -48,6 +55,18 @@ def _deeply_nested_json_bytes() -> bytes:
             return payload
         depth *= 2
     raise AssertionError("json.loads did not raise RecursionError within depth bound")
+
+
+POST_ENDPOINT = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+POST_PAYLOAD = "deliveryId=rec-1&isEmbed=true&responseType=json"
+
+
+def _json_call(fetcher: HttpFetcher, method: str, url: str, payload: str = POST_PAYLOAD, **kwargs):
+    """Call either JSON API so GET/POST variants share one table."""
+    if method == "post":
+        kwargs.setdefault("url_policy", lambda u: True)
+        return fetcher.post_form_json(url, payload, **kwargs)
+    return fetcher.fetch_json(url, **kwargs)
 
 
 class DownloadCookieAndHeaderTests(unittest.TestCase):
@@ -265,7 +284,6 @@ class EncodedDownloadTests(unittest.TestCase):
     def test_download_stream_errors_over_loopback_fail_cleanly_in_store_acquisition(self) -> None:
         import http.server
         import json
-        import threading
         from blackboard.resource_store import Store
 
         class _MalformedHandler(http.server.BaseHTTPRequestHandler):
@@ -305,13 +323,10 @@ class EncodedDownloadTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MalformedHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        origin = f"http://127.0.0.1:{port}"
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
+        with local_http_server(_MalformedHandler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
             with tempfile.TemporaryDirectory() as tmp:
                 course_root = Path(tmp) / "course"
                 course_root.mkdir()
@@ -345,15 +360,9 @@ class EncodedDownloadTests(unittest.TestCase):
                     url_policy=lambda u: u.startswith(origin),
                 )
             )
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-
     def test_gzip_download_streams_in_bounded_chunks_without_memory_spike(self) -> None:
         """A highly compressible 64 MiB gzip payload must stream with peak memory well below 16 MiB."""
         import http.server
-        import threading
         import tracemalloc
 
         raw_size = 64 * 1024 * 1024
@@ -373,13 +382,11 @@ class EncodedDownloadTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        origin = f"http://127.0.0.1:{server.server_address[1]}"
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        fetcher = HttpFetcher(auth_origin=origin)
-        was_tracing = tracemalloc.is_tracing()
-        try:
+        with local_http_server(_Handler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
+            was_tracing = tracemalloc.is_tracing()
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / "doc.bin"
                 if not was_tracing:
@@ -389,12 +396,8 @@ class EncodedDownloadTests(unittest.TestCase):
                 _, peak_mem = tracemalloc.get_traced_memory()
                 self.assertEqual(dest.stat().st_size, raw_size)
                 self.assertLess(peak_mem, 16 * 1024 * 1024)
-        finally:
             if not was_tracing:
                 tracemalloc.stop()
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
 
     def test_gzip_download_enforces_exact_max_bytes_boundary(self) -> None:
         """Exactly max_bytes succeeds (including across _CHUNK boundaries), while max_bytes + 1 raises FetchError."""
@@ -455,21 +458,25 @@ class FetchJsonTests(unittest.TestCase):
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertIn("non-JSON", str(ctx.exception))
 
-    def test_fetch_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
+    def test_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
+        from blackboard.panopto_transcripts import _is_auth_fetch_error
+
         nested = _deeply_nested_json_bytes()
         cases = [
             ("identity", nested, {"Content-Type": "application/json"}),
             ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
         ]
-        for label, body, headers in cases:
-            with self.subTest(encoding=label):
-                mock = ScriptedTransport(mock_response(200, body=body, headers=headers))
-                fetcher = HttpFetcher(transport=mock.transport)
-                with self.assertRaises(FetchError) as ctx:
-                    fetcher.fetch_json("https://learn.example.edu/api")
-                self.assertEqual(ctx.exception.http_status, 200)
-                self.assertIn("nesting depth", str(ctx.exception))
-                self.assertNotIn("non-JSON response", str(ctx.exception))
+        for method, url in (("get", "https://learn.example.edu/api"), ("post", POST_ENDPOINT)):
+            for label, body, headers in cases:
+                with self.subTest(method=method, encoding=label):
+                    mock = ScriptedTransport(mock_response(200, body=body, headers=headers))
+                    fetcher = HttpFetcher(transport=mock.transport)
+                    with self.assertRaises(FetchError) as ctx:
+                        _json_call(fetcher, method, url)
+                    self.assertEqual(ctx.exception.http_status, 200)
+                    self.assertIn("nesting depth", str(ctx.exception))
+                    self.assertNotIn("non-JSON response", str(ctx.exception))
+                    self.assertFalse(_is_auth_fetch_error(ctx.exception))
 
     def test_fetch_json_raises_on_http_error_with_status(self) -> None:
         mock = ScriptedTransport(mock_response(401))
@@ -492,54 +499,65 @@ class FetchJsonTests(unittest.TestCase):
         self.assertEqual(request.headers.get("Accept"), "application/json")
         self.assertEqual(request.headers.get("Accept-encoding"), "gzip")
 
-    def test_fetch_json_allows_caller_to_override_accept_encoding(self) -> None:
+    def test_json_allows_caller_to_override_accept_encoding(self) -> None:
         for header_name in ("Accept-Encoding", "accept-encoding"):
-            with self.subTest(header_name=header_name):
-                mock = ScriptedTransport(mock_response(200, body=b'{"ok": true}'))
-                fetcher = HttpFetcher(transport=mock.transport)
-                result = fetcher.fetch_json(
-                    "https://learn.example.edu/api",
-                    headers={header_name: "identity"},
-                )
-                self.assertEqual(result, {"ok": True})
-                request = mock.requests[0]
-                self.assertEqual(request.headers.get("Accept-encoding"), "identity")
+            for method in ("get", "post"):
+                with self.subTest(method=method, header_name=header_name):
+                    mock = ScriptedTransport(mock_response(200, body=b'{"ok": true}'))
+                    fetcher = HttpFetcher(transport=mock.transport)
+                    result = _json_call(
+                        fetcher, method, "https://learn.example.edu/api",
+                        headers={header_name: "identity"},
+                    )
+                    self.assertEqual(result, {"ok": True})
+                    request = mock.requests[0]
+                    self.assertEqual(request.headers.get("Accept-encoding"), "identity")
+                    ae_items = [
+                        (key, value)
+                        for key, value in request.headers.multi_items()
+                        if key.lower() == "accept-encoding"
+                    ]
+                    self.assertEqual(len(ae_items), 1)
 
-    def test_fetch_json_decodes_gzip_response(self) -> None:
-        payload = {"results": [{"id": f"_{i}_1", "title": f"Item {i}"} for i in range(50)]}
-        compressed = gzip.compress(b'{"results": [' + b",".join(
-            f'{{"id": "_{i}_1", "title": "Item {i}"}}'.encode() for i in range(50)
-        ) + b"]}")
-        for encoding in ("gzip", "GZIP", " gzip "):
-            with self.subTest(encoding=encoding):
-                mock = ScriptedTransport(mock_response(
-                    200, body=compressed,
-                    headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
-                ))
-                fetcher = HttpFetcher(transport=mock.transport)
-                result = fetcher.fetch_json("https://learn.example.edu/api")
-                self.assertEqual(result, payload)
+    def test_json_decodes_gzip_response(self) -> None:
+        payloads = {
+            "get": {"results": [{"id": f"_{i}_1", "title": f"Item {i}"} for i in range(50)]},
+            "post": {"Delivery": {"SessionName": "Week 1", "Timestamps": [{"Caption": f"Cue {i}"} for i in range(50)]}},
+        }
+        compressed = {method: gzip.compress(json.dumps(payload).encode()) for method, payload in payloads.items()}
+        for method, payload in payloads.items():
+            for encoding in ("gzip", "GZIP", " gzip "):
+                with self.subTest(method=method, encoding=encoding):
+                    mock = ScriptedTransport(mock_response(
+                        200, body=compressed[method],
+                        headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
+                    ))
+                    fetcher = HttpFetcher(transport=mock.transport)
+                    self.assertEqual(_json_call(fetcher, method, "https://example.au.panopto.com/api"), payload)
 
-    def test_fetch_json_decodes_plain_identity_responses(self) -> None:
+    def test_json_decodes_plain_identity_responses(self) -> None:
         for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
-            with self.subTest(headers=headers):
-                mock = ScriptedTransport(mock_response(200, body=b'{"plain": 1}', headers=headers))
-                fetcher = HttpFetcher(transport=mock.transport)
-                self.assertEqual(fetcher.fetch_json("https://learn.example.edu/api"), {"plain": 1})
+            for method in ("get", "post"):
+                with self.subTest(method=method, headers=headers):
+                    mock = ScriptedTransport(mock_response(200, body=b'{"plain": 1}', headers=headers))
+                    fetcher = HttpFetcher(transport=mock.transport)
+                    self.assertEqual(_json_call(fetcher, method, POST_ENDPOINT), {"plain": 1})
 
-    def test_fetch_json_rejects_oversized_gzip_payload(self) -> None:
+    def test_json_rejects_oversized_gzip_payload(self) -> None:
         """A small gzip zip bomb that expands past max_bytes must abort with FetchError."""
         bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
         bomb_gz = gzip.compress(bomb_raw)
         self.assertLess(len(bomb_gz), 512)
-        mock = ScriptedTransport(
-            mock_response(200, body=bomb_gz, headers={"Content-Encoding": "gzip"}),
-        )
-        fetcher = HttpFetcher(max_bytes=512, transport=mock.transport)
-        with self.assertRaises(FetchError) as ctx:
-            fetcher.fetch_json("https://learn.example.edu/api")
-        self.assertEqual(ctx.exception.http_status, 200)
-        self.assertIn("size limit", str(ctx.exception))
+        for method in ("get", "post"):
+            with self.subTest(method=method):
+                mock = ScriptedTransport(
+                    mock_response(200, body=bomb_gz, headers={"Content-Encoding": "gzip"}),
+                )
+                fetcher = HttpFetcher(max_bytes=512, transport=mock.transport)
+                with self.assertRaises(FetchError) as ctx:
+                    _json_call(fetcher, method, POST_ENDPOINT)
+                self.assertEqual(ctx.exception.http_status, 200)
+                self.assertIn("size limit", str(ctx.exception))
 
     def test_fetch_json_gzip_enforces_exact_chunk_boundary(self) -> None:
         """Gzip JSON at exact _CHUNK limit succeeds while _CHUNK + 1 raises FetchError."""
@@ -601,51 +619,59 @@ class FetchJsonTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.http_status, 200)
                 self.assertIn("Unsupported Content-Encoding", str(ctx.exception))
 
-    def test_fetch_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
+    def test_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
         import http.server
         import json
-        import threading
 
-        raw = json.dumps({"results": [{"id": i} for i in range(20)]}).encode("utf-8")
-        gz = gzip.compress(raw)
+        raw = {
+            "get": json.dumps({"results": [{"id": i} for i in range(20)]}).encode("utf-8"),
+            "post": json.dumps({"Delivery": {"Timestamps": [{"Caption": f"Cue {i}"} for i in range(40)]}}).encode("utf-8"),
+        }
+        gz = {method: gzip.compress(body) for method, body in raw.items()}
         seen_headers: list[str] = []
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def do_GET(self) -> None:
+            def _respond(self, body: bytes) -> None:
                 ae = self.headers.get("Accept-Encoding", "")
                 seen_headers.append(ae)
-                body = gz if "gzip" in ae.lower() else raw
+                payload = gz["post" if self.command == "POST" else "get"] if "gzip" in ae.lower() else body
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 if "gzip" in ae.lower():
                     self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                self._respond(raw["get"])
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                self._respond(raw["post"])
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        origin = f"http://127.0.0.1:{port}"
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
-            url = f"{origin}/learn/api/public/v1/courses/_1_1/contents"
-            first = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
-            second = fetcher.fetch_json(url, url_policy=lambda u: u.startswith(origin))
-            self.assertEqual(len(first["results"]), 20)
-            self.assertEqual(first, second)
-            self.assertEqual(seen_headers, ["gzip", "gzip"])
-            self.assertEqual(_idle_keep_alive_connections(fetcher), 1)
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
+        with local_http_server(_Handler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
+            url = f"{origin}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
+            for method in ("get", "post"):
+                with self.subTest(method=method):
+                    first = _json_call(fetcher, method, url, url_policy=lambda u: u.startswith(origin))
+                    second = _json_call(fetcher, method, url, url_policy=lambda u: u.startswith(origin))
+                    self.assertEqual(first, second)
+                    self.assertEqual(_idle_keep_alive_connections(fetcher), 1)
+                    if method == "get":
+                        self.assertEqual(len(first["results"]), 20)
+                    else:
+                        self.assertEqual(len(first["Delivery"]["Timestamps"]), 40)
+            self.assertEqual(seen_headers, ["gzip", "gzip", "gzip", "gzip"])
 
 
 class CrossOriginCookieIsolationTests(unittest.TestCase):
@@ -783,9 +809,9 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
 
     def test_redirects_to_noncanonical_ipv4_literals_are_rejected_before_connect(self) -> None:
         import http.server
-        import threading
 
         sink = _CountingTcpListener()
+        self.addCleanup(sink.close)
         redirect_status = [302]
         redirect_location = [f"https://127.1:{sink.port}/canary.pdf"]
 
@@ -801,12 +827,10 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
-        origin = f"http://127.0.0.1:{server.server_address[1]}"
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
+        with local_http_server(_RedirectHandler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
             shorthand_targets = [
                 f"https://127.1:{sink.port}/canary.pdf",
                 f"https://2130706433:{sink.port}/canary.pdf",
@@ -832,11 +856,6 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
                             self.assertEqual([str(request.url) for request in mock.requests], [f"{origin}/go"])
 
             self.assertEqual(sink.connections, 0)
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-            sink.close()
 
 
 class DnsRebindingTests(unittest.TestCase):
@@ -879,9 +898,9 @@ class DnsRebindingTests(unittest.TestCase):
 
     def test_redirect_hop_to_rebinding_hostname_is_rejected_before_connect(self) -> None:
         import http.server
-        import threading
 
         sink = _CountingTcpListener()
+        self.addCleanup(sink.close)
         redirect_location = [f"https://{self.REBINDING_HOST}:{sink.port}/canary.pdf"]
 
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -896,12 +915,10 @@ class DnsRebindingTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
-        origin = f"http://127.0.0.1:{server.server_address[1]}"
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
+        with local_http_server(_RedirectHandler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
             for answer in self.NON_PUBLIC_ANSWERS:
                 with self.subTest(answer=answer), self._resolves_to(answer):
                     with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FetchError) as ctx:
@@ -917,11 +934,6 @@ class DnsRebindingTests(unittest.TestCase):
                         HttpFetcher(auth_origin=origin, transport=mock.transport).fetch_json(f"{origin}/go")
                     self.assertEqual([str(request.url) for request in mock.requests], [f"{origin}/go"])
             self.assertEqual(sink.connections, 0)
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-            sink.close()
 
     def test_public_answers_allow_the_hop_and_resolve_once_per_hop(self) -> None:
         import ipaddress
@@ -1047,7 +1059,6 @@ class PostFormJsonTests(unittest.TestCase):
 
     def test_post_form_json_strips_cookies_on_cross_origin_redirect_and_reuses_keepalive(self) -> None:
         import http.server
-        import threading
         from blackboard.cookie_store import CookieStore
         from blackboard.site_config import SiteConfig
 
@@ -1068,8 +1079,9 @@ class PostFormJsonTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        target_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
-        target_port = target_server.server_address[1]
+        target_server = start_local_http_server(_TargetHandler)
+        self.addCleanup(target_server.stop)
+        target_port = target_server.port
 
         class _OriginHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1102,13 +1114,8 @@ class PostFormJsonTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(resp)
 
-        origin_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
-        origin_port = origin_server.server_address[1]
-        t1 = threading.Thread(target=origin_server.serve_forever, daemon=True)
-        t2 = threading.Thread(target=target_server.serve_forever, daemon=True)
-        t1.start()
-        t2.start()
-        try:
+        with local_http_server(_OriginHandler) as origin_server:
+            origin_port = origin_server.port
             site = SiteConfig(
                 origin=f"http://127.0.0.1:{origin_port}",
                 panopto_origin=f"http://127.0.0.1:{origin_port}",
@@ -1152,161 +1159,9 @@ class PostFormJsonTests(unittest.TestCase):
                     )
             finally:
                 fetcher.close()
-        finally:
-            origin_server.shutdown()
-            target_server.shutdown()
-            origin_server.server_close()
-            target_server.server_close()
-
-    def test_post_form_json_allows_caller_to_override_accept_encoding(self) -> None:
-        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        for header_name in ("Accept-Encoding", "accept-encoding"):
-            with self.subTest(header_name=header_name):
-                mock = ScriptedTransport(mock_response(200, body=b'{"ok": true}'))
-                fetcher = HttpFetcher(transport=mock.transport)
-                result = fetcher.post_form_json(
-                    endpoint,
-                    "deliveryId=rec-1&isEmbed=true&responseType=json",
-                    url_policy=lambda u: True,
-                    headers={header_name: "identity"},
-                )
-                self.assertEqual(result, {"ok": True})
-                request = mock.requests[0]
-                self.assertEqual(request.headers.get("Accept-encoding"), "identity")
-                ae_items = [
-                    (k, v)
-                    for k, v in request.headers.multi_items()
-                    if k.lower() == "accept-encoding"
-                ]
-                self.assertEqual(len(ae_items), 1)
-
-    def test_post_form_json_decodes_gzip_response(self) -> None:
-        import json
-
-        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        payload = {"Delivery": {"SessionName": "Week 1", "Timestamps": [{"Caption": f"Cue {i}"} for i in range(50)]}}
-        compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
-        for encoding in ("gzip", "GZIP", " gzip "):
-            with self.subTest(encoding=encoding):
-                mock = ScriptedTransport(mock_response(
-                    200, body=compressed,
-                    headers={"Content-Encoding": encoding, "Content-Type": "application/json"},
-                ))
-                fetcher = HttpFetcher(transport=mock.transport)
-                result = fetcher.post_form_json(
-                    endpoint,
-                    "deliveryId=rec-1&isEmbed=true&responseType=json",
-                    url_policy=lambda u: True,
-                )
-                self.assertEqual(result, payload)
-
-    def test_post_form_json_decodes_plain_identity_responses(self) -> None:
-        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        for headers in ({}, {"Content-Encoding": ""}, {"Content-Encoding": "   "}, {"Content-Encoding": "identity"}):
-            with self.subTest(headers=headers):
-                mock = ScriptedTransport(mock_response(200, body=b'{"plain": 1}', headers=headers))
-                fetcher = HttpFetcher(transport=mock.transport)
-                result = fetcher.post_form_json(
-                    endpoint,
-                    "deliveryId=rec-1&isEmbed=true&responseType=json",
-                    url_policy=lambda u: True,
-                )
-                self.assertEqual(result, {"plain": 1})
-
-    def test_post_form_json_rejects_oversized_gzip_payload(self) -> None:
-        """A small gzip zip bomb that expands past max_bytes must abort with FetchError."""
-        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        bomb_raw = b'{"pad": "' + (b"A" * 100_000) + b'"}'
-        bomb_gz = gzip.compress(bomb_raw)
-        self.assertLess(len(bomb_gz), 512)
-        mock = ScriptedTransport(
-            mock_response(200, body=bomb_gz, headers={"Content-Encoding": "gzip"}),
-        )
-        fetcher = HttpFetcher(max_bytes=512, transport=mock.transport)
-        with self.assertRaises(FetchError) as ctx:
-            fetcher.post_form_json(
-                endpoint,
-                "deliveryId=rec-1&isEmbed=true&responseType=json",
-                url_policy=lambda u: True,
-            )
-        self.assertEqual(ctx.exception.http_status, 200)
-        self.assertIn("size limit", str(ctx.exception))
-
-    def test_post_form_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
-        import http.server
-        import json
-        import threading
-
-        raw = json.dumps({"Delivery": {"Timestamps": [{"Caption": f"Cue {i}"} for i in range(40)]}}).encode("utf-8")
-        gz = gzip.compress(raw)
-        seen_headers: list[str] = []
-
-        class _Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                _ = self.rfile.read(length)
-                ae = self.headers.get("Accept-Encoding", "")
-                seen_headers.append(ae)
-                body = gz if "gzip" in ae.lower() else raw
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                if "gzip" in ae.lower():
-                    self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        origin = f"http://127.0.0.1:{port}"
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
-            url = f"{origin}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-            payload = "deliveryId=rec-1&isEmbed=true&responseType=json"
-            first = fetcher.post_form_json(url, payload, url_policy=lambda u: u.startswith(origin))
-            second = fetcher.post_form_json(url, payload, url_policy=lambda u: u.startswith(origin))
-            self.assertEqual(len(first["Delivery"]["Timestamps"]), 40)
-            self.assertEqual(first, second)
-            self.assertEqual(seen_headers, ["gzip", "gzip"])
-            self.assertEqual(_idle_keep_alive_connections(fetcher), 1)
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-
-    def test_post_form_json_raises_fetch_error_on_deeply_nested_json_without_auth_retry(self) -> None:
-        from blackboard.panopto_transcripts import _is_auth_fetch_error
-
-        endpoint = "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx"
-        nested = _deeply_nested_json_bytes()
-        cases = [
-            ("identity", nested, {"Content-Type": "application/json"}),
-            ("gzip", gzip.compress(nested), {"Content-Encoding": "gzip", "Content-Type": "application/json"}),
-        ]
-        for label, body, headers in cases:
-            with self.subTest(encoding=label):
-                mock = ScriptedTransport(mock_response(200, body=body, headers=headers))
-                fetcher = HttpFetcher(transport=mock.transport)
-                with self.assertRaises(FetchError) as ctx:
-                    fetcher.post_form_json(
-                        endpoint,
-                        "deliveryId=test",
-                        url_policy=lambda u: True,
-                    )
-                self.assertEqual(ctx.exception.http_status, 200)
-                self.assertIn("nesting depth", str(ctx.exception))
-                self.assertFalse(_is_auth_fetch_error(ctx.exception))
 
     def test_deeply_nested_json_loopback_and_store_acquisition_isolation(self) -> None:
         import http.server
-        import threading
         from blackboard.resource_store import Store
 
         nested = _deeply_nested_json_bytes()
@@ -1333,13 +1188,10 @@ class PostFormJsonTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NestedHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        origin = f"http://127.0.0.1:{port}"
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
+        with local_http_server(_NestedHandler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
             courses_url = f"{origin}/learn/api/public/v1/courses"
             delivery_url = f"{origin}/Panopto/Pages/Viewer/DeliveryInfo.aspx"
             allow_origin = lambda u: u.startswith(origin)
@@ -1364,12 +1216,6 @@ class PostFormJsonTests(unittest.TestCase):
                     self.assertEqual(acq.outcome["status"], "failed")
                     self.assertIn("nesting depth", acq.outcome["error"])
                     self.assertEqual(db.attempts()[0]["status"], "failed")
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-
-
 class RedirectAndTransportInvariantTests(unittest.TestCase):
     """Hop-by-hop guarantees that httpx's own redirect handling would not give us."""
 
@@ -1590,7 +1436,6 @@ class RedirectAndTransportInvariantTests(unittest.TestCase):
 class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
     def test_probe_drains_206_body_and_reuses_keep_alive_connection(self) -> None:
         import http.server
-        import threading
 
         accepted_peers: list[tuple[str, int]] = []
 
@@ -1609,12 +1454,10 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveProbeHandler)
-        origin = f"http://127.0.0.1:{server.server_address[1]}"
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        fetcher = HttpFetcher(auth_origin=origin)
-        try:
+        with local_http_server(_KeepAliveProbeHandler) as server, closing(
+            HttpFetcher(auth_origin=server.origin)
+        ) as fetcher:
+            origin = server.origin
             r1 = fetcher.probe(f"{origin}/a")
             r2 = fetcher.probe(f"{origin}/b")
             self.assertIsNotNone(r1)
@@ -1625,11 +1468,6 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
             # Both probes reused the exact same client TCP socket (Keep-Alive).
             self.assertEqual(len(accepted_peers), 2)
             self.assertEqual(accepted_peers[0], accepted_peers[1])
-        finally:
-            fetcher.close()
-            server.shutdown()
-            server.server_close()
-
     def test_dns_validation_is_deduplicated_and_cached_per_fetcher(self) -> None:
         import ipaddress
 

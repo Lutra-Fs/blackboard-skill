@@ -30,6 +30,7 @@ from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, i
 from blackboard.content_rules import MAX_EMBEDDED_HTML_BYTES, embedded_html_linked_download
 from blackboard.providers import attachment_download
 from blackboard.safe_fetch import FetchError, HttpFetcher, _allowed_target
+from http_fixture import local_http_server
 
 
 CUSTOM = SiteConfig(
@@ -388,11 +389,8 @@ class SiteGeneralizationTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 return
 
-        server = HTTPServer(("127.0.0.1", 0), _Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with local_http_server(_Handler, server_cls=HTTPServer) as server:
+            port = server.port
             site = SiteConfig(
                 origin="https://bb.example.edu",
                 trusted_hosts=("127.0.0.1",),
@@ -443,10 +441,6 @@ class SiteGeneralizationTests(unittest.TestCase):
                     self.assertEqual(received_requests, [])
                 finally:
                     fetcher.close()
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

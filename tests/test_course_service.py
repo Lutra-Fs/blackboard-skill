@@ -12,6 +12,7 @@ from dataclasses import replace
 from unittest.mock import patch, MagicMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import course_service as svc
+from blackboard.attachment_plan import plan_unique_attachments
 from site_fixture import EXAMPLE_SITE
 from blackboard import providers
 from blackboard.cli_requests import FetchRequest  # noqa: E402
@@ -2543,6 +2544,61 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 self.assertEqual(max_active, 1)
                 self.assertEqual(threads_seen, {main_tid})
 
+    def test_materialize_batches_checked_snapshot_and_runs_probes_concurrently(self):
+        import threading
+        from blackboard import providers
+
+        urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf' for i in range(svc._PROBE_WORKERS)]
+        p = Page(
+            '_10_1', 'Week 1', 'Content', None, 1, ['Content', 'Week 1'],
+            f'{EXAMPLE_SITE.origin}/ultra/courses/_10_1/outline', 'Notes',
+            [Attachment(f'File_{i}.pdf', u) for i, u in enumerate(urls)], [], [], [],
+        )
+        first = self.capture([p])
+        with Store(self.root, create=True) as db:
+            for i, u in enumerate(urls):
+                key = db.asset('attachments', u, {'cdn_path': f'https://cdn.example/f{i}', 'checked_snapshot': first['snapshot']})
+                attempt = db.start(key, first['snapshot'])
+                rel = Path(f'11_Week_01/File_{i}.pdf')
+                stage = self.root / '_blackboard/staging' / attempt / self.root.name / rel
+                stage.parent.mkdir(parents=True, exist_ok=True)
+                stage.write_bytes(PDF)
+                db.prepare(attempt, [(stage, rel)], result={'cdn_path': f'https://cdn.example/f{i}'})
+                db.publish(attempt)
+        second = self.capture([p])
+        barrier = threading.Barrier(svc._PROBE_WORKERS, timeout=5)
+        probe_threads = set()
+
+        def fake_probe(url, **_kwargs):
+            probe_threads.add(threading.get_ident())
+            barrier.wait()
+            return {'effective_url': f'https://cdn.example/f{urls.index(url)}?sig=new'}
+
+        fetcher = SimpleNamespace(probe=fake_probe)
+        session = SimpleNamespace(transport=lambda: (None, fetcher), close=lambda: None)
+        ctx = providers.FetchContext(
+            root=self.root,
+            tree=json.loads((self.root / '_blackboard/course-tree.json').read_text()),
+            pages=[p],
+            site=EXAMPLE_SITE,
+            request=args(kind=['attachments']),
+            snapshot=second['snapshot'],
+            session_factory=lambda: session,
+        )
+        work = [('attachments', u, {}, lambda _s: {'status': 'downloaded'}) for u in urls]
+        with Store(self.root, create=True) as db:
+            with patch.object(db, 'save', wraps=db.save) as save_spy:
+                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+            self.assertFalse(failed)
+            self.assertEqual(outcome, 'complete')
+            self.assertEqual(len(results), svc._PROBE_WORKERS)
+            self.assertTrue(all(r['status'] == 'skipped' for r in results))
+            # All probes met at the barrier concurrently, and state.json was saved once.
+            self.assertEqual(len(probe_threads), svc._PROBE_WORKERS)
+            self.assertEqual(save_spy.call_count, 1)
+            for u in urls:
+                self.assertEqual(db.revision(asset_id('attachments', u))['checked_snapshot'], second['snapshot'])
+
     def test_begin_and_finalize_acquisition_lifecycle(self):
         self.capture()
         with Store(self.root, create=True) as db:
@@ -2564,6 +2620,72 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertIn('boom', outcome2['error'])
             self.assertEqual(db.pending_ids(), [])
             self.assertFalse(rec2.stage.parent.exists())
+
+
+def _plan_page(content_id: str, attachments: list[Attachment]) -> Page:
+    return Page(
+        content_id=content_id,
+        title="Doc",
+        parent_title="Content",
+        parent_id="ultra-outline",
+        depth=1,
+        breadcrumbs=["Content", "Doc"],
+        url=f"https://learn.example.edu/ultra/courses/_1_1/outline/document/{content_id}",
+        body_text="body",
+        attachments=list(attachments),
+    )
+
+
+class AttachmentPlanTests(unittest.TestCase):
+    def test_mixed_page_only_plans_real_attachments(self) -> None:
+        """LTI launch URLs and external links are not downloadable files; real files are unaffected."""
+        real = Attachment(
+            text="real.pdf",
+            href="https://learn.example.edu/bbcswebdav/pid-3/real.pdf",
+            source_kind="rest-file-attachment",
+        )
+        lti = Attachment(
+            text="Panopto",
+            href="https://example.au.panopto.com/Panopto/LTI/LTI.aspx",
+            source_kind="rest-lti-launch",
+        )
+        ext = Attachment(
+            text="TED",
+            href="https://www.ted.com/talks/x",
+            source_kind="rest-external-link",
+        )
+        body_link = Attachment(text="body.pdf", href="https://learn.example.edu/bbcswebdav/pid-4/body.pdf")
+        plans = plan_unique_attachments([_plan_page("_1_1", [real, lti, ext, body_link])], lambda page: "10_Content")
+        self.assertEqual([plan.attachment.href for plan in plans], [real.href, body_link.href])
+
+    def test_week_destination_wins_over_admin_for_same_url(self) -> None:
+        href = "https://learn.example.edu/bbcswebdav/shared/file.pdf"
+        attachment = Attachment(text="file.pdf", href=href)
+        admin = Page(
+            content_id="admin",
+            title="Subject Information",
+            parent_title=None,
+            parent_id=None,
+            depth=0,
+            breadcrumbs=["Subject Information"],
+            url="https://learn.example.edu/admin",
+            body_text="",
+            attachments=[attachment],
+        )
+        week = Page(
+            content_id="week",
+            title="Resources",
+            parent_title="Week 3",
+            parent_id="module",
+            depth=1,
+            breadcrumbs=["Week 3", "Resources"],
+            url="https://learn.example.edu/week",
+            body_text="",
+            attachments=[attachment],
+        )
+        plans = plan_unique_attachments([admin, week], lambda page: page.bucket)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].destination, Path("13_Week_03/file.pdf"))
 
 
 if __name__=='__main__': unittest.main()
