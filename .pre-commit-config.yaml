@@ -1,5 +1,9 @@
-# Repository style hooks for `prek` (or pre-commit). Both hooks use the system
-# Python so they need no extra environment; install with `prek install`.
+# Repository style hooks for `prek` (or pre-commit). The Python hooks use the
+# system interpreter; the ruff and vulture hooks prefer `.venv/bin/<tool>` and
+# fall back to `uvx`, so a clone without a virtualenv still lints.
+# `prek install` installs both the pre-commit and commit-msg stages.
+default_install_hook_types: [pre-commit, commit-msg]
+
 repos:
   - repo: local
     hooks:
@@ -8,7 +12,28 @@ repos:
         entry: python3 .github/scripts/check_docs.py
         language: system
         pass_filenames: false
-        files: '(\.md$|^scripts/blackboard/cli\.py$)'
+        always_run: true
+        stages: [pre-commit]
+      - id: check-imports
+        name: Check imports stay inside the declared dependencies
+        entry: python3 .github/scripts/check_imports.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: ruff
+        name: Lint with ruff (F, E9, B)
+        entry: .github/scripts/run_tool.sh ruff check --isolated --select F,E9,B scripts tests .github/scripts
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: vulture
+        name: Detect dead code with vulture
+        entry: .github/scripts/run_tool.sh vulture scripts/ .github/scripts/vulture_whitelist.py --min-confidence 60
+        language: system
+        pass_filenames: false
+        always_run: true
         stages: [pre-commit]
       - id: conventional-commit
         name: Check commit message follows Conventional Commits

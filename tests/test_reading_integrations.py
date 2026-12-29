@@ -105,7 +105,6 @@ class BooksAndToolsStageTests(unittest.TestCase):
         self.assertIn("route-shell-only", result["reasons"])
 
     def test_export_leganto_excel_and_reading_list_propagate_verified_evidence(self) -> None:
-        from unittest.mock import patch
         from blackboard import resource_store
         from blackboard.content_rules import sha256_file as real_sha256_file
 

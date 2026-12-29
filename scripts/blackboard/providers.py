@@ -420,7 +420,7 @@ class PanoptoProvider(Provider):
         browser, fetcher = session.transport()
         cookie_store = getattr(fetcher, 'cookie_store', None)
         if cookie_store is None:
-            raise ArchiveIntegrityError('Panopto auth bootstrap requires the session cookie store')
+            raise RuntimeError('Panopto auth bootstrap requires the session cookie store')
         tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
         target_url = tools[0]['href'] if tools else link.url
         match_url = pan.delivery_info_url(ctx.site)

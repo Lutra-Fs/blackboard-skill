@@ -59,10 +59,11 @@ def attach_error_context(
     data: dict[str, Any] | None = None,
 ) -> None:
     """Attach optional CLI recovery metadata to an exception before re-raising."""
+    # pyrefly rejects ad-hoc attributes on BaseException, so these stay setattr (B010).
     if solution is not None:
-        setattr(exc, 'solution', solution)
+        setattr(exc, 'solution', solution)  # noqa: B010
     if data is not None:
-        setattr(exc, 'data', data)
+        setattr(exc, 'data', data)  # noqa: B010
 
 
 @dataclass(frozen=True)

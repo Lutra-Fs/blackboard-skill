@@ -1691,7 +1691,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                         return SimpleNamespace(content_disposition=None, effective_url=url)
 
                     fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-                    session = SimpleNamespace(transport=lambda: (None, fetcher))
+                    session = SimpleNamespace(transport=lambda fetcher=fetcher: (None, fetcher))
                     result = svc.fetch(course_root, args(), session, site_config=EXAMPLE_SITE)
                     self.assertEqual(result['outcome'], 'partial')
                     self.assertEqual(len(result['results']), 2)
@@ -2477,7 +2477,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 max_active = 0
                 threads_seen: set[int] = set()
 
-                def make_cb(idx: int):
+                def make_cb(idx: int, *, threads_seen=threads_seen, kind=kind):
                     def cb(stage: Path) -> dict:
                         nonlocal active, max_active
                         active += 1

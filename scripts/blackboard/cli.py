@@ -325,7 +325,7 @@ def main(argv=None):
     # The shared secret-key vocabulary treats a literal 'code' key as an
     # OAuth grant parameter; these codes are short machine taxonomy tokens,
     # not secrets, so they are re-attached after the envelope scrub.
-    for entry, error in zip(payload['errors'], errors):
+    for entry, error in zip(payload['errors'], errors, strict=True):
         entry['code'] = str(error['code'])
     envelope = json.dumps(payload, ensure_ascii=False, indent=2)
     try:

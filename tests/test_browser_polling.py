@@ -169,7 +169,7 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
             with self.subTest(workflow="resolve_panopto_tool_links", scenario=scenario):
                 calls = 0
 
-                def fake_panopto(cmd, *, timeout, input_text=None):
+                def fake_panopto(cmd, *, timeout, input_text=None, scenario=scenario):
                     nonlocal calls
                     calls += 1
                     if scenario == "timeout":
@@ -197,7 +197,7 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
             with self.subTest(workflow="discover_course_menu_panopto_links", scenario=scenario):
                 calls = 0
 
-                def fake_menu(cmd, *, timeout, input_text=None):
+                def fake_menu(cmd, *, timeout, input_text=None, scenario=scenario):
                     nonlocal calls
                     calls += 1
                     if scenario == "timeout":
@@ -232,7 +232,7 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
             with self.subTest(workflow="resolve_leganto_list", scenario=scenario):
                 calls = 0
 
-                def fake_leganto(cmd, *, timeout, input_text=None):
+                def fake_leganto(cmd, *, timeout, input_text=None, scenario=scenario):
                     nonlocal calls
                     calls += 1
                     if scenario == "timeout":
@@ -267,7 +267,7 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
             with self.subTest(workflow="PanoptoProvider.bootstrap_auth", scenario=scenario):
                 calls = 0
 
-                def fake_bootstrap(cmd, *, timeout, input_text=None):
+                def fake_bootstrap(cmd, *, timeout, input_text=None, scenario=scenario):
                     nonlocal calls
                     calls += 1
                     cookie_val = "stale" if scenario == "timeout" else "fresh"
@@ -284,7 +284,10 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
                     {"name": ".ASPXAUTH", "value": "stale", "domain": "example.au.panopto.com", "path": "/", "secure": True},
                 ])
                 fetcher = HttpFetcher(cookie_store=store, auth_origin=EXAMPLE_SITE.origin, site_config=EXAMPLE_SITE)
-                session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=store.refresh)
+                session = SimpleNamespace(
+                    transport=lambda browser=browser, fetcher=fetcher: (browser, fetcher),
+                    refresh_credentials=store.refresh,
+                )
                 ctx = providers.FetchContext(
                     root=self.root,
                     tree={},
@@ -292,7 +295,7 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
                     site=EXAMPLE_SITE,
                     request=FetchRequest(),
                     snapshot="snap-1",
-                    session_factory=lambda: session,
+                    session_factory=lambda session=session: session,
                 )
                 try:
                     with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \

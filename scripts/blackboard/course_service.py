@@ -165,7 +165,7 @@ def verify_snapshot(state, tree, *, verify_page_files: bool = True):
         raise ArchiveIntegrityError('Published course tree is missing or invalid')
     from .archive_checks import verify_node_links
     pages = state.load_tree_pages(tree, verify_page_files=verify_page_files)
-    for node, page in zip(tree['nodes'], pages):
+    for node, page in zip(tree['nodes'], pages, strict=True):
         verify_node_links(node, {'attachments': [a.to_dict() for a in page.attachments]})
         page_files_read = verify_page_files or not isinstance(node.get('links'), dict)
         if page_files_read and node.get('page_text_sha256') and node['page_text_sha256'] != page.text_hash:
@@ -192,7 +192,7 @@ def _resource_catalog(db, planned):
 def _coverage(root, tree, pages, planned, *, db: Store | None = None):
     source_by_id: dict[str, dict[str, str]] = {}
     sources_by_url: dict[str, list[dict[str, str]]] = {}
-    for page, node in zip(pages, tree['nodes']):
+    for page, node in zip(pages, tree['nodes'], strict=True):
         src = {'id': page.content_id, 'title': page.title,
                'path': str(Path(node['page_dir']) / 'page.md')}
         source_by_id[page.content_id] = src
@@ -955,14 +955,14 @@ def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False)
     else:
         _, entries = state.validate_tree_structure(tree)
         any_dataless_page = False
-        for content_id, page_dir, _node in entries:
+        for _content_id, page_dir, _node in entries:
             page_artifacts = (page_dir / 'source.json', page_dir / 'links.json', page_dir / 'page.md')
             if any(is_dataless(p) for p in page_artifacts):
                 any_dataless_page = True
                 cloud_only_pages += 1
         if any_dataless_page:
             pages = verify_snapshot(state, tree, verify_page_files=False)
-            for content_id, page_dir, _node in entries:
+            for _content_id, page_dir, _node in entries:
                 for name in ('source.json', 'links.json', 'page.md'):
                     artifact = page_dir / name
                     if not artifact.is_file():

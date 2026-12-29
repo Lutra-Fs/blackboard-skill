@@ -378,7 +378,7 @@ def select_caption_tracks(requested: list[str], manual: list[str], automatic: li
     """
     tracks: list[dict[str, str]] = []
     for language in requested:
-        def candidates(available: list[str]) -> list[str]:
+        def candidates(available: list[str], language: str = language) -> list[str]:
             return sorted(tag for tag in available
                           if isinstance(tag, str)
                           and re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*", tag)

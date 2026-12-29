@@ -42,7 +42,10 @@ def markdown_files(root: Path) -> list[Path]:
         check=False,
     )
     if proc.returncode == 0:
-        return sorted(root / Path(part) for part in proc.stdout.decode().split("\0") if part)
+        # A tracked file can be deleted (or renamed) in the working tree before
+        # it is staged; skip it rather than crash on read_text() below.
+        tracked = (root / Path(part) for part in proc.stdout.decode().split("\0") if part)
+        return sorted(path for path in tracked if path.is_file())
     return sorted(root.rglob("*.md"))
 
 
@@ -125,7 +128,9 @@ def _local_links(text: str):
             for match in LINK_RE.finditer(sanitized):
                 target = match.group(1).strip()
                 if target.startswith("<"):
-                    target = target[1 : target.find(">")]
+                    end = target.find(">")
+                    if end != -1:
+                        target = target[1:end]
                 target = target.split(None, 1)[0] if target.split(None, 1) else ""
                 parsed = urlsplit(target)
                 if not target or parsed.scheme.lower() in IGNORED_SCHEMES or (parsed.scheme and parsed.netloc):
@@ -144,7 +149,11 @@ def validate_links(root: Path) -> list[str]:
             target = (source.parent / unquote(parsed.path)).resolve() if parsed.path else source.resolve()
             if not target.exists():
                 errors.append(f"broken local link '{raw}' (target not found) at {rel}:{lineno}")
-            elif parsed.fragment and target.is_file():
+            elif parsed.fragment and not target.is_file():
+                # A fragment can only address a heading inside a file; a bare
+                # directory such as ``references/#missing`` hides a typo.
+                errors.append(f"broken heading anchor '{raw}' (target is not a file) at {rel}:{lineno}")
+            elif parsed.fragment:
                 anchors.setdefault(target, heading_anchors(target.read_text(encoding="utf-8")))
                 if unquote(parsed.fragment).lower() not in anchors[target]:
                     errors.append(f"broken heading anchor '{raw}' at {rel}:{lineno}")
@@ -168,11 +177,21 @@ def _cli_argv(tokens: list[str]) -> tuple[str, ...] | None:
 def cli_examples(root: Path) -> list[tuple[Path, int, str, tuple[str, ...]]]:
     """Extract ``(source, line, command, argv)`` for every documented CLI invocation."""
     examples: list[tuple[Path, int, str, tuple[str, ...]]] = []
+
+    def flush(source: Path, line: int, parts: list[str]) -> None:
+        """Join the accumulated continuation lines into one command and record it if it names the CLI."""
+        command = " ".join(part for part in parts if part)
+        if not command:
+            return
+        argv = _cli_argv(shlex.split(command, comments=True))
+        if argv is not None:
+            examples.append((source, line, command, argv))
+
     for source in markdown_files(root):
         for lang, start, lines in walk_markdown(source.read_text(encoding="utf-8")):
             if lang not in SHELL_LANGS:
                 continue
-            command, command_start, parts = "", start, []
+            command_start, parts = start, []
             for offset, raw in enumerate(lines):
                 stripped = raw.rstrip()
                 if not parts and (not stripped.strip() or stripped.lstrip().startswith("#")):
@@ -183,37 +202,34 @@ def cli_examples(root: Path) -> list[tuple[Path, int, str, tuple[str, ...]]]:
                     parts.append(stripped[:-1].strip())
                     continue
                 parts.append(stripped.strip())
-                command = " ".join(part for part in parts if part)
+                flush(source, command_start, parts)
                 parts = []
-                if command:
-                    argv = _cli_argv(shlex.split(command, comments=True))
-                    if argv is not None:
-                        examples.append((source, command_start, command, argv))
-            if parts:
-                command = " ".join(part for part in parts if part)
-                argv = _cli_argv(shlex.split(command, comments=True))
-                if argv is not None:
-                    examples.append((source, command_start, command, argv))
+            flush(source, command_start, parts)
     return examples
 
 
-def validate_cli_examples(root: Path) -> list[tuple[Path, int, str, tuple[str, ...]]]:
+def validate_cli_examples(
+    root: Path,
+) -> tuple[list[tuple[Path, int, str, tuple[str, ...]]], list[str]]:
     """Extract and parse every documented CLI invocation against ``build_parser()``.
 
-    Raises :class:`UsageError` naming the offending document and line.
+    Returns ``(examples, errors)``. Every example is parsed even after one
+    fails, so the report names every bad command in a single run and the caller
+    can still distinguish "no examples" from "examples that do not parse".
     """
     parser = build_parser()
     examples = cli_examples(root)
+    errors: list[str] = []
     for source, line, _command, argv in examples:
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 parser.parse_args(list(argv))
         except UsageError as exc:
-            raise UsageError(f"{source.relative_to(root)}:{line}: {exc}") from exc
+            errors.append(f"{source.relative_to(root)}:{line}: {exc}")
         except SystemExit as exc:
             if exc.code != 0:
-                raise UsageError(f"{source.relative_to(root)}:{line}: CLI exited with code {exc.code}") from exc
-    return examples
+                errors.append(f"{source.relative_to(root)}:{line}: CLI exited with code {exc.code}")
+    return examples, errors
 
 
 def stale_launchers(root: Path) -> list[str]:
@@ -238,11 +254,8 @@ def main() -> int:
         errors.append("no local Markdown links found to validate")
     errors.extend(validate_links(REPO_ROOT))
 
-    examples: list[tuple[Path, int, str, tuple[str, ...]]] = []
-    try:
-        examples = validate_cli_examples(REPO_ROOT)
-    except UsageError as exc:
-        errors.append(str(exc))
+    examples, cli_errors = validate_cli_examples(REPO_ROOT)
+    errors.extend(cli_errors)
     if not examples:
         errors.append("no documented blackboard_cli.py examples found")
     else:

@@ -31,6 +31,14 @@ jobs:
         run: python scripts/blackboard_cli.py --help
       - name: Run static type check
         run: pyrefly check
+      - name: Check imports stay inside the declared dependencies
+        run: python .github/scripts/check_imports.py
+      - name: Run repository guard tests
+        run: python .github/scripts/test_repo_checks.py
+      - name: Lint with ruff
+        run: ruff check --isolated --select F,E9,B scripts tests .github/scripts
+      - name: Detect dead code with vulture
+        run: vulture scripts/ .github/scripts/vulture_whitelist.py --min-confidence 60
       - name: Check docs and CLI examples
         run: python .github/scripts/check_docs.py
       - name: Run offline tests

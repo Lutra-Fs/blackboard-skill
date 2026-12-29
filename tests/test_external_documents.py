@@ -73,7 +73,7 @@ class LinkDiscoveryTests(unittest.TestCase):
         ]
         tree = {'course_id': '_9008_1', 'nodes': [
             {'id': page.content_id, 'normalized_bucket': bucket}
-            for page, bucket in zip(pages, ('12_Week_02', '13_Week_03', '50_Assessments/Assessment 1'))
+            for page, bucket in zip(pages, ('12_Week_02', '13_Week_03', '50_Assessments/Assessment 1'), strict=True)
         ]}
         return course_root, tree, pages
 
@@ -154,7 +154,7 @@ class DownloadValidationTests(unittest.TestCase):
                 course_root = Path(tmpdir)
                 doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
 
-                def fake_download(_self, _url, dest, *, headers=None):
+                def fake_download(_self, _url, dest, *, headers=None, payload=payload):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
                     Path(dest).write_bytes(payload)
 
@@ -198,7 +198,7 @@ class DownloadValidationTests(unittest.TestCase):
                 course_root = Path(tmpdir)
                 doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
 
-                def fake_download(_self, _url, dest, *, headers=None):
+                def fake_download(_self, _url, dest, *, headers=None, payload=payload):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
                     Path(dest).write_bytes(payload)
 

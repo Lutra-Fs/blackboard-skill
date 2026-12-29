@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from . import RUNTIME_DEPENDENCIES_HINT
@@ -33,6 +33,9 @@ from .url_policy import (
 from .browser_backend import SessionRequired
 
 
+FetchErrorCode = Literal["redirect_rejected", "non_json"]
+
+
 class FetchError(RuntimeError):
     """Raised when a bounded HTTP(S) transfer cannot be validated.
 
@@ -48,12 +51,12 @@ class FetchError(RuntimeError):
         *,
         http_status: int | None = None,
         retry_after: float | None = None,
-        code: str | None = None,
+        code: FetchErrorCode | None = None,
     ) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.retry_after = retry_after
-        self.code = code
+        self.code: FetchErrorCode | None = code
 
 
 class RateLimitedError(FetchError):
@@ -366,7 +369,7 @@ class HttpFetcher:
         *,
         timeout: float,
         rejection: str,
-        rejection_code: str | None = None,
+        rejection_code: FetchErrorCode | None = None,
     ) -> httpx.Request:
         """Build one hop for *url*, which the URL policy has already approved."""
         try:

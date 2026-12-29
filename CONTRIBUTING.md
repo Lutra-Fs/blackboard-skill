@@ -74,7 +74,8 @@ Put branch-specific detail in the relevant reference.
 Give each reference a link and the condition that makes it useful.
 Run `python .github/scripts/check_docs.py` to validate local links and CLI examples.
 The checker lives in [.github/scripts/check_docs.py](.github/scripts/check_docs.py); CI runs it on every push and pull request.
-Install the hooks with `prek install` or `pre-commit install` to run both checks before each commit; see [.pre-commit-config.yaml](.pre-commit-config.yaml).
+Install the hooks with `prek install` or `pre-commit install` to run all repository checks before each commit.
+See [.pre-commit-config.yaml](.pre-commit-config.yaml).
 Before submission, verify that each link points to the correct content.
 Test non-`blackboard_cli.py` shell commands manually because the automated check only parses `blackboard_cli.py` examples.
 

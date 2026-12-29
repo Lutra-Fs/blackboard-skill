@@ -44,8 +44,8 @@ Install a browser tool separately.
 
 Without `uv`, use Python 3.11 or later on macOS or Linux and install `requirements-dev.txt` into a virtualenv.
 The CLI declares its runtime dependencies in `scripts/blackboard_cli.py` (PEP 723); `requirements-dev.txt` mirrors them for pip.
-Offline read commands (`status`, `files`, `validate`, `change diff`) need only the standard library.
-Other commands report a missing dependency when the operation needs it.
+`uv run` resolves Python 3.11+ and the declared runtime dependencies automatically.
+A bare `python3` without those packages stops with a hint that points back to `uv run`.
 YouTube and TED captions run `yt-dlp` from that environment, falling back to a `yt-dlp` binary on `PATH`.
 Each site needs its own configuration and verification.
 See [recorded evidence](SOURCES.md) for the limits of previous live checks.
@@ -106,7 +106,7 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 Tests use synthetic responses and temporary archives.
 The suite operates without course access, browser sessions, or credentials.
-Documentation links and CLI examples are checked by `python .github/scripts/check_docs.py`, which CI and the `pre-commit` hooks run.
+CI and the `pre-commit` hook run `python .github/scripts/check_docs.py` to check documentation links and CLI examples.
 Development dependencies include the tools for TED contract tests.
 CI runs the suite on Linux (Python 3.11) alongside secret scanning.
 

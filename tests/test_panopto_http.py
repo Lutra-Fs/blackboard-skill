@@ -19,7 +19,6 @@ if str(SCRIPTS) not in sys.path:
 from blackboard import course_service as svc
 from blackboard import panopto_transcripts as pan
 from blackboard import providers
-from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.browser_backend import SessionRequired
 from blackboard.cli_requests import FetchRequest
 from blackboard.cookie_store import CookieStore
@@ -104,7 +103,7 @@ class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
                     ],
                 }
 
-                def fake_post(endpoint: str, body: str, **kwargs):
+                def fake_post(endpoint: str, body: str, *, delivery=delivery, **kwargs):
                     self.assertEqual(
                         endpoint,
                         "https://example.au.panopto.com/Panopto/Pages/Viewer/DeliveryInfo.aspx",
@@ -155,7 +154,7 @@ class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
                 link = pan.PanoptoLink(url, course_root=root, link_title="Week 2", page_title="Lectures")
                 calls: list[str] = []
 
-                def fake_post(endpoint: str, body: str, **kwargs):
+                def fake_post(endpoint: str, body: str, *, calls=calls, payload=payload, **kwargs):
                     calls.append(body)
                     return payload
 
@@ -504,7 +503,8 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
                     auth_mode=mode, cookie_jar=cookie_jar, include_lti_tool=True, cache_discovery=True
                 )
 
-                def fake_poll(url, cookie_urls, *, match_url, previous_header, timeout_seconds, poll_interval_seconds):
+                def fake_poll(url, cookie_urls, *, match_url, previous_header, timeout_seconds,
+                              poll_interval_seconds, cookie_jar=cookie_jar):
                     # The poll starts from the stale cookie the store already holds.
                     cookie_jar["items"] = [
                         {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
@@ -734,7 +734,7 @@ class PanoptoPollingTests(unittest.TestCase):
 
     def test_bootstrap_without_a_cookie_store_fails_closed_without_a_browser_call(self) -> None:
         """A fetcher without the session store could not carry minted cookies: a wiring error, not a sign-in."""
-        with self.assertRaises(ArchiveIntegrityError) as ctx:
+        with self.assertRaises(RuntimeError) as ctx:
             self._bootstrap([], cookie_store=False)
         self.assertIn("requires the session cookie store", str(ctx.exception))
 
