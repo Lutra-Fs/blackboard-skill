@@ -1,7 +1,6 @@
 """Offline change facts, explicit resource decisions, and reviewed file removal."""
 from __future__ import annotations
 
-import re
 import shlex
 import sys
 from typing import Any, TypedDict
@@ -14,6 +13,7 @@ from .archive_inventory import (
     load_snapshot,
     resolve_site,
     resource_catalog,
+    site_origin_mismatch,
     verify_state_identity,
 )
 from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
@@ -26,9 +26,8 @@ from .resource_store import (
     Store,
     clean,
     file_stat_key,
-    matches_registered_file,
-    validate_file_signature,
 )
+from .site_config import SiteConfig
 
 
 class ChangeStale(ArchiveIntegrityError):
@@ -37,13 +36,15 @@ class ChangeStale(ArchiveIntegrityError):
     def __init__(self, message: str, root: Path) -> None:
         super().__init__(message)
         cli = CLI_PATH
-        command = shlex.join([sys.executable, str(cli), 'change', 'diff', '--root', str(root)])
+        command = shlex.join([sys.executable, str(cli), 'status', '--diff', '--root', str(root)])
         self.solution = f'Run {command}, review current files and resource facts, then rerun with the current snapshot.'
 
 
-def change_diff(root: Path, *, verify_cloud: bool = False) -> dict[str, Any]:
+def change_diff(root: Path, *, verify_cloud: bool = False, site_config: SiteConfig | None = None) -> dict[str, Any]:
     state, pages = load_snapshot(root)
     tree = state.existing_tree
+    if site_config and site_origin_mismatch(tree, site_config):
+        raise ArchiveIntegrityError('Site config does not match the published course tree')
     previous = tree.get('previous_snapshot')
     before = state.load_generation_tree(previous) if previous else None
     with Store(root) as db:
@@ -65,7 +66,7 @@ def change_diff(root: Path, *, verify_cloud: bool = False) -> dict[str, Any]:
                 row['cloud_only'] = False
                 row['current_sha256'] = sha256_file(path)
                 row['locally_modified'] = row['current_sha256'] != row['sha256']
-        planned = providers.plan_catalog(root, state, tree, pages, resolve_site(None, tree))
+        planned = providers.plan_catalog(root, state, tree, pages, resolve_site(site_config, tree))
         inventory = compute_coverage(root, tree, pages, planned, db=db)
     return {'snapshot': snapshot_id(tree),
             'before_snapshot': previous,
@@ -90,33 +91,37 @@ class FileRef(TypedDict):
     sha256: str
 
 
-def _file_ref(
-    root: Path,
-    ref: Any,
-    registered: dict[str, list[dict[str, Any]]],
-    *,
-    removal_saved: bool = False,
-    verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None,
-) -> FileRef:
-    if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):
-        raise UsageError('File references require a course-relative path and sha256')
-    if not isinstance(ref.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', ref['sha256']):
-        raise UsageError('sha256 must be a lowercase 64-digit hexadecimal fingerprint')
-    relative = Path(ref['path'])
-    if relative.is_absolute() or '..' in relative.parts:
-        raise UsageError('File paths must be relative to the course root')
-    path = safe_archive_path(root, relative)
-    if str(relative) not in registered and not (removal_saved and not path.exists()):
-        raise UsageError('File is not registered: ' + str(relative))
-    if not (removal_saved and not path.exists()):
-        stat_key = file_stat_key(path) if verified_hashes is not None and not is_dataless(path) else None
-        if not matches_registered_file(
-            path, ref['sha256'], registered.get(str(relative), []), verified_hashes=verified_hashes
-        ):
-            raise ChangeStale('Reviewed file missing or changed: ' + str(relative), root)
-        if verified_hashes is not None and stat_key is not None and file_stat_key(path) == stat_key:
-            verified_hashes[path.resolve()] = (stat_key, ref['sha256'])
-    return {'path': str(relative), 'sha256': ref['sha256']}
+def _normalize_paths(paths: list[str]) -> list[str]:
+    """Course-relative, unique paths in caller order; the store registers them in this spelling."""
+    if not paths:
+        raise UsageError('At least one course-relative path is required')
+    normalized: list[str] = []
+    for raw in paths:
+        relative = Path(raw)
+        if not raw.strip() or relative == Path('.') or relative.is_absolute() or '..' in relative.parts:
+            raise UsageError('File paths must be relative to the course root: ' + raw)
+        normalized.append(str(relative))
+    duplicates = sorted({rel for rel in normalized if normalized.count(rel) > 1})
+    if duplicates:
+        raise UsageError('File paths must be unique: ' + ', '.join(duplicates))
+    return normalized
+
+
+def _saved_removals(db: Store, snapshot: str) -> dict[str, dict[str, Any]]:
+    """Pending cleanup entries plus completed removals on *snapshot*, keyed by path.
+
+    A crash after unlink keeps the entry pending; a finished run only keeps its history.
+    Either one lets a rerun recognise a file that is already gone instead of rejecting it.
+    """
+    saved: dict[str, dict[str, Any]] = {}
+    for entry in db.cleanup_pending():
+        saved.setdefault(entry['old']['path'], entry)
+    for run in db.runs():
+        if run.get('command') == 'rm' and run.get('snapshot') == snapshot:
+            for row in run.get('changes', {}).get('files', []):
+                if row.get('action') == 'remove_old':
+                    saved.setdefault(row['old']['path'], row)
+    return saved
 
 
 def _registered_files(db: Store) -> dict[str, list[dict[str, Any]]]:
@@ -153,9 +158,9 @@ def decide_resources(
     with Store(root, create=not dry_run) as db:
         verify_state_identity(db, {'origin': site.origin, 'course_id': str(tree['course_id'])})
         if db.pending_ids():
-            raise ArchiveIntegrityError('Unfinished acquisitions exist; run fetch to recover before recording new decisions')
+            raise ArchiveIntegrityError('Unfinished acquisitions exist; run pull --files-only to recover before recording new decisions')
         if db.cleanup_pending():
-            raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original change remove-file command to finish it')
+            raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original rm command to finish it')
         planned = providers.plan_catalog(root, state, tree, pages, site)
         catalog = resource_catalog(db, planned)
         unknown = [key for key in asset_ids if key not in catalog]
@@ -167,7 +172,7 @@ def decide_resources(
                 source = catalog[row['asset_id']]
                 db.set_decision(row['asset_id'], row['decision'], row['reason'], current_snapshot,
                                 kind=source['kind'], url=source['url'])
-            db.run('change decide', {'snapshot': current_snapshot, 'decisions': decisions_out})
+            db.run('decide', {'snapshot': current_snapshot, 'decisions': decisions_out})
         inventory = compute_coverage(root, tree, pages, planned, db=db)
     return {'snapshot': current_snapshot, 'dry_run': dry_run, 'decisions': decisions_out,
             'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded']}
@@ -175,98 +180,114 @@ def decide_resources(
 
 def _remove_recovery_solution(
     root: Path,
-    path: str,
-    sha256: str,
+    paths: list[str],
     reason: str,
-    replaced_by: str | None,
-    replaced_by_sha256: str | None,
     exclude_superseded: bool,
+    force: bool,
 ) -> str:
-    argv = [sys.executable, str(CLI_PATH), 'change', 'remove-file', '--root', str(root),
-            '--path', path, '--sha256', sha256, '--reason', reason]
-    if replaced_by is not None and replaced_by_sha256 is not None:
-        argv.extend(['--replaced-by', replaced_by, '--replaced-by-sha256', replaced_by_sha256])
+    argv = [sys.executable, str(CLI_PATH), 'rm', '--root', str(root), *paths, '--reason', reason]
     if exclude_superseded:
         argv.append('--exclude-superseded')
-    return ('Resolve the reported filesystem problem, then rerun the same change remove-file command '
+    if force:
+        argv.append('--force')
+    return ('Resolve the reported filesystem problem, then rerun the same rm command '
             'to finish file cleanup without downloading resources:\n' + shlex.join(argv))
 
 
-def remove_file(
+def remove_files(
     root: Path,
-    path: str,
-    sha256: str,
+    paths: list[str],
     reason: str,
     *,
-    replaced_by: str | None = None,
-    replaced_by_sha256: str | None = None,
     exclude_superseded: bool = False,
+    force: bool = False,
     snapshot: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Remove one reviewed local file, keeping an optional reviewed replacement."""
+    """Remove reviewed registered local files.
+
+    Every file must still match a registered digest (or size, for iCloud dataless files)
+    unless *force* is set, so a local annotation is never deleted unnoticed. A file that
+    is the last one owned by an active planned resource needs *exclude_superseded*.
+    """
     reason_clean = _reason({'reason': reason})
-    if bool(replaced_by) != bool(replaced_by_sha256):
-        raise UsageError('--replaced-by and --replaced-by-sha256 must be supplied together')
+    normalized = _normalize_paths(paths)
     state, pages = load_snapshot(root)
     tree = state.existing_tree
     current_snapshot = snapshot_id(tree)
     if snapshot is not None and snapshot != current_snapshot:
         raise ChangeStale('Snapshot no longer matches the published archive', root)
     site = resolve_site(None, tree)
-    norm_path = str(Path(path)) if isinstance(path, str) else path
-    norm_replaced = str(Path(replaced_by)) if isinstance(replaced_by, str) else replaced_by
-    reviewed = clean({'old': {'path': norm_path, 'sha256': sha256},
-                      'new': None if replaced_by is None else {'path': norm_replaced, 'sha256': replaced_by_sha256},
-                      'action': 'remove_old', 'reason': reason_clean})
     with Store(root, create=not dry_run) as db:
         verify_state_identity(db, {'origin': site.origin, 'course_id': str(tree['course_id'])})
         if db.pending_ids():
-            raise ArchiveIntegrityError('Unfinished acquisitions exist; run fetch to recover before removing files')
-        pending = db.cleanup_pending()
-        if any(row != reviewed for row in pending):
-            raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original change remove-file command to finish it')
-        saved_removals = list(pending)
-        for run in db.runs():
-            if run.get('command') == 'change remove-file' and run.get('snapshot') == current_snapshot:
-                saved_removals.extend(row for row in run.get('changes', {}).get('files', [])
-                                      if row.get('action') == 'remove_old')
-        removal_saved = reviewed in saved_removals
+            raise ArchiveIntegrityError('Unfinished acquisitions exist; run pull --files-only to recover before removing files')
+        unrelated = sorted(entry['old']['path'] for entry in db.cleanup_pending()
+                           if entry['old']['path'] not in normalized)
+        if unrelated:
+            raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original rm command to finish it')
+        saved = _saved_removals(db, current_snapshot)
         planned = providers.plan_catalog(root, state, tree, pages, site)
         planned_ids = {row['asset_id'] for row in planned}
         catalog = resource_catalog(db, planned)
         registered = _registered_files(db)
         verified_hashes: dict[Path, tuple[FileStatKey, str]] = {}
-        old = _file_ref(root, {'path': path, 'sha256': sha256}, registered,
-                        removal_saved=removal_saved, verified_hashes=verified_hashes)
-        new = None
-        if replaced_by is not None:
-            new = _file_ref(root, {'path': replaced_by, 'sha256': replaced_by_sha256},
-                            registered, verified_hashes=verified_hashes)
-            if old['path'] == new['path']:
-                raise UsageError('Old and replacement files must differ')
-            replacement = safe_archive_path(root, new['path'])
-            if is_dataless(replacement):
-                if not matches_registered_file(
-                    replacement, new['sha256'], registered.get(new['path'], []), require_nonempty=True
-                ):
-                    raise ArchiveIntegrityError('Missing, empty or symlink file')
+        old_refs: list[FileRef] = []
+        forced: list[bool] = []
+        for rel in normalized:
+            path = safe_archive_path(root, rel, label='reviewed file')
+            prior = saved.get(rel)
+            already_unlinked = prior is not None and not path.exists() and not path.is_symlink()
+            if rel not in registered and not already_unlinked:
+                raise UsageError('File is not registered: ' + rel)
+            if already_unlinked:
+                # Crash recovery or replay: the unlink already happened, only the registration remains.
+                assert prior is not None
+                old_refs.append({'path': rel, 'sha256': prior['old']['sha256']})
+                forced.append(bool(prior.get('force')))
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ChangeStale('Registered file is missing on disk: ' + rel, root)
+            rows = registered.get(rel, [])
+            if is_dataless(path):
+                # Never open a dataless placeholder; its size alone reveals a replaced file.
+                actual_size = dataless_size(path)
+                assert actual_size is not None
+                matched = next((row for row in rows if row['size'] == actual_size), None)
+                if matched is None and not force:
+                    raise ChangeStale('File appears locally modified; pass --force to remove anyway: ' + rel, root)
+                sha = matched['sha256'] if matched is not None else rows[0]['sha256']
             else:
-                validate_file_signature(replacement)
-        new_assets = {row['asset_id'] for row in registered[new['path']]} if new is not None else set()
-        superseded = {row['asset_id'] for row in registered.get(old['path'], [])} & planned_ids - new_assets
-        superseded = {key for key in superseded
-                      if (db.decision_info(key) or {'decision': 'fetch'})['decision'] == 'fetch'}
+                stat_key = file_stat_key(path)
+                sha = sha256_file(path)
+                matched = next((row for row in rows if row['sha256'] == sha), None)
+                if matched is None and not force:
+                    raise ChangeStale('File has local modifications; pass --force to remove anyway: ' + rel, root)
+                if stat_key is not None and file_stat_key(path) == stat_key:
+                    verified_hashes[path.resolve()] = (stat_key, sha)
+            old_refs.append({'path': rel, 'sha256': sha})
+            forced.append(matched is None)
+        remove_set = {ref['path'] for ref in old_refs}
+        superseded: set[str] = set()
+        for rel in sorted(remove_set):
+            for row in registered.get(rel, []):
+                key = row['asset_id']
+                if key not in planned_ids or (db.decision_info(key) or {'decision': 'fetch'})['decision'] != 'fetch':
+                    continue
+                # Another kept file of the same resource keeps it covered; only the last file supersedes it.
+                if not any(item['path'] not in remove_set for item in db.registered_files(key)):
+                    superseded.add(key)
         excluded_rows: list[dict[str, Any]] = []
         if superseded:
             if not exclude_superseded:
                 raise UsageError('File belongs to an active planned resource; pass --exclude-superseded '
-                                 'or run change decide --decision exclude first: ' + ', '.join(sorted(superseded)))
+                                 'or run decide --decision exclude first: ' + ', '.join(sorted(superseded)))
             excluded_rows = [{'asset_id': key, 'decision': 'exclude', 'reason': reason_clean}
                              for key in sorted(superseded)]
-        entry = {'old': old, 'new': new, 'action': 'remove_old', 'reason': reason_clean}
-        result: dict[str, Any] = {'snapshot': current_snapshot, 'dry_run': dry_run, 'removed': old,
-                                  'replaced_by': new, 'excluded_resources': excluded_rows,
+        entries: list[dict[str, Any]] = [{'old': ref, 'action': 'remove_old', 'reason': reason_clean, 'force': flag}
+                                         for ref, flag in zip(old_refs, forced, strict=True)]
+        result: dict[str, Any] = {'snapshot': current_snapshot, 'dry_run': dry_run, 'removed': old_refs,
+                                  'excluded_resources': excluded_rows,
                                   'completed': [], 'pending': []}
         if dry_run:
             inventory = compute_coverage(root, tree, pages, planned, db=db)
@@ -276,20 +297,21 @@ def remove_file(
             source = catalog[row['asset_id']]
             db.set_decision(row['asset_id'], 'exclude', row['reason'], current_snapshot,
                             kind=source['kind'], url=source['url'])
-        remaining = [] if old['path'] not in registered else [entry]
-        result['completed'] = [entry] if not remaining else []
+        remaining = [entry for entry in entries if entry['old']['path'] in registered]
+        result['completed'] = [entry for entry in entries if entry not in remaining]
         db.begin_cleanup(remaining)
         try:
-            db.run('change remove-file', {'snapshot': current_snapshot, 'changes': {'files': [entry]}})
+            db.run('rm', {'snapshot': current_snapshot, 'changes': {'files': entries}})
             result['completed'].extend(db.recover_cleanup(verified_hashes=verified_hashes))
         except (Exception, KeyboardInterrupt) as exc:
-            result['pending'] = Store(root).cleanup_pending()
-            result['completed'] = [] if entry in result['pending'] else [entry]
+            pending = Store(root).cleanup_pending()
+            result['pending'] = pending
+            result['completed'] = [entry for entry in entries if entry not in pending]
             attach_error_context(
                 exc,
                 data=result,
                 solution=_remove_recovery_solution(
-                    root, path, sha256, reason_clean, replaced_by, replaced_by_sha256, exclude_superseded),
+                    root, normalized, reason_clean, exclude_superseded, force),
             )
             raise
         inventory = compute_coverage(root, tree, pages, planned, db=db)

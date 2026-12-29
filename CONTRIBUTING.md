@@ -55,6 +55,8 @@ Add a focused regression test when behavior changes.
 Document changes need no new tests.
 Keep tests independent of live browsers and network access.
 Update the contract or `SKILL.md` when behavior changes.
+The CLI has seven flat verbs: `pull`, `status`, `files`, `validate`, `decide`, `rm`, and `get`.
+Add a verb or flag to `SKILL.md`, `SPEC.md`, and `README.md` in the same change.
 CI enforces Conventional Commits on PR titles in [.github/workflows/conventional-commits.yml](.github/workflows/conventional-commits.yml).
 The same validator, [.github/scripts/check_conventional_commit.py](.github/scripts/check_conventional_commit.py), checks local commit messages through the `commit-msg` hook.
 

@@ -390,7 +390,7 @@ class CookiesBrowserValidationTests(unittest.TestCase):
                 patch.object(service, "fetch", side_effect=AssertionError("fetch must not run")) as fetch:
             for value in ("netscape", "chrome:../../etc", "chrome:--flag", "chrome:-flag", "chrome+keyring"):
                 with self.subTest(value=value), contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = cli.main(["fetch", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
+                    code = cli.main(["pull", "--files-only", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
                                      "--youtube-cookies-browser", value])
                 self.assertEqual(code, 2)
                 payload = json.loads(out.getvalue())
@@ -408,7 +408,7 @@ class CookiesBrowserValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(service, "fetch", return_value={"outcome": "complete"}) as fetch, \
                 contextlib.redirect_stdout(io.StringIO()):
-            code = cli.main(["fetch", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
+            code = cli.main(["pull", "--files-only", "--site", "https://learn.example.edu", "--root", tmp, "--dry-run",
                              "--youtube-cookies-browser", "firefox:Profile 1"])
         self.assertEqual(code, 0)
         self.assertEqual(fetch.call_args.args[1].youtube_cookies_browser, "firefox:Profile 1")

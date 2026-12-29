@@ -29,13 +29,15 @@ class Parser(argparse.ArgumentParser):
 
 
 EPILOG = f"""\
-Choose an operation for the task; inspection and change review are on demand.
+Seven flat verbs; each command's --help lists its flags.
 
-local    read archived pages/files when sufficient; archive inspection is offline
-acquire  capture (pages only), sync (pages + files), fetch (fill existing gaps)
-inspect  status (coverage + gaps), files (paged inventory), validate (integrity + coverage)
-request  get (raw read-only JSON path through the browser session cookie chain)
-change   diff (review facts), decide (record resource decisions), remove-file (remove a reviewed file)
+pull     [COURSE] pages then files (default), --pages-only, or --files-only from the published snapshot
+status   snapshot, coverage and recent runs; --diff reviews page changes and local file edits
+files    page through registered files (--format paths prints present files)
+validate check snapshot, state and registered files offline
+decide   record a reviewed fetch/unavailable/exclude decision per resource
+rm       remove reviewed registered files; refuses local edits unless --force
+get      raw read-only GET of a site-relative JSON path through the browser session
 
 Complete against the requested scope: metadata publication is not file acquisition.
 Protected network requests use an externally authenticated ego-browser session.
@@ -43,6 +45,18 @@ Protected network requests use an externally authenticated ego-browser session.
 exit codes: 0 command complete | 1 failed/partial | 2 invalid input | 3 blocked integrity
             | 4 dependency/session action | {LOCK_CONFLICT_EXIT_CODE} writer-lock busy | 130 interrupted
 """
+
+#: File-fetch flags; --pages-only rejects them because no file phase runs.
+FETCH_FLAGS = ('kind', 'asset', 'refresh', 'url', 'out', 'youtube_cookies_browser')
+FORMAT_HELP = 'Output format: json envelope (default), data (indented data JSON, no envelope)'
+
+
+def _add_site(sub: Any) -> None:
+    site = sub.add_mutually_exclusive_group()
+    site.add_argument('--site', help='Blackboard origin; unnecessary with a course URL or existing archive')
+    site.add_argument('--site-config', type=Path,
+                      help='JSON site config (keys: origin, trusted_hosts, trusted_host_suffixes, '
+                           'leganto_origin, panopto_origin, display_timezone, ultra_supported)')
 
 
 def build_parser():
@@ -52,186 +66,131 @@ def build_parser():
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument('--version', action='version', version='blackboard 2.0')
+    p.add_argument('--version', action='version', version='blackboard 3.0')
     commands = p.add_subparsers(dest='command', required=True)
     help_text = {
-        'capture': 'Capture and publish a complete configured-site snapshot, without downloading files',
-        'sync': 'Capture a configured course, then fetch files from the published snapshot',
-        'fetch': 'Fetch missing/failed resources from the current configured-site snapshot',
-        'status': 'Read current snapshot and recent acquisition outcomes',
+        'pull': 'Capture and publish a course snapshot, then fetch files from it',
+        'status': 'Read the current snapshot, coverage, and recent acquisition outcomes',
         'files': 'Query registered files and stable resource identities',
-        'change': 'Inspect changes, record resource decisions, or remove a reviewed file',
         'validate': 'Validate snapshot, state and registered files offline',
-        'request': 'Raw read-only GET of a site-relative JSON path through the session cookie chain',
+        'decide': 'Record an explicit fetch, unavailable, or exclude decision per resource',
+        'rm': 'Remove reviewed registered archive files',
+        'get': 'Raw read-only GET of a site-relative JSON path through the session cookie chain',
     }
     for name, description in help_text.items():
         sub = commands.add_parser(name, help=description, description=description)
-        if name != 'change':
-            site = sub.add_mutually_exclusive_group()
-            site.add_argument('--site', help='Blackboard origin; unnecessary with a course URL or existing archive')
-            site.add_argument('--site-config', type=Path,
-                             help='JSON site config (keys: origin, trusted_hosts, trusted_host_suffixes, '
-                                  'leganto_origin, panopto_origin, display_timezone, ultra_supported)')
-            sub.add_argument('--root', type=Path, required=True, help='Existing course directory')
-        if name == 'files':
-            sub.add_argument('--format', choices=('json','data','paths'), default='json',
-                             help='Output format: json envelope (default), data (indented data JSON, no envelope), paths (every present file across all pages; missing count on stderr)')
-        elif name != 'change':
-            sub.add_argument('--format', choices=('json','data'), default='json',
-                             help='Output format: json envelope (default), data (indented data JSON, no envelope)')
-        if name in ('capture','sync'):
-            sub.add_argument('course', help='Configured Blackboard course URL or Blackboard ID')
-        if name in ('capture','fetch'):
-            sub.add_argument('--dry-run', action='store_true', help='Preview without persistent changes')
-        if name == 'sync':
+        sub.add_argument('--root', type=Path, required=True, help='Existing course directory')
+        if name == 'pull':
+            _add_site(sub)
+            sub.add_argument('course', nargs='?',
+                             help='Blackboard course URL or Blackboard ID; omitted reuses the published archive')
+            scope = sub.add_mutually_exclusive_group()
+            scope.add_argument('--pages-only', action='store_true',
+                               help='Capture and publish the snapshot without downloading files')
+            scope.add_argument('--files-only', action='store_true',
+                               help='Fetch missing/failed resources from the published snapshot without re-crawling pages')
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
             sub.add_argument('--dry-run', action='store_true',
-                             help='Preview the capture phase only; the fetch phase is not previewed')
-        if name in ('capture','sync','fetch'):
+                             help='Preview without persistent changes; the default pull previews the capture phase only')
             sub.add_argument('--browser-session',
                              help='ego-browser task-space name; course commands derive it from the course ID')
-        if name in ('sync','fetch'):
-            sub.add_argument('--kind', choices=KINDS, action='append', help='Restrict resource kinds; repeatable; default is all')
-            sub.add_argument('--asset', action='append', help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
-            sub.add_argument('--refresh', action='store_true', help='Recheck even successful resources; preserves old files')
+            sub.add_argument('--kind', choices=KINDS, action='append',
+                             help='Restrict resource kinds; repeatable; default is all')
+            sub.add_argument('--asset', action='append',
+                             help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
+            sub.add_argument('--refresh', action='store_true',
+                             help='Recheck even successful resources; preserves old files')
             sub.add_argument('--url', help='Fetch one explicitly known trusted attachment URL (mutually exclusive with --asset)')
             sub.add_argument('--out', type=Path, help='Course-relative destination for --url')
             sub.add_argument('--youtube-cookies-browser', metavar='BROWSER',
                              help='Optional yt-dlp browser name used only after a public-caption attempt fails')
-        if name == 'change':
-            actions = sub.add_subparsers(dest='change_action', required=True)
-            diff = actions.add_parser('diff', help='Inspect change facts')
-            diff.add_argument('--root', type=Path, required=True, help='Existing course directory')
-            diff.add_argument('--format', choices=('json', 'data'), default='json')
-            diff.add_argument('--verify-cloud', action='store_true',
-                              help='Materialize and hash iCloud dataless files when checking local edits')
-            decide = actions.add_parser('decide', help='Record explicit resource decisions')
-            decide.add_argument('--root', type=Path, required=True, help='Existing course directory')
-            decide.add_argument('--format', choices=('json', 'data'), default='json')
-            decide.add_argument('--asset', action='append', required=True,
-                                help='Stable resource ID; repeat for multiple resources')
-            decide.add_argument('--decision', choices=('fetch', 'unavailable', 'exclude'), required=True,
-                                help='fetch retries acquisition, unavailable keeps a gap, exclude moves the resource out of scope')
-            decide.add_argument('--reason', required=True, help='Content-grounded review reason')
-            decide.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
-            decide.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
-            remove = actions.add_parser('remove-file', help='Remove one reviewed archive file')
-            remove.add_argument('--root', type=Path, required=True, help='Existing course directory')
-            remove.add_argument('--format', choices=('json', 'data'), default='json')
-            remove.add_argument('--path', required=True, help='Course-relative path of the reviewed file')
-            remove.add_argument('--sha256', required=True, help='Reviewed 64-digit lowercase SHA-256')
-            remove.add_argument('--reason', required=True, help='Content-grounded review reason')
-            remove.add_argument('--replaced-by', help='Course-relative path of the reviewed replacement')
-            remove.add_argument('--replaced-by-sha256', help='Reviewed SHA-256 of the replacement')
-            remove.add_argument('--exclude-superseded', action='store_true',
-                                help='Exclude planned resources that own the removed file')
-            remove.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
-            remove.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
-        if name == 'validate':
+        elif name == 'status':
+            _add_site(sub)
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
+            sub.add_argument('--diff', action='store_true',
+                             help='Review page changes and local file edits against the previous snapshot')
+            sub.add_argument('--verify-cloud', action='store_true',
+                             help='With --diff, materialize and hash iCloud dataless files when checking local edits')
+        elif name == 'files':
+            sub.add_argument('--format', choices=('json', 'data', 'paths'), default='json',
+                             help='Output format: json envelope (default), data (indented data JSON, no envelope), '
+                                  'paths (every present file across all pages; missing count on stderr)')
+            sub.add_argument('--asset', help='Filter to one stable resource ID')
+            sub.add_argument('--limit', type=int, default=100,
+                             help='Page size (1..10000); follow data.next_offset for more pages')
+            sub.add_argument('--offset', type=int, default=0, help='Page start; nonnegative')
+        elif name == 'validate':
+            _add_site(sub)
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
             sub.add_argument('--deep', action='store_true',
                              help='Force full content verification including iCloud dataless files')
-        if name == 'files':
-            sub.add_argument('--asset', help='Filter to one stable resource ID')
-            sub.add_argument('--limit', type=int, default=100, help='Page size (1..10000); follow data.next_offset for more pages')
-            sub.add_argument('--offset', type=int, default=0, help='Page start; nonnegative')
-        if name == 'request':
-            sub.add_argument('method', choices=('get',), help='Only GET is allowed')
+        elif name == 'decide':
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
+            sub.add_argument('--asset', action='append', required=True,
+                             help='Stable resource ID; repeat for multiple resources')
+            sub.add_argument('--decision', choices=('fetch', 'unavailable', 'exclude'), required=True,
+                             help='fetch retries acquisition, unavailable keeps a gap, exclude moves the resource out of scope')
+            sub.add_argument('--reason', required=True, help='Content-grounded review reason')
+            sub.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
+            sub.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
+        elif name == 'rm':
+            sub.add_argument('paths', nargs='+',
+                             help='Course-relative registered file path; repeat for multiple files')
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
+            sub.add_argument('--reason', required=True, help='Content-grounded review reason')
+            sub.add_argument('--exclude-superseded', action='store_true',
+                             help='Exclude active planned resources that keep no other file after this removal')
+            sub.add_argument('--force', action='store_true',
+                             help='Remove files whose local content no longer matches the registered digest')
+            sub.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
+            sub.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
+        elif name == 'get':
+            _add_site(sub)
             sub.add_argument('path', help='Site-relative path, e.g. /learn/api/public/v1/courses/_123_1')
+            sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
     return p
 
 
 EXIT_BY_OUTCOME = {'complete': 0, 'partial': 1, 'blocked': 3, 'needs-action': 4, 'failed': 1}
 
 
-def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    command = args.command
-    if getattr(args, 'youtube_cookies_browser', None) is not None:
-        from .youtube_transcripts import validate_cookies_browser
-        try:
-            args.youtube_cookies_browser = validate_cookies_browser(args.youtube_cookies_browser)
-        except ValueError as exc:
-            raise UsageError(str(exc)) from exc
-    origin = getattr(args, 'site', None)
-    try:
-        if origin:
-            from .site_config import from_origin
-            args.site = from_origin(origin)
-        elif getattr(args, 'site_config', None):
-            from .site_config import load_site_config
-            args.site = load_site_config(args.site_config)
-        else:
-            args.site = None
-    except ValueError as exc:
-        raise UsageError(str(exc)) from exc
-    # --root is argparse-required for every remaining command.
-    root = args.root.expanduser().resolve()
-    if command in ('fetch','sync') and bool(args.url) != bool(args.out):
-        raise UsageError('--url and --out must be supplied together')
-    if command in ('fetch','sync') and args.url and args.asset:
-        raise UsageError('--url and --asset are mutually exclusive')
-    if command in ('fetch','sync') and args.out:
-        from .archive_io import safe_archive_path
-        safe_archive_path(root,args.out,label='attachment destination')
-    if command == 'change':
-        from .course_changes import change_diff, decide_resources, remove_file
-        if args.change_action == 'diff':
-            return change_diff(root, verify_cloud=args.verify_cloud), 0
-        if args.dry_run:
-            if args.change_action == 'decide':
-                return decide_resources(root, args.asset, args.decision, args.reason,
-                                        snapshot=args.snapshot, dry_run=True), 0
-            return remove_file(root, args.path, args.sha256, args.reason,
-                               replaced_by=args.replaced_by, replaced_by_sha256=args.replaced_by_sha256,
-                               exclude_superseded=args.exclude_superseded,
-                               snapshot=args.snapshot, dry_run=True), 0
-        from . import course_service as service
-        from .course_lock import CourseLock
-        service.ensure_writable(root)
-        with CourseLock(root, operation=f'change {args.change_action}'):
-            if args.change_action == 'decide':
-                return decide_resources(root, args.asset, args.decision, args.reason,
-                                        snapshot=args.snapshot), 0
-            return remove_file(root, args.path, args.sha256, args.reason,
-                               replaced_by=args.replaced_by, replaced_by_sha256=args.replaced_by_sha256,
-                               exclude_superseded=args.exclude_superseded,
-                               snapshot=args.snapshot), 0
-    if command == 'files':
-        if args.limit < 1 or args.limit > 10000 or args.offset < 0:
-            raise UsageError('--limit must be 1..10000 and --offset nonnegative')
-        from .resource_store import Store
-        with Store(root) as db:
-            if args.format != 'paths':
-                files, total = db.files_page(key=args.asset, offset=args.offset, limit=args.limit)
-                end = args.offset + args.limit
-                return {'files': files, 'total': total, 'next_offset': end if end < total else None}, 0
-            files = db.files(key=args.asset)
-        missing = sum(1 for f in files if not f['present'])
-        if missing:
-            print(f'{missing} registered file(s) missing on disk', file=sys.stderr)
-        return {'files': files, 'total': len(files), 'next_offset': None}, 0
+def pull(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Capture pages and/or fetch files; the scope flags select the phases that run."""
     from . import course_service as service
-    if command == 'request':
-        return service.request_get(root, args.path, site_config=args.site), 0
-    if command == 'status':
-        result = service.status(root, site_config=args.site)
-        return result, 0
-    if command == 'validate':
-        result = service.validate(root, site_config=args.site, deep=args.deep)
-        pending = result.get('pending_attempts', result.get('prepared_attempts', 0))
-        return result, 0 if result['ok'] else (3 if result['issues'] or pending else 1)
+    from .archive_repository import ArchiveState
+    from .course_lock import CourseLock
+    if args.pages_only:
+        rejected = ['--' + name.replace('_', '-') for name in FETCH_FLAGS if getattr(args, name, None)]
+        if rejected:
+            raise UsageError('--pages-only cannot be combined with ' + ', '.join(rejected))
+    if args.files_only and args.course:
+        raise UsageError('--files-only reads the published snapshot; omit the course argument')
+    if bool(args.url) != bool(args.out):
+        raise UsageError('--url and --out must be supplied together')
+    if args.url and args.asset:
+        raise UsageError('--url and --asset are mutually exclusive')
+    if args.out:
+        from .archive_io import safe_archive_path
+        safe_archive_path(root, args.out, label='attachment destination')
     service.ensure_writable(root)
+    if not args.files_only and not args.course and not (root / '_blackboard/course-tree.json').exists():
+        raise UsageError('Specify a course URL or ID for a new archive')
+
     def write():
-        from .archive_repository import ArchiveState
-        archive = ArchiveState(root) if command in ('capture', 'sync', 'fetch') else None
-        tree_context = archive.existing_tree if archive is not None else None
-        course: str = args.course if command in ('capture', 'sync') else (tree_context or {}).get('course_id') or ''
-        # Fetch builds a session lazily, so a decided-only fetch never opens a browser.
+        archive = ArchiveState(root)
+        tree_context = archive.existing_tree
+        if not args.files_only and not args.course and not tree_context:
+            raise UsageError('Specify a course URL or ID for a new archive')
+        course: str = args.course if args.course else str((tree_context or {}).get('course_id') or '')
         site = service.resolve_site(args.site, tree_context, course=course)
         options = BrowserOptions(browser_session=args.browser_session)
-        session = None if command == 'fetch' else service.Session(service.resolve_course(course, site), options, site_config=site)
+        # The file phase builds a session lazily, so a decided-only fetch never opens a browser.
+        session = (None if args.files_only
+                   else service.Session(service.resolve_course(course, site), options, site_config=site))
         try:
-            if command in ('capture','sync'):
+            if not args.files_only:
                 result = service.capture(root, course, session, dry_run=args.dry_run, site_config=site)
-                if command == 'capture' or args.dry_run or result.get('outcome') != 'complete':
+                if args.pages_only or args.dry_run or result.get('outcome') != 'complete':
                     return result, EXIT_BY_OUTCOME.get(result.get('outcome') or 'failed', 1)
             fetch_request = FetchRequest(kinds=tuple(args.kind or ()),
                                          assets=tuple(args.asset or ()),
@@ -245,7 +204,7 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     fetch_request,
                     session,
                     site_config=site,
-                    archive=archive if command == 'fetch' else None,
+                    archive=archive if args.files_only else None,
                 )
             except SessionRequired as exc:
                 exc.solution = auth_solution(args, 'fetch')
@@ -260,36 +219,92 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         finally:
             if session is not None:
                 session.close()
+
     if args.dry_run:
         return write()
-    from .course_lock import CourseLock
-    with CourseLock(root, operation=command):
+    with CourseLock(root, operation='pull'):
         return write()
 
 
-def recovery_invocation(args: argparse.Namespace, recovery_command: str | None = None) -> str:
-    """Reproduce the interrupted operation without forcing successful files to refresh."""
-    command = recovery_command or args.command
-    argv = [sys.executable, str(CLI_PATH), command]
-    if command in ('capture', 'sync') and getattr(args, 'course', None):
-        argv.append(args.course)
-    if command == 'request':
-        argv.extend([args.method, args.path])
-    if command == 'change':
-        argv.append(args.change_action)
-        if args.change_action == 'decide':
-            for value in getattr(args, 'asset', None) or ():
-                argv.extend(['--asset', value])
-            argv.extend(['--decision', args.decision, '--reason', args.reason])
-        elif args.change_action == 'remove-file':
-            argv.extend(['--path', args.path, '--sha256', args.sha256, '--reason', args.reason])
-            if getattr(args, 'replaced_by', None):
-                argv.extend(['--replaced-by', args.replaced_by,
-                             '--replaced-by-sha256', args.replaced_by_sha256])
-            if getattr(args, 'exclude_superseded', False):
-                argv.append('--exclude-superseded')
-        if getattr(args, 'snapshot', None):
-            argv.extend(['--snapshot', args.snapshot])
+def change(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Record decisions or remove files under the writer lock unless previewing."""
+    from . import course_service as service
+    from .course_changes import decide_resources, remove_files
+    from .course_lock import CourseLock
+
+    def write(preview: bool) -> tuple[dict[str, Any], int]:
+        if args.command == 'decide':
+            return decide_resources(root, args.asset, args.decision, args.reason,
+                                    snapshot=args.snapshot, dry_run=preview), 0
+        return remove_files(root, args.paths, args.reason,
+                            exclude_superseded=args.exclude_superseded, force=args.force,
+                            snapshot=args.snapshot, dry_run=preview), 0
+
+    if args.dry_run:
+        return write(preview=True)
+    service.ensure_writable(root)
+    with CourseLock(root, operation=args.command):
+        return write(preview=False)
+
+
+def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    command = args.command
+    if getattr(args, 'youtube_cookies_browser', None) is not None:
+        from .youtube_transcripts import validate_cookies_browser
+        try:
+            args.youtube_cookies_browser = validate_cookies_browser(args.youtube_cookies_browser)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+    if command == 'status' and args.verify_cloud and not args.diff:
+        raise UsageError('--verify-cloud requires --diff')
+    origin = getattr(args, 'site', None)
+    try:
+        if origin:
+            from .site_config import from_origin
+            args.site = from_origin(origin)
+        elif getattr(args, 'site_config', None):
+            from .site_config import load_site_config
+            args.site = load_site_config(args.site_config)
+        else:
+            args.site = None
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    # --root is argparse-required for every command.
+    root = args.root.expanduser().resolve()
+    if command == 'pull':
+        return pull(root, args)
+    if command == 'status':
+        if args.diff:
+            from .course_changes import change_diff
+            return change_diff(root, verify_cloud=args.verify_cloud, site_config=args.site), 0
+        from . import course_service as service
+        return service.status(root, site_config=args.site), 0
+    if command == 'get':
+        from . import course_service as service
+        return service.request_get(root, args.path, site_config=args.site), 0
+    if command == 'validate':
+        from . import course_service as service
+        result = service.validate(root, site_config=args.site, deep=args.deep)
+        pending = result.get('pending_attempts', result.get('prepared_attempts', 0))
+        return result, 0 if result['ok'] else (3 if result['issues'] or pending else 1)
+    if command == 'files':
+        if args.limit < 1 or args.limit > 10000 or args.offset < 0:
+            raise UsageError('--limit must be 1..10000 and --offset nonnegative')
+        from .resource_store import Store
+        with Store(root) as db:
+            if args.format != 'paths':
+                files, total = db.files_page(key=args.asset, offset=args.offset, limit=args.limit)
+                end = args.offset + args.limit
+                return {'files': files, 'total': total, 'next_offset': end if end < total else None}, 0
+            files = db.files(key=args.asset)
+        missing = sum(1 for f in files if not f['present'])
+        if missing:
+            print(f'{missing} registered file(s) missing on disk', file=sys.stderr)
+        return {'files': files, 'total': len(files), 'next_offset': None}, 0
+    return change(root, args)
+
+
+def _common_flags(args: argparse.Namespace, argv: list[str]) -> None:
     if getattr(args, 'site', None) and not getattr(args, 'site_config', None):
         site = args.site.origin if hasattr(args.site, 'origin') else args.site
         argv.extend(['--site', site])
@@ -299,7 +314,19 @@ def recovery_invocation(args: argparse.Namespace, recovery_command: str | None =
             if name in ('root', 'site_config'):
                 value = Path(value).expanduser().resolve()
             argv.extend(['--' + name.replace('_', '-'), str(value)])
-    if command in ('fetch', 'sync'):
+
+
+def _pull_recovery(args: argparse.Namespace, phase: str) -> str:
+    """Reproduce one interrupted pull phase without forcing successful files to refresh."""
+    argv = [sys.executable, str(CLI_PATH), 'pull']
+    if phase == 'fetch':
+        argv.append('--files-only')
+    elif args.pages_only:
+        argv.append('--pages-only')
+    if phase == 'capture' and args.course:
+        argv.append(args.course)
+    _common_flags(args, argv)
+    if not args.pages_only:
         for name in ('kind', 'asset'):
             for value in getattr(args, name, None) or ():
                 argv.extend(['--' + name, value])
@@ -307,16 +334,40 @@ def recovery_invocation(args: argparse.Namespace, recovery_command: str | None =
             value = getattr(args, name, None)
             if value is not None:
                 argv.extend(['--' + name.replace('_', '-'), str(value)])
-    if getattr(args, 'dry_run', False):
+    if args.dry_run:
         argv.append('--dry-run')
     return shlex.join(argv)
 
 
-def auth_solution(args: argparse.Namespace, recovery_command: str | None = None) -> str:
+def recovery_invocation(args: argparse.Namespace, phase: str | None = None) -> str:
+    """Reproduce the interrupted command, omitting flags that would repeat completed work."""
+    if args.command == 'pull':
+        return _pull_recovery(args, phase or ('fetch' if args.files_only else 'capture'))
+    argv = [sys.executable, str(CLI_PATH), args.command]
+    if args.command == 'get':
+        argv.append(args.path)
+    elif args.command == 'decide':
+        for value in args.asset:
+            argv.extend(['--asset', value])
+        argv.extend(['--decision', args.decision, '--reason', args.reason])
+    elif args.command == 'rm':
+        argv.extend(args.paths)
+        argv.extend(['--reason', args.reason])
+        for name in ('exclude_superseded', 'force'):
+            if getattr(args, name, False):
+                argv.append('--' + name.replace('_', '-'))
+    if getattr(args, 'snapshot', None):
+        argv.extend(['--snapshot', args.snapshot])
+    _common_flags(args, argv)
+    return shlex.join(argv)
+
+
+def auth_solution(args: argparse.Namespace, phase: str | None = None) -> str:
     """Keep recovery choices here so callers need not infer acquisition phases."""
-    command = recovery_command or args.command
-    reuse = ' Valid completed files will be reused; --refresh is intentionally omitted.' if command == 'fetch' else ' Interrupted metadata enumeration will restart.' if command in ('capture', 'sync') else ''
-    return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, command)}\n{reuse.strip()}'
+    phase = phase or ('fetch' if getattr(args, 'files_only', False) else 'capture')
+    reuse = (' Valid completed files will be reused; --refresh is intentionally omitted.'
+             if phase == 'fetch' else ' Interrupted metadata enumeration will restart.')
+    return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, phase)}\n{reuse.strip()}'
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -324,13 +375,17 @@ def main(argv: list[str] | None = None) -> int:
     data: dict[str, Any] = {}
     try:
         args = build_parser().parse_args(argv)
-        command = args.command + (' ' + args.change_action if args.command == 'change' else '')
+        command = args.command
         data, code = execute(args)
         errors = [] if code == 0 else [{'code': f"{command}.{'blocked' if code == 3 else 'needs-action' if code == 4 else 'incomplete'}", 'message': 'Inspect data for blocked or failed items'}]
-        if code == 1 and args.command in ('fetch', 'sync'):
-            errors[0]['solution'] = 'Inspect data.results and data.gaps, repair the failed acquisition or review resource decisions, then rerun fetch. Confirmed unavailable items still remain coverage gaps.'
-        if code == 3 and args.command in ('capture', 'sync'):
-            errors[0]['solution'] = 'Resolve data.crawl.reasons, restore authentication externally if needed, then rerun capture or sync. The previous snapshot was preserved.'
+        if code == 1 and command == 'pull' and not args.pages_only:
+            errors[0]['solution'] = ('Inspect data.results and data.gaps, repair the failed acquisition or review '
+                                     'resource decisions, then rerun pull --files-only. Confirmed unavailable items '
+                                     'still remain coverage gaps.')
+        if code == 3 and command == 'pull' and not args.files_only:
+            errors[0]['solution'] = ('Resolve data.crawl.reasons, restore authentication externally if needed, '
+                                     'then rerun pull' + (' --pages-only' if args.pages_only else '')
+                                     + '. The previous snapshot was preserved.')
         if data.get('outcome') == 'needs-action' and any(row.get('needs_action') for row in data.get('results', [])):
             errors = [{'code': 'blackboard.browser_session_required',
                        'message': 'Authentication is required; acquisition stopped.',

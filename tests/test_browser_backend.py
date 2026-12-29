@@ -228,12 +228,10 @@ class CliBrowserFlagTests(unittest.TestCase):
         from blackboard.cli import build_parser, main
 
         with tempfile.TemporaryDirectory() as tmp:
-            for command in ("capture", "sync", "fetch"):
-                argv = [command, "--root", tmp, "--dry-run", "--browser-session", "shared session"]
-                if command in ("capture", "sync"):
-                    argv.insert(1, "_1_1")
-                argv.extend(["--site", EXAMPLE_SITE.origin])
-                with self.subTest(command=command):
+            for scope in (["pull", "_1_1"], ["pull", "_1_1", "--pages-only"], ["pull", "--files-only"]):
+                argv = [*scope, "--root", tmp, "--dry-run", "--browser-session", "shared session",
+                        "--site", EXAMPLE_SITE.origin]
+                with self.subTest(command=scope):
                     args = build_parser().parse_args(argv)
                     self.assertEqual(args.browser_session, "shared session")
                     self.assertFalse(hasattr(args, "browser_backend"))
@@ -244,11 +242,11 @@ class CliBrowserFlagTests(unittest.TestCase):
                             patch.object(svc, "fetch", return_value={"outcome": "complete"}) as fetch, \
                             contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(main(argv), 0)
-                    if command in ("capture", "sync"):
+                    if "--files-only" not in scope:
                         self.assertIs(capture.call_args.args[2], session)
                         self.assertEqual(factory.call_args.args[1].browser_session, "shared session")
                         self.assertFalse(hasattr(factory.call_args.args[1], "browser_backend"))
-                        fetch.assert_not_called()  # sync --dry-run previews capture only
+                        fetch.assert_not_called()  # a dry run previews the capture phase only
                     else:
                         self.assertEqual(fetch.call_args.args[1].browser_session, "shared session")
                         self.assertFalse(hasattr(fetch.call_args.args[1], "browser_backend"))
@@ -256,11 +254,9 @@ class CliBrowserFlagTests(unittest.TestCase):
     def test_browser_backend_flag_is_rejected_as_invalid_input(self) -> None:
         from blackboard.cli import main
 
-        for command in ("capture", "sync", "fetch"):
-            argv = [command, "--root", "/tmp/course", "--dry-run", "--browser-backend", "ego"]
-            if command in ("capture", "sync"):
-                argv.insert(1, "_1_1")
-            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()), \
+        for scope in (["pull"], ["pull", "_1_1"], ["pull", "--files-only"]):
+            argv = [*scope, "--root", "/tmp/course", "--dry-run", "--browser-backend", "ego"]
+            with self.subTest(command=scope), contextlib.redirect_stderr(io.StringIO()), \
                     contextlib.redirect_stdout(io.StringIO()) as out, \
                     patch.object(browser_backend, "_run_cli", side_effect=AssertionError("no browser may run")):
                 self.assertEqual(main(argv), 2)
@@ -291,7 +287,7 @@ class OutcomeMappingTests(unittest.TestCase):
                 with self.subTest(outcome=outcome):
                     with patch.object(svc, "fetch", return_value={"outcome": outcome}), \
                             contextlib.redirect_stdout(io.StringIO()):
-                        code = main(["fetch", "--site", EXAMPLE_SITE.origin, "--root", tmp, "--dry-run"])
+                        code = main(["pull", "--files-only", "--site", EXAMPLE_SITE.origin, "--root", tmp, "--dry-run"])
                     self.assertEqual(code, expected)
 
     def test_browser_unavailable_exits_needs_action(self) -> None:
@@ -300,7 +296,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         with patch.object(svc, "request_get", side_effect=BrowserUnavailable("ego-browser CLI not found")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+            code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
         self.assertEqual(code, 4)
         self.assertIn("browser.unavailable", out.getvalue())
 
@@ -311,7 +307,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         with patch.object(svc, "request_get", side_effect=LockBusyError(Path("/tmp/course"), {"operation": "fetch", "pid": 42})), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+            code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
         self.assertEqual(code, 75)
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["status"], "locked")
@@ -322,7 +318,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         with patch.object(svc, "request_get", side_effect=decoy("decoy")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+            code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
         self.assertEqual(code, 1)  # matched by isinstance, never by class name
         self.assertEqual(json.loads(out.getvalue())["status"], "failed")
 
@@ -332,7 +328,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         with patch.object(svc, "request_get", side_effect=ValueError("boom")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+            code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
         self.assertEqual(code, 1)
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["errors"][0]["code"], "ValueError")
@@ -344,7 +340,7 @@ class OutcomeMappingTests(unittest.TestCase):
         for retryable, expected in ((True, 4), (False, 1)):
             with self.subTest(retryable=retryable):
                 with patch.object(svc, "request_get", side_effect=SessionRequired("Sign in first", retryable=retryable)), contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = main(["request", "get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+                        code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
                 self.assertEqual(code, expected)
                 payload = json.loads(out.getvalue())
                 self.assertEqual(payload["errors"][0]["code"], "blackboard.browser_session_required")

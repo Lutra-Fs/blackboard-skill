@@ -55,7 +55,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(service, 'RestCrawler', return_value=crawler), \
              patch.object(service, 'fetch', side_effect=AssertionError('Metadata-only request')):
-            code, captured = self.invoke('capture', '_10_1')
+            code, captured = self.invoke('pull', '_10_1', '--pages-only')
         self.assertEqual(code, 0, captured)
         self.assertTrue(captured['data']['published'])
         self.assertTrue(captured['data']['crawl']['complete'])
@@ -73,7 +73,7 @@ class AgentRecoveryTests(unittest.TestCase):
         before = [path.read_bytes() for path in paths]
         with patch.object(service, 'Session', side_effect=AssertionError('Offline inspection')):
             for command, expected in [(('status',), 0), (('files',), 0),
-                                      (('validate',), 1), (('change', 'diff'), 0)]:
+                                      (('validate',), 1), (('status', '--diff'), 0)]:
                 with self.subTest(command=command):
                     code, payload = self.invoke(*command)
                     self.assertEqual(code, expected, payload)
@@ -88,7 +88,7 @@ class AgentRecoveryTests(unittest.TestCase):
         session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[recording]) as discover:
-            code, payload = self.invoke('fetch', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--asset', key)
         self.assertEqual(code, 0, payload)
         discover.assert_called_once()
         session.close.assert_called_once()
@@ -98,7 +98,7 @@ class AgentRecoveryTests(unittest.TestCase):
         recording_key = providers.asset_id('panopto', recording_url)
         self.assertIn(recording_key, {g['asset_id'] for g in payload['data']['gaps']})
         with patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
-            code, preview = self.invoke('fetch', '--asset', recording_key, '--dry-run')
+            code, preview = self.invoke('pull', '--files-only', '--asset', recording_key, '--dry-run')
         self.assertEqual(code, 0, preview)
 
     def test_discovery_retry_failure_remains_partial_and_closes_session(self):
@@ -107,7 +107,7 @@ class AgentRecoveryTests(unittest.TestCase):
         session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=FetchError('Menu unavailable')):
-            code, payload = self.invoke('fetch', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--asset', key)
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload['data']['results'][0]['asset_id'], key)
         self.assertEqual(payload['data']['results'][0]['status'], 'failed')
@@ -125,7 +125,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.pan, 'save_transcripts', return_value={'status': 'failed', 'error': 'Recording unavailable'}):
-            code, payload = self.invoke('fetch', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--asset', key)
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload['data']['results'][0]['asset_id'], key)
         fetcher.post_form_json.assert_called_once()
@@ -140,7 +140,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.REGISTRY['panopto'], 'build', side_effect=OSError('Cannot prepare resource')):
-            code, payload = self.invoke('fetch', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--asset', key)
         self.assertNotEqual(code, 0, payload)
         session.close.assert_called_once()
 
@@ -152,7 +152,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=SessionRequired('Sign in')), \
              patch.object(providers.REGISTRY['panopto'], 'build') as build:
-            code, payload = self.invoke('fetch', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--asset', key)
         self.assertEqual(code, 4, payload)
         self.assertEqual(payload['data']['outcome'], 'needs-action')
         self.assertTrue(payload['data']['results'][0]['needs_action'])
@@ -168,11 +168,11 @@ class AgentRecoveryTests(unittest.TestCase):
         self.page = replace(self.page, attachments=[], url=self.site.origin + '/ultra/courses/_10_1/outline')
         self.publish()
         with patch.object(service, 'Session', side_effect=AssertionError('No browser needed')):
-            code, payload = self.invoke('fetch')
+            code, payload = self.invoke('pull', '--files-only')
         self.assertEqual(code, 0, payload)
         self.assertTrue(payload['data']['coverage']['complete'])
         self.assertEqual(payload['data']['results'], [])
-        code, payload = self.invoke('fetch', '--kind', 'panopto')
+        code, payload = self.invoke('pull', '--files-only', '--kind', 'panopto')
         self.assertEqual(code, 0)
         self.assertEqual(payload['data']['results'][0]['reason'], 'site-config-missing-panopto-origin')
 
@@ -183,7 +183,7 @@ class AgentRecoveryTests(unittest.TestCase):
                                      '/webapps/blackboard/execute/blti/launchPlacement?course_id=_10_1'}], attachments=[])
         self.publish()
         with patch.object(service, 'Session', side_effect=AssertionError('No browser needed')):
-            code, payload = self.invoke('fetch')
+            code, payload = self.invoke('pull', '--files-only')
         self.assertEqual(code, 0, payload)
         self.assertEqual([r['asset_id'] for r in payload['data']['results']], ['reading-list:unconfigured'])
         self.assertTrue(any(g['kind'] == 'reading-list' for g in payload['data']['gaps']))
@@ -195,19 +195,19 @@ class AgentRecoveryTests(unittest.TestCase):
             'href': self.site.origin + '/webapps/blackboard/execute/blti/launchPlacement?course_id=_10_1'}])
         self.publish()
         with patch.object(service, 'Session', side_effect=AssertionError('No browser needed')):
-            code, payload = self.invoke('fetch')
+            code, payload = self.invoke('pull', '--files-only')
             gap = payload['data']['gaps'][0]
             self.assertEqual(gap['kind'], 'panopto-discovery')
             self.assertEqual(gap['source_pages'][0]['id'], self.page.content_id)
             self.assertFalse(payload['data']['coverage']['complete'])
             self.assertEqual(payload['data']['coverage']['expected_resources'], 1)
             self.assertEqual(payload['data']['results'][0]['asset_id'], gap['asset_id'])
-            code, selected = self.invoke('fetch', '--asset', gap['asset_id'])
+            code, selected = self.invoke('pull', '--files-only', '--asset', gap['asset_id'])
             self.assertEqual(code, 0, selected)
-            code, applied = self.invoke('change', 'decide', '--asset', gap['asset_id'],
+            code, applied = self.invoke('decide', '--asset', gap['asset_id'],
                                         '--decision', 'exclude', '--reason', 'Outside requested scope')
             self.assertEqual(code, 0, applied)
-            code, selected = self.invoke('fetch', '--asset', gap['asset_id'])
+            code, selected = self.invoke('pull', '--files-only', '--asset', gap['asset_id'])
             self.assertEqual(code, 0, selected)
             self.assertTrue(selected['data']['coverage']['complete'])
 
@@ -227,27 +227,29 @@ class AgentRecoveryTests(unittest.TestCase):
              patch.object(providers.yt, 'fetch_video_metadata', return_value={'title': 'Lecture'}), \
              patch.object(providers.yt, 'save_transcripts', side_effect=transcript) as captions:
             for kind in ('external-docs', 'youtube'):
-                code, payload = self.invoke('fetch', '--kind', kind)
+                code, payload = self.invoke('pull', '--files-only', '--kind', kind)
                 self.assertEqual(code, 0, payload)
                 self.assertEqual(payload['data']['results'][0]['status'], 'downloaded')
         download.assert_called_once()
         captions.assert_called_once()
 
-    def test_interrupt_hint_replays_capture_or_resumes_published_sync(self):
+    def test_interrupt_hint_replays_capture_or_resumes_the_file_phase(self):
         session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(service, 'capture', side_effect=KeyboardInterrupt):
-            code, payload = self.invoke('capture', '_10_1')
+            code, payload = self.invoke('pull', '_10_1')
         self.assertEqual(code, 130)
-        self.assertIn(' capture _10_1 ', payload['errors'][0]['solution'])
+        self.assertIn(' pull _10_1 ', payload['errors'][0]['solution'])
+        self.assertNotIn('--files-only', payload['errors'][0]['solution'])
         with patch.object(service, 'Session', return_value=session), \
              patch.object(service, 'capture', return_value={'outcome': 'complete', 'published': True}), \
              patch.object(service, 'fetch', side_effect=KeyboardInterrupt):
-            code, payload = self.invoke('sync', '_10_1', '--kind', 'attachments', '--refresh')
+            code, payload = self.invoke('pull', '_10_1', '--kind', 'attachments', '--refresh')
         self.assertEqual(code, 130)
-        self.assertIn(' fetch ', payload['errors'][0]['solution'])
+        self.assertIn(' pull --files-only ', payload['errors'][0]['solution'])
         self.assertIn('--kind attachments', payload['errors'][0]['solution'])
         self.assertNotIn('--refresh', payload['errors'][0]['solution'])
+        self.assertNotIn('_10_1', payload['errors'][0]['solution'])
 
     def test_fetch_reuses_verified_snapshot_and_static_inventory(self):
         verified = []
@@ -257,7 +259,7 @@ class AgentRecoveryTests(unittest.TestCase):
             return original(state, tree, **kwargs)
         with patch.object(ArchiveState, 'verify_snapshot', spy), \
              patch.object(providers, 'plan_resources', wraps=providers.plan_resources) as plan:
-            code, payload = self.invoke('fetch', '--kind', 'attachments', '--dry-run')
+            code, payload = self.invoke('pull', '--files-only', '--kind', 'attachments', '--dry-run')
         self.assertEqual(code, 0, payload)
         self.assertEqual(len(verified), 1)
         self.assertEqual(plan.call_count, 1)
@@ -278,7 +280,7 @@ class AgentRecoveryTests(unittest.TestCase):
             return original(path, *args, **kwargs)
         with patch.object(Path, 'read_text', record), \
              patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
-            code, payload = self.invoke('fetch', '--dry-run')
+            code, payload = self.invoke('pull', '--files-only', '--dry-run')
         self.assertEqual(code, 0, payload)
         self.assertEqual(reads.count('source.json'), 0)
         self.assertEqual(reads.count('links.json'), 0)
@@ -294,7 +296,7 @@ class AgentRecoveryTests(unittest.TestCase):
         reads.clear()
         with patch.object(Path, 'read_text', record), \
              patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
-            code, payload = self.invoke('fetch', '--dry-run')
+            code, payload = self.invoke('pull', '--files-only', '--dry-run')
         self.assertEqual(code, 0, payload)
         self.assertEqual(reads.count('source.json'), 1)
         self.assertEqual(reads.count('links.json'), 1)

@@ -431,6 +431,9 @@ class Store:
             require(isinstance(old, dict) and isinstance(old.get('path'), str))
             safe_archive_path(self.root, old['path'], root_resolved=True, verified_dirs=verified_dirs)
             require(_SHA256_RE.fullmatch(old['sha256']))
+            # A forced removal was reviewed against local content that no longer matches the
+            # registered digest; it is optional so in-flight entries written before it stay valid.
+            require(isinstance(entry.get('force', False), bool))
             new = entry.get('new')
             if new is not None:
                 require(isinstance(new, dict) and isinstance(new.get('path'), str))
@@ -732,9 +735,17 @@ class Store:
                 ):
                     raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
             if target.exists() or target.is_symlink():
-                if not matches_registered_file(
-                    target, old['sha256'], old_registered, verified_hashes=verified_hashes
-                ):
+                if entry.get('force') is True:
+                    # A forced removal never hydrates a dataless placeholder; a local file must
+                    # still hash to the digest reviewed at rm time before it is unlinked.
+                    verified = (is_dataless(target) and not target.is_symlink()) or _verify_file_sha256(
+                        target, old['sha256'], verified_hashes
+                    )
+                else:
+                    verified = matches_registered_file(
+                        target, old['sha256'], old_registered, verified_hashes=verified_hashes
+                    )
+                if not verified:
                     raise ArchiveIntegrityError('Cleanup target changed; existing file preserved')
                 target.unlink()
                 fsync_directory(target.parent)

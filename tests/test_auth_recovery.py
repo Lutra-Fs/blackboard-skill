@@ -183,10 +183,10 @@ def test_mixed_failure_keeps_auth_priority_and_stops_later_resources(tmp_path):
     assert sorted(ran) == list(range(service._DOWNLOAD_WORKERS))
 
 
-@pytest.mark.parametrize('boundary,recovery', [('capture', 'sync'), ('fetch', 'fetch')])
-def test_sync_error_solution_selects_existing_command_and_preserves_scope(tmp_path, boundary, recovery):
+@pytest.mark.parametrize('boundary,phase', [('capture', 'capture'), ('fetch', 'fetch')])
+def test_pull_error_solution_selects_the_phase_and_preserves_scope(tmp_path, boundary, phase):
     output = io.StringIO()
-    argv = ['sync', '_1_1', '--site', EXAMPLE_SITE.origin, '--root', str(tmp_path / 'course space'), '--kind', 'attachments',
+    argv = ['pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--root', str(tmp_path / 'course space'), '--kind', 'attachments',
             '--asset', 'attachments:fixture', '--browser-session', 'shared session', '--refresh']
     (tmp_path / 'course space').mkdir()
     with patch.object(service, 'Session'), \
@@ -198,7 +198,9 @@ def test_sync_error_solution_selects_existing_command_and_preserves_scope(tmp_pa
     error = json.loads(output.getvalue())['errors'][0]
     assert error['code'] == 'blackboard.browser_session_required'
     command = shlex.split(error['solution'].splitlines()[1])
-    assert command[2] == recovery
+    assert command[2] == 'pull'
+    assert ('--files-only' in command) == (phase == 'fetch')
+    assert ('_1_1' in command) == (phase == 'capture')
     parsed = cli.build_parser().parse_args(command[2:])
     assert parsed.browser_session == 'shared session' and not hasattr(parsed, 'browser_backend')
     assert parsed.root == tmp_path / 'course space'
@@ -211,11 +213,12 @@ def test_auth_resource_result_emits_stable_code_and_solution():
         {'status': 'failed', 'needs_action': False}, {'status': 'failed', 'needs_action': True}]}
     output = io.StringIO()
     with patch.object(cli, 'execute', return_value=(data, 4)), contextlib.redirect_stdout(output):
-        assert cli.main(['sync', '_1_1', '--root', '/tmp/course', '--browser-session', 'course-sync']) == 4
+        assert cli.main(['pull', '_1_1', '--root', '/tmp/course', '--browser-session', 'course-sync']) == 4
     payload = json.loads(output.getvalue())
     assert payload['data']['snapshot'] == 'snap'
     assert payload['errors'][0]['code'] == 'blackboard.browser_session_required'
-    assert shlex.split(payload['errors'][0]['solution'].splitlines()[1])[2] == 'fetch'
+    solution = shlex.split(payload['errors'][0]['solution'].splitlines()[1])
+    assert solution[2:4] == ['pull', '--files-only']
 
 
 @pytest.mark.parametrize('error_type', [OSError, KeyboardInterrupt])

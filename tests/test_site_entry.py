@@ -33,7 +33,7 @@ class SiteEntryTests(unittest.TestCase):
             self.assertEqual(Path(hint[1]), launcher)
             help_result = subprocess.run(hint + ['--help'], cwd=directory, capture_output=True, text=True)
             self.assertEqual(help_result.returncode, 0, help_result.stderr)
-            self.assertIn('capture', help_result.stdout)
+            self.assertIn('pull', help_result.stdout)
 
     def preview(self, course, *flags):
         with tempfile.TemporaryDirectory() as directory:
@@ -45,7 +45,7 @@ class SiteEntryTests(unittest.TestCase):
             with patch.object(service, 'Session', return_value=session) as factory, \
                     patch.object(service, 'RestCrawler', return_value=crawler), \
                     contextlib.redirect_stdout(output):
-                code = cli.main(['capture', course, '--root', directory, '--dry-run', *flags])
+                code = cli.main(['pull', course, '--root', directory, '--dry-run', *flags])
             return code, json.loads(output.getvalue()), factory
 
     def test_course_url_supplies_site_without_config(self):
@@ -127,11 +127,11 @@ class SiteEntryTests(unittest.TestCase):
         )
 
     def test_site_is_preserved_in_auth_repair_command(self):
-        args = cli.build_parser().parse_args(['sync', '_1_1', '--site', 'https://learn.internal', '--root', '/tmp/course'])
+        args = cli.build_parser().parse_args(['pull', '_1_1', '--site', 'https://learn.internal', '--root', '/tmp/course'])
         self.assertIn('--site https://learn.internal', cli.auth_solution(args))
 
     def test_advanced_config_repair_does_not_add_mutually_exclusive_site(self):
-        args = cli.build_parser().parse_args(['sync', '_1_1', '--site-config', '/tmp/site.json', '--root', '/tmp/course'])
+        args = cli.build_parser().parse_args(['pull', '_1_1', '--site-config', '/tmp/site.json', '--root', '/tmp/course'])
         args.site = site_config.from_origin('https://learn.internal')
         solution = cli.auth_solution(args)
         self.assertIn('--site-config ' + str(Path('/tmp/site.json').resolve()), solution)
@@ -172,7 +172,7 @@ class SiteEntryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = io.StringIO()
             with patch.object(service, 'request_get', side_effect=error.exception), contextlib.redirect_stdout(output):
-                code = cli.main(['request', 'get', '/learn/api/public/v1/courses/_1_1', '--root', directory])
+                code = cli.main(['get', '/learn/api/public/v1/courses/_1_1', '--root', directory])
             payload = json.loads(output.getvalue())
             self.assertEqual(code, 4)
             self.assertEqual(payload['errors'][0]['code'], 'blackboard.browser_session_required')

@@ -124,7 +124,8 @@ def capture(root: Path, course: str, session: Session | None, *, dry_run: bool =
             writer.publish_generation(generation)
         result = {'snapshot': generation, 'published': gate['safe_to_replace'], 'crawl': gate,
                   'outcome': 'complete' if gate['safe_to_replace'] else 'blocked',
-                  'next': 'fetch' if gate['safe_to_replace'] else 'capture again after resolving crawl errors'}
+                  'next': 'pull --files-only' if gate['safe_to_replace']
+                  else 'pull --pages-only again after resolving crawl errors'}
         db.run('capture', result, run_id=generation, status='complete' if gate['safe_to_replace'] else 'blocked')
         return result
 
@@ -141,7 +142,7 @@ def status(root: Path, *, site_config: SiteConfig | None = None) -> dict[str, An
             'snapshot': None,
             'readiness': 'no-snapshot',
             'ready': False,
-            'next_steps': [shlex.join([sys.executable, str(cli), 'capture', '<COURSE_URL>', '--root', str(root)])],
+            'next_steps': [shlex.join([sys.executable, str(cli), 'pull', '<COURSE_URL>', '--root', str(root)])],
         }
     pages = state.verify_snapshot(state.existing_tree, verify_page_files=False)
     if site_config and site_origin_mismatch(state.existing_tree, site_config):
@@ -202,7 +203,7 @@ def request_get(root: Path, path: str, *, site_config: SiteConfig | None = None)
     """Raw read-only GET of a site-relative JSON path through the cookie chain."""
     state = ArchiveState(root)
     if not state.existing_tree:
-        raise ArchiveIntegrityError('No published course tree; capture first')
+        raise ArchiveIntegrityError('No published course tree; pull first')
     site = resolve_site(site_config, state.existing_tree)
     if not path.startswith('/'):
         path = '/' + path

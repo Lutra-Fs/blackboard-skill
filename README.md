@@ -27,7 +27,7 @@ npx skills@latest add Lutra-Fs/blackboard-skill --skill blackboard --agent codex
 In Codex, give `$blackboard` a course URL and an archive directory:
 
 ```text
-Use $blackboard to sync https://learn.example.edu/ultra/courses/_123_1/outline
+Use $blackboard to pull https://learn.example.edu/ultra/courses/_123_1/outline
 into ~/course-archive using my signed-in browser.
 ```
 
@@ -58,17 +58,14 @@ Make the archive outside the repository:
 
 ```bash
 mkdir -p ../course-archive
-uv run scripts/blackboard_cli.py capture \
+uv run scripts/blackboard_cli.py pull \
   https://learn.example.edu/ultra/courses/_123_1/outline \
   --root ../course-archive
 ```
 
-When capture publishes a full snapshot, get its linked resources:
-
-```bash
-uv run scripts/blackboard_cli.py fetch \
-  --root ../course-archive
-```
+`pull` captures the pages, publishes the snapshot, and then fetches the linked files.
+Pass `--pages-only` to stop after the snapshot, or `--files-only` to fetch from the published snapshot without a course argument.
+Without a course argument, `pull` reuses the course recorded in the archive.
 
 Examine the archive without a browser:
 
@@ -78,11 +75,11 @@ uv run scripts/blackboard_cli.py files --root ../course-archive --format paths
 uv run scripts/blackboard_cli.py validate --root ../course-archive
 ```
 
-For a course ID, supply `--site https://learn.example.edu` on the first capture.
+For a course ID, supply `--site https://learn.example.edu` on the first pull.
 Later commands use the site recorded in the archive.
-Review and record archive changes with `change diff`, `change decide`, and `change remove-file`; preview each write with `--dry-run`.
-Use `uv run scripts/blackboard_cli.py --help` to see available commands.
-Use each command's `--help` to read its options.
+Review local edits with `status --diff`, record a resource decision with `decide`, and remove reviewed files with `rm`; preview each write with `--dry-run`.
+Use `uv run scripts/blackboard_cli.py --help` to see the seven verbs.
+Use each verb's `--help` to read its options.
 
 ## Find the instructions
 

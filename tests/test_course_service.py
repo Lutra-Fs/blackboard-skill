@@ -3,6 +3,7 @@ import contextlib
 import httpx
 import io
 import json
+import shlex
 import sys
 import tempfile
 import threading
@@ -101,13 +102,13 @@ class CourseTests(unittest.TestCase):
         with patch.object(svc, 'Session'), patch.object(svc, 'capture', return_value=blocked), \
                 patch.object(svc, 'fetch', side_effect=AssertionError('blocked capture must stop fetch')) as fetch, \
                 contextlib.redirect_stdout(output):
-            code = main(['sync', '_1_1', '--root', str(self.root)])
+            code = main(['pull', '_1_1', '--root', str(self.root)])
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(output.getvalue())['data']['snapshot'], 'candidate-id')
         fetch.assert_not_called()
     def capture(self, pages=None, errors=None):
         return svc.capture(self.root, '_1_1', None, pages=pages or [page()], source_status={'rest': {'errors':errors or []}}, site_config=EXAMPLE_SITE)
-    def preview(self, command, pages, rest_status):
+    def preview(self, flags, pages, rest_status):
         before = {str(p.relative_to(self.root)): p.read_bytes()
                   for p in self.root.rglob('*') if p.is_file()}
         crawler = MagicMock(rest_status=rest_status)
@@ -117,7 +118,7 @@ class CourseTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(svc, 'Session', return_value=session), patch.object(svc, 'RestCrawler', return_value=crawler), \
                 patch.object(svc, 'fetch') as fetch, contextlib.redirect_stdout(output):
-            code = main([command, '_1_1', '--site', EXAMPLE_SITE.origin, '--root', str(self.root), '--dry-run'])
+            code = main([*flags, '_1_1', '--site', EXAMPLE_SITE.origin, '--root', str(self.root), '--dry-run'])
         fetch.assert_not_called()
         after = {str(p.relative_to(self.root)): p.read_bytes()
                  for p in self.root.rglob('*') if p.is_file()}
@@ -128,9 +129,9 @@ class CourseTests(unittest.TestCase):
         return code, payload
 
     def test_capture_and_sync_dry_run_complete_is_success(self):
-        for command in ('capture', 'sync'):
-            with self.subTest(command=command):
-                code, payload = self.preview(command, [page()], {'errors': []})
+        for flags in (['pull'], ['pull', '--pages-only']):
+            with self.subTest(flags=flags):
+                code, payload = self.preview(flags, [page()], {'errors': []})
                 self.assertEqual(code, 0)
                 self.assertTrue(payload['ok'])
                 self.assertEqual(payload['data']['outcome'], 'complete')
@@ -142,10 +143,10 @@ class CourseTests(unittest.TestCase):
         cases = [([], {}, 'no-pages'),
                  ([page()], {'errors': [{'error': 'fixture failure'}]}, 'rest-errors'),
                  ([page()], {'pagination_truncated': True}, 'rest-pagination-truncated')]
-        for command in ('capture', 'sync'):
+        for flags in (['pull'], ['pull', '--pages-only']):
             for pages, rest_status, reason in cases:
-                with self.subTest(command=command, reason=reason):
-                    code, payload = self.preview(command, pages, rest_status)
+                with self.subTest(flags=flags, reason=reason):
+                    code, payload = self.preview(flags, pages, rest_status)
                     self.assertEqual(code, 3)
                     self.assertFalse(payload['ok'])
                     self.assertEqual(payload['data']['outcome'], 'blocked')
@@ -154,8 +155,8 @@ class CourseTests(unittest.TestCase):
 
     def test_capture_and_sync_dry_run_removal_is_complete(self):
         self.capture([page(), page('_2_1')])
-        for command in ('capture', 'sync'):
-            code, payload = self.preview(command, [page()], {'errors': []})
+        for flags in (['pull'], ['pull', '--pages-only']):
+            code, payload = self.preview(flags, [page()], {'errors': []})
             self.assertEqual(code, 0)
             self.assertTrue(payload['data']['crawl']['safe_to_replace'])
             self.assertTrue(payload['data']['crawl']['diff']['removed'])
@@ -180,14 +181,16 @@ class CourseTests(unittest.TestCase):
         self.assertEqual(code,3); self.assertFalse((self.root/'_blackboard').exists())
         svc.capture(self.root,'_1_1',None, dry_run=True,pages=[page()],source_status={'rest':{}}, site_config=EXAMPLE_SITE)
         self.assertFalse((self.root/'_blackboard').exists())
-    def test_status_on_new_root_returns_capture_guidance(self):
+    def test_status_on_new_root_returns_pull_guidance(self):
         out=io.StringIO()
         with contextlib.redirect_stdout(out): code=main(['status','--root',str(self.root)])
         payload=json.loads(out.getvalue())
         self.assertEqual(code,0)
         self.assertEqual(payload['data']['readiness'],'no-snapshot')
         self.assertFalse(payload['data']['ready'])
-        self.assertIn('capture', payload['data']['next_steps'][0])
+        hint = shlex.split(payload['data']['next_steps'][0])
+        self.assertEqual(hint[2:4], ['pull', '<COURSE_URL>'])
+        self.assertEqual(hint[4], '--root')
     def test_file_publication_recovery_and_annotations(self):
         self.capture()
         with Store(self.root,create=True) as db:
@@ -501,19 +504,19 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertEqual(code,0);self.assertEqual(data['readiness'],'partial');self.assertNotIn('schema_version',data)
         out,err=io.StringIO(),io.StringIO()
         with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-            code=main(['change','remove-file','--path','nosuch.pdf','--sha256','0'*64,'--reason','reviewed',
+            code=main(['rm','nosuch.pdf','--reason','reviewed',
                        '--root',str(self.root),'--format','data'])
         self.assertNotEqual(code,0);self.assertEqual(out.getvalue(),'')
         payload=json.loads(err.getvalue());self.assertEqual(payload['schema_version'],2);self.assertFalse(payload['ok'])
 
-    def test_request_get_returns_json_data(self):
+    def test_get_returns_json_data(self):
         self.capture()
         fetcher=MagicMock();fetcher.fetch_json.return_value={'courses': []}
         with patch.object(svc,'HttpFetcher',return_value=fetcher), \
              patch.object(svc,'CookieStore',return_value=MagicMock()) as store_cls, \
              patch.object(svc,'BrowserSession') as session_cls:
             out=io.StringIO()
-            with contextlib.redirect_stdout(out): code=main(['request','get','/learn/api/public/v1/courses','--root',str(self.root)])
+            with contextlib.redirect_stdout(out): code=main(['get','/learn/api/public/v1/courses','--root',str(self.root)])
         self.assertEqual(code,0)
         data=json.loads(out.getvalue())['data']
         self.assertEqual(data['data'],{'courses': []});self.assertEqual(data['path'],'/learn/api/public/v1/courses')
@@ -672,6 +675,152 @@ class JsonStateTests(unittest.TestCase):
         with contextlib.redirect_stdout(out): code = main(['status', '--root', str(self.root)])
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(out.getvalue())['data']['readiness'], 'damaged')
+
+class PullCliTests(unittest.TestCase):
+    """The flat pull verb: scope flags, course reuse, validation and recovery hints."""
+
+    setUp = CourseTests.setUp
+    tearDown = CourseTests.tearDown
+    capture = CourseTests.capture
+
+    def invoke(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main([*argv, '--root', str(self.root)])
+        return code, json.loads(out.getvalue())
+
+    def crawler(self, pages=None, errors=None):
+        crawler = MagicMock(rest_status={'errors': errors or []})
+        crawler.crawl.return_value = pages if pages is not None else [page()]
+        return crawler
+
+    def session_patch(self):
+        session = MagicMock()
+        session.transport.return_value = (None, None)
+        return patch.object(svc, 'Session', return_value=session)
+
+    def test_pull_without_course_reuses_the_published_archive(self):
+        self.capture()
+        session = MagicMock()
+        session.transport.return_value = (None, None)
+        with patch.object(svc, 'Session', return_value=session), \
+                patch.object(svc, 'RestCrawler', return_value=self.crawler()), \
+                patch.object(svc, 'capture', wraps=svc.capture) as capture, \
+                patch.object(svc, 'fetch', return_value={'outcome': 'complete'}) as fetch:
+            code, payload = self.invoke('pull')
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(capture.call_args.args[1], '_1_1')
+        fetch.assert_called_once()
+        self.assertIsNone(fetch.call_args.kwargs['archive'])
+        session.close.assert_called_once()
+
+    def test_pull_pages_only_runs_capture_only_and_reports_next(self):
+        with self.session_patch(), \
+                patch.object(svc, 'RestCrawler', return_value=self.crawler()), \
+                patch.object(svc, 'fetch', side_effect=AssertionError('pages-only must not fetch')):
+            code, payload = self.invoke('pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--pages-only')
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload['data']['published'])
+        self.assertEqual(payload['data']['next'], 'pull --files-only')
+        self.assertNotIn('results', payload['data'])
+        with self.session_patch(), \
+                patch.object(svc, 'RestCrawler', return_value=self.crawler(errors=[{'error': 'fixture'}])), \
+                patch.object(svc, 'fetch', side_effect=AssertionError('pages-only must not fetch')):
+            code, payload = self.invoke('pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--pages-only')
+        self.assertEqual(code, 3, payload)
+        self.assertEqual(payload['data']['next'], 'pull --pages-only again after resolving crawl errors')
+        self.assertIn('rerun pull --pages-only', payload['errors'][0]['solution'])
+
+    def test_pull_files_only_skips_capture_and_rejects_course(self):
+        self.capture()
+        with patch.object(svc, 'Session'), \
+                patch.object(svc, 'capture', side_effect=AssertionError('files-only must not capture')), \
+                patch.object(svc, 'fetch', return_value={'outcome': 'complete'}) as fetch:
+            code, payload = self.invoke('pull', '--files-only', '--kind', 'attachments')
+        self.assertEqual(code, 0, payload)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[1].kinds, ('attachments',))
+        self.assertIsNotNone(fetch.call_args.kwargs['archive'])
+        code, payload = self.invoke('pull', '--files-only', '_1_1')
+        self.assertEqual(code, 2)
+        self.assertIn('omit the course', payload['errors'][0]['message'])
+
+    def test_pull_without_course_on_a_new_archive_is_a_usage_error(self):
+        for argv in (['pull'], ['pull', '--pages-only']):
+            with self.subTest(argv=argv):
+                code, payload = self.invoke(*argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(payload['errors'][0]['message'], 'Specify a course URL or ID for a new archive')
+        self.assertFalse((self.root / '_blackboard').exists())
+
+    def test_pull_pages_only_rejects_file_flags(self):
+        for flag in (['--kind', 'attachments'], ['--asset', 'attachments:x'], ['--refresh'],
+                     ['--url', URL], ['--out', 'x.pdf'], ['--youtube-cookies-browser', 'firefox']):
+            with self.subTest(flag=flag), \
+                    patch.object(svc, 'Session', side_effect=AssertionError('grammar rejection must precede session work')):
+                code, payload = self.invoke('pull', '_1_1', '--pages-only', *flag)
+            self.assertEqual(code, 2, payload)
+            self.assertIn('--pages-only cannot be combined with', payload['errors'][0]['message'])
+            self.assertIn(flag[0], payload['errors'][0]['message'])
+
+    def test_pull_url_out_and_asset_rules(self):
+        code, payload = self.invoke('pull', '_1_1', '--url', URL)
+        self.assertEqual(code, 2)
+        self.assertIn('--url and --out must be supplied together', payload['errors'][0]['message'])
+        code, payload = self.invoke('pull', '_1_1', '--url', URL, '--out', 'x.pdf', '--asset', 'attachments:x')
+        self.assertEqual(code, 2)
+        self.assertIn('mutually exclusive', payload['errors'][0]['message'])
+
+    def test_pull_recovery_hints_name_the_interrupted_phase(self):
+        session = MagicMock()
+        session.transport.return_value = (None, None)
+        with patch.object(svc, 'Session', return_value=session), \
+                patch.object(svc, 'capture', side_effect=KeyboardInterrupt):
+            code, payload = self.invoke('pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--refresh', '--kind', 'attachments')
+        self.assertEqual(code, 130)
+        solution = shlex.split(payload['errors'][0]['solution'].splitlines()[-1])
+        self.assertEqual(solution[2:4], ['pull', '_1_1'])
+        self.assertNotIn('--refresh', solution)
+        self.assertNotIn('--files-only', solution)
+        self.assertIn('--kind', solution)
+        with patch.object(svc, 'Session', return_value=session), \
+                patch.object(svc, 'capture', return_value={'outcome': 'complete'}), \
+                patch.object(svc, 'fetch', side_effect=KeyboardInterrupt):
+            code, payload = self.invoke('pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--kind', 'attachments', '--refresh',
+                                        '--browser-session', 'shared')
+        self.assertEqual(code, 130)
+        solution = shlex.split(payload['errors'][0]['solution'].splitlines()[-1])
+        self.assertEqual(solution[2], 'pull')
+        self.assertIn('--files-only', solution)
+        self.assertNotIn('_1_1', solution)
+        self.assertNotIn('--refresh', solution)
+        self.assertIn('--kind', solution)
+        self.assertIn('shared', solution)
+
+    def test_pull_partial_solution_recommends_files_only(self):
+        self.capture()
+        with patch.object(svc, 'Session'), \
+                patch.object(svc, 'capture', return_value={'outcome': 'complete'}), \
+                patch.object(svc, 'fetch', return_value={'outcome': 'partial', 'results': [], 'gaps': []}):
+            code, payload = self.invoke('pull', '_1_1')
+        self.assertEqual(code, 1)
+        self.assertIn('rerun pull --files-only', payload['errors'][0]['solution'])
+
+    def test_pull_acquires_writer_lock_before_reading_course_tree(self):
+        from blackboard import archive_repository
+        from blackboard.cli_requests import LOCK_CONFLICT_EXIT_CODE
+        from blackboard.course_lock import CourseLock
+
+        self.capture()
+        with CourseLock(self.root, operation='pull'), \
+                patch.object(archive_repository, 'ArchiveState',
+                             side_effect=AssertionError('ArchiveState must not open before CourseLock')):
+            for argv in (('pull',), ('pull', '--files-only')):
+                with self.subTest(argv=argv):
+                    code, payload = self.invoke(*argv)
+                    self.assertEqual(code, LOCK_CONFLICT_EXIT_CODE, payload)
+                    self.assertEqual(payload['status'], 'locked')
+
 
 class AcquisitionTransactionTests(unittest.TestCase):
     setUp = CourseTests.setUp
@@ -1113,7 +1262,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with patch.object(svc, 'Session', side_effect=AssertionError('grammar rejection must precede session work')):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = main(['fetch', '--root', str(self.root), '--asset', key,
+                code = main(['pull', '--files-only', '--root', str(self.root), '--asset', key,
                              '--url', URL + '-other', '--out', 'other.pdf'])
         self.assertEqual(code, 2)
 
@@ -1913,7 +2062,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with patch.object(ArchiveState, '__init__', counted_archive_init), \
                 patch.object(Store, '__init__', counted_store_init), \
                 contextlib.redirect_stdout(output):
-            code = main(['fetch', '--root', str(self.root), '--kind', 'attachments', '--dry-run'])
+            code = main(['pull', '--files-only', '--root', str(self.root), '--kind', 'attachments', '--dry-run'])
         self.assertEqual(code, 0)
         self.assertEqual(archive_inits, 1)
         self.assertEqual(store_inits, 1)
@@ -1931,7 +2080,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 patch.object(svc, 'capture', return_value={'snapshot': 'new-snap', 'published': True, 'outcome': 'complete'}), \
                 patch.object(svc, 'fetch', side_effect=fake_fetch) as fetch_mock, \
                 contextlib.redirect_stdout(output):
-            code = main(['sync', '_1_1', '--root', str(self.root)])
+            code = main(['pull', '_1_1', '--root', str(self.root)])
         self.assertEqual(code, 0)
         fetch_mock.assert_called_once()
         self.assertIsNone(captured_kwargs.get('archive'))
