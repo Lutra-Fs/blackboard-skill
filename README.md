@@ -32,7 +32,7 @@ into ~/course-archive using my signed-in browser.
 ```
 
 To update the skill, run `npx skills@latest update blackboard`.
-The installer includes scripts and reference documents.
+The installer includes scripts and the skill instructions.
 Install a browser tool separately.
 
 ## Prepare the runtime
@@ -80,6 +80,7 @@ uv run scripts/blackboard_cli.py validate --root ../course-archive
 
 For a course ID, supply `--site https://learn.example.edu` on the first capture.
 Later commands use the site recorded in the archive.
+Review and record archive changes with `change diff`, `change decide`, and `change remove-file`; preview each write with `--dry-run`.
 Use `uv run scripts/blackboard_cli.py --help` to see available commands.
 Use each command's `--help` to read its options.
 
@@ -89,10 +90,6 @@ Use each command's `--help` to read its options.
 |---|---|
 | Choose an operation and examine completion | [Agent workflow](SKILL.md) |
 | Interpret contract terms and the result envelope | [Acquisition contract](SPEC.md) |
-| Restore browser access | [Authentication](references/authentication.md) |
-| Continue interrupted work or examine caption gaps | [Archive recovery](references/archive-state.md) |
-| Review resource decisions or remove an old file | [Change plans](references/change-plan.md) |
-| Configure reading-list or Panopto services | [Site configuration](references/site-configuration.md) |
 | Report a problem or hand over a contribution | [Contributing](CONTRIBUTING.md) |
 
 ## Do the offline tests

@@ -35,7 +35,7 @@ local    read archived pages/files when sufficient; archive inspection is offlin
 acquire  capture (pages only), sync (pages + files), fetch (fill existing gaps)
 inspect  status (coverage + gaps), files (paged inventory), validate (integrity + coverage)
 request  get (raw read-only JSON path through the browser session cookie chain)
-change   diff (review facts), apply PLAN.json (reviewed decisions/file disposition)
+change   diff (review facts), decide (record resource decisions), remove-file (remove a reviewed file)
 
 Complete against the requested scope: metadata publication is not file acquisition.
 Protected network requests use an externally authenticated ego-browser session.
@@ -60,7 +60,7 @@ def build_parser():
         'fetch': 'Fetch missing/failed resources from the current configured-site snapshot',
         'status': 'Read current snapshot and recent acquisition outcomes',
         'files': 'Query registered files and stable resource identities',
-        'change': 'Inspect changes or apply explicit resource/file decisions',
+        'change': 'Inspect changes, record resource decisions, or remove a reviewed file',
         'validate': 'Validate snapshot, state and registered files offline',
         'request': 'Raw read-only GET of a site-relative JSON path through the session cookie chain',
     }
@@ -70,7 +70,8 @@ def build_parser():
             site = sub.add_mutually_exclusive_group()
             site.add_argument('--site', help='Blackboard origin; unnecessary with a course URL or existing archive')
             site.add_argument('--site-config', type=Path,
-                             help='JSON site config; custom sites use an existing authenticated browser session')
+                             help='JSON site config (keys: origin, trusted_hosts, trusted_host_suffixes, '
+                                  'leganto_origin, panopto_origin, display_timezone, ultra_supported)')
             sub.add_argument('--root', type=Path, required=True, help='Existing course directory')
         if name == 'files':
             sub.add_argument('--format', choices=('json','data','paths'), default='json',
@@ -98,16 +99,33 @@ def build_parser():
                              help='Optional yt-dlp browser name used only after a public-caption attempt fails')
         if name == 'change':
             actions = sub.add_subparsers(dest='change_action', required=True)
-            for action in ('diff', 'apply'):
-                child = actions.add_parser(action, help='Inspect change facts' if action == 'diff' else 'Apply a change plan')
-                child.add_argument('--root', type=Path, required=True, help='Existing course directory')
-                child.add_argument('--format', choices=('json', 'data'), default='json')
-                if action == 'diff':
-                    child.add_argument('--verify-cloud', action='store_true',
-                                       help='Materialize and hash iCloud dataless files when checking local edits')
-                if action == 'apply':
-                    child.add_argument('plan', type=Path, help='Change plan JSON file')
-                    child.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
+            diff = actions.add_parser('diff', help='Inspect change facts')
+            diff.add_argument('--root', type=Path, required=True, help='Existing course directory')
+            diff.add_argument('--format', choices=('json', 'data'), default='json')
+            diff.add_argument('--verify-cloud', action='store_true',
+                              help='Materialize and hash iCloud dataless files when checking local edits')
+            decide = actions.add_parser('decide', help='Record explicit resource decisions')
+            decide.add_argument('--root', type=Path, required=True, help='Existing course directory')
+            decide.add_argument('--format', choices=('json', 'data'), default='json')
+            decide.add_argument('--asset', action='append', required=True,
+                                help='Stable resource ID; repeat for multiple resources')
+            decide.add_argument('--decision', choices=('fetch', 'unavailable', 'exclude'), required=True,
+                                help='fetch retries acquisition, unavailable keeps a gap, exclude moves the resource out of scope')
+            decide.add_argument('--reason', required=True, help='Content-grounded review reason')
+            decide.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
+            decide.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
+            remove = actions.add_parser('remove-file', help='Remove one reviewed archive file')
+            remove.add_argument('--root', type=Path, required=True, help='Existing course directory')
+            remove.add_argument('--format', choices=('json', 'data'), default='json')
+            remove.add_argument('--path', required=True, help='Course-relative path of the reviewed file')
+            remove.add_argument('--sha256', required=True, help='Reviewed 64-digit lowercase SHA-256')
+            remove.add_argument('--reason', required=True, help='Content-grounded review reason')
+            remove.add_argument('--replaced-by', help='Course-relative path of the reviewed replacement')
+            remove.add_argument('--replaced-by-sha256', help='Reviewed SHA-256 of the replacement')
+            remove.add_argument('--exclude-superseded', action='store_true',
+                                help='Exclude planned resources that own the removed file')
+            remove.add_argument('--snapshot', help='Require this published snapshot; rejects a stale review')
+            remove.add_argument('--dry-run', action='store_true', help='Validate and preview without writes')
         if name == 'validate':
             sub.add_argument('--deep', action='store_true',
                              help='Force full content verification including iCloud dataless files')
@@ -154,20 +172,28 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         from .archive_io import safe_archive_path
         safe_archive_path(root,args.out,label='attachment destination')
     if command == 'change':
-        from .course_changes import change_diff, apply_plan
+        from .course_changes import change_diff, decide_resources, remove_file
         if args.change_action == 'diff':
             return change_diff(root, verify_cloud=args.verify_cloud), 0
-        try:
-            plan = json.loads(args.plan.expanduser().read_text())
-        except (OSError, ValueError) as exc:
-            raise UsageError(f'Cannot read change plan: {exc}') from exc
         if args.dry_run:
-            return apply_plan(root, plan, dry_run=True), 0
+            if args.change_action == 'decide':
+                return decide_resources(root, args.asset, args.decision, args.reason,
+                                        snapshot=args.snapshot, dry_run=True), 0
+            return remove_file(root, args.path, args.sha256, args.reason,
+                               replaced_by=args.replaced_by, replaced_by_sha256=args.replaced_by_sha256,
+                               exclude_superseded=args.exclude_superseded,
+                               snapshot=args.snapshot, dry_run=True), 0
         from . import course_service as service
         from .course_lock import CourseLock
         service.ensure_writable(root)
-        with CourseLock(root, operation='change apply'):
-            return apply_plan(root, plan), 0
+        with CourseLock(root, operation=f'change {args.change_action}'):
+            if args.change_action == 'decide':
+                return decide_resources(root, args.asset, args.decision, args.reason,
+                                        snapshot=args.snapshot), 0
+            return remove_file(root, args.path, args.sha256, args.reason,
+                               replaced_by=args.replaced_by, replaced_by_sha256=args.replaced_by_sha256,
+                               exclude_superseded=args.exclude_superseded,
+                               snapshot=args.snapshot), 0
     if command == 'files':
         if args.limit < 1 or args.limit > 10000 or args.offset < 0:
             raise UsageError('--limit must be 1..10000 and --offset nonnegative')
@@ -251,8 +277,19 @@ def recovery_invocation(args: argparse.Namespace, recovery_command: str | None =
         argv.extend([args.method, args.path])
     if command == 'change':
         argv.append(args.change_action)
-        if args.change_action == 'apply':
-            argv.append(str(args.plan.expanduser().resolve()))
+        if args.change_action == 'decide':
+            for value in getattr(args, 'asset', None) or ():
+                argv.extend(['--asset', value])
+            argv.extend(['--decision', args.decision, '--reason', args.reason])
+        elif args.change_action == 'remove-file':
+            argv.extend(['--path', args.path, '--sha256', args.sha256, '--reason', args.reason])
+            if getattr(args, 'replaced_by', None):
+                argv.extend(['--replaced-by', args.replaced_by,
+                             '--replaced-by-sha256', args.replaced_by_sha256])
+            if getattr(args, 'exclude_superseded', False):
+                argv.append('--exclude-superseded')
+        if getattr(args, 'snapshot', None):
+            argv.extend(['--snapshot', args.snapshot])
     if getattr(args, 'site', None) and not getattr(args, 'site_config', None):
         site = args.site.origin if hasattr(args.site, 'origin') else args.site
         argv.extend(['--site', site])

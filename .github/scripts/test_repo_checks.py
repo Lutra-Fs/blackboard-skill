@@ -304,7 +304,7 @@ class CheckDocsTests(TempDirTestCase):
 
     def write_complete_repository(self, readme: str) -> None:
         self.write("README.md", readme)
-        for name in ("SKILL.md", "SPEC.md", "CONTRIBUTING.md", "references/change-plan.md"):
+        for name in ("SKILL.md", "SPEC.md", "CONTRIBUTING.md"):
             self.write(name, f"# {name}\n\n{self.VALID_EXAMPLE}")
 
     def test_tracked_but_deleted_markdown_is_skipped(self) -> None:
@@ -335,12 +335,12 @@ class CheckDocsTests(TempDirTestCase):
             self.assertEqual(check_docs.validate_links(self.root), [])
 
     def test_anchor_on_a_directory_is_reported(self) -> None:
-        (self.root / "references").mkdir()
-        self.write("README.md", "# Title\n\n[refs](references/#missing)\n\n[plain](references/)\n")
+        (self.root / "docs").mkdir()
+        self.write("README.md", "# Title\n\n[refs](docs/#missing)\n\n[plain](docs/)\n")
         with self.no_git():
             errors = check_docs.validate_links(self.root)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("broken heading anchor 'references/#missing' (target is not a file) at README.md:3", errors[0])
+        self.assertIn("broken heading anchor 'docs/#missing' (target is not a file) at README.md:3", errors[0])
 
     def test_unclosed_angle_target_keeps_its_last_character(self) -> None:
         text = "# Title\n\n[weird](<a.md)\n\n[closed](<other.md>)\n"
@@ -362,7 +362,7 @@ class CheckDocsTests(TempDirTestCase):
         )
         self.write_complete_repository(readme)
         examples, errors = check_docs.validate_cli_examples(self.root)
-        self.assertEqual(len(examples), 7)
+        self.assertEqual(len(examples), 6)
         self.assertEqual(len(errors), 2, errors)
         self.assertTrue(all(error.startswith("README.md:") for error in errors), errors)
         with self.no_git(), mock.patch.object(check_docs, "REPO_ROOT", self.root):
@@ -384,7 +384,7 @@ class CheckDocsTests(TempDirTestCase):
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 code = check_docs.main()
         self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
-        self.assertIn("OK: 5 Markdown files", stdout.getvalue())
+        self.assertIn("OK: 4 Markdown files", stdout.getvalue())
 
 
 class CheckImportsTests(TempDirTestCase):

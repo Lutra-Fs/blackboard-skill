@@ -204,11 +204,8 @@ class AgentRecoveryTests(unittest.TestCase):
             self.assertEqual(payload['data']['results'][0]['asset_id'], gap['asset_id'])
             code, selected = self.invoke('fetch', '--asset', gap['asset_id'])
             self.assertEqual(code, 0, selected)
-            plan = {'version': 1, 'base_snapshot': self.snapshot, 'resources': [{
-                'asset_id': gap['asset_id'], 'decision': 'exclude', 'reason': 'Outside requested scope'}]}
-            path = self.root / 'plan.json'
-            path.write_text(json.dumps(plan))
-            code, applied = self.invoke('change', 'apply', str(path))
+            code, applied = self.invoke('change', 'decide', '--asset', gap['asset_id'],
+                                        '--decision', 'exclude', '--reason', 'Outside requested scope')
             self.assertEqual(code, 0, applied)
             code, selected = self.invoke('fetch', '--asset', gap['asset_id'])
             self.assertEqual(code, 0, selected)

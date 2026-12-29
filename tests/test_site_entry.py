@@ -177,6 +177,18 @@ class SiteEntryTests(unittest.TestCase):
             self.assertEqual(code, 4)
             self.assertEqual(payload['errors'][0]['code'], 'blackboard.browser_session_required')
 
+    def test_unknown_site_config_field_lists_allowed_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'site.json'
+            path.write_text(json.dumps({'origin': 'https://learn.example.edu', 'colour': 'blue'}), encoding='utf-8')
+            with self.assertRaises(ValueError) as error:
+                site_config.load_site_config(path)
+        message = str(error.exception)
+        self.assertIn('unsupported fields: colour', message)
+        self.assertIn('allowed: display_timezone, leganto_origin, origin, panopto_origin, '
+                     'trusted_host_suffixes, trusted_hosts, ultra_supported', message)
+        self.assertNotIn('auth_mode', message)
+
     def test_only_browser_session_auth_mode_is_accepted(self):
         # The school-specific legacy label is no longer an alias: a config (or a
         # published tree) naming it is rejected instead of silently rerouted.

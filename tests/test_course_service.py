@@ -501,7 +501,8 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertEqual(code,0);self.assertEqual(data['readiness'],'partial');self.assertNotIn('schema_version',data)
         out,err=io.StringIO(),io.StringIO()
         with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-            code=main(['change','apply','nosuch.json','--root',str(self.root),'--format','data'])
+            code=main(['change','remove-file','--path','nosuch.pdf','--sha256','0'*64,'--reason','reviewed',
+                       '--root',str(self.root),'--format','data'])
         self.assertNotEqual(code,0);self.assertEqual(out.getvalue(),'')
         payload=json.loads(err.getvalue());self.assertEqual(payload['schema_version'],2);self.assertFalse(payload['ok'])
 
@@ -1076,10 +1077,8 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
     capture = CourseTests.capture
 
     def exclude(self, keys, reason):
-        from blackboard.course_changes import apply_plan
-        snapshot = svc.status(self.root)['snapshot']
-        return apply_plan(self.root, {'version': 1, 'base_snapshot': snapshot,
-                         'resources': [{'asset_id': key, 'decision': 'exclude', 'reason': reason} for key in keys]})
+        from blackboard.course_changes import decide_resources
+        return decide_resources(self.root, keys, 'exclude', reason)
 
     def test_fetch_skips_ignored_asset_before_refresh_range_probe_or_download(self):
         self.capture()

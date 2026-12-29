@@ -54,7 +54,7 @@ Use the [offline test instructions](README.md#do-the-offline-tests).
 Add a focused regression test when behavior changes.
 Document changes need no new tests.
 Keep tests independent of live browsers and network access.
-Update the contract or relevant reference when behavior changes.
+Update the contract or `SKILL.md` when behavior changes.
 CI enforces Conventional Commits on PR titles in [.github/workflows/conventional-commits.yml](.github/workflows/conventional-commits.yml).
 The same validator, [.github/scripts/check_conventional_commit.py](.github/scripts/check_conventional_commit.py), checks local commit messages through the `commit-msg` hook.
 
@@ -69,9 +69,9 @@ Put one instruction in each sentence.
 Put a condition before its action.
 Keep each paragraph on one topic.
 
-Keep contract definitions in `SPEC.md` and operational rules and terms in `SKILL.md` and `references/*.md`.
-Put branch-specific detail in the relevant reference.
-Give each reference a link and the condition that makes it useful.
+Keep contract definitions in `SPEC.md` and operational rules and terms in `SKILL.md`.
+Put command-specific detail in the command's `--help` output.
+Give each document a link and the condition that makes it useful.
 Run `python .github/scripts/check_docs.py` to validate local links and CLI examples.
 The checker lives in [.github/scripts/check_docs.py](.github/scripts/check_docs.py); CI runs it on every push and pull request.
 Install the hooks with `prek install` or `pre-commit install` to run all repository checks before each commit.

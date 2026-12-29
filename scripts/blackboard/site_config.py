@@ -7,6 +7,17 @@ from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 
+USER_ALLOWED_KEYS = (
+    "origin",
+    "trusted_hosts",
+    "trusted_host_suffixes",
+    "leganto_origin",
+    "panopto_origin",
+    "display_timezone",
+    "ultra_supported",
+)
+
+
 def _normalise_origin(value: str, *, label: str = "site origin") -> str:
     value = (value or "").strip()
     parsed = urlparse(value)
@@ -147,10 +158,17 @@ def from_origin(origin: str, *, auth_mode: str = "browser-session") -> SiteConfi
 
 
 def _from_mapping(data: dict[str, object]) -> SiteConfig:
-    allowed = {"origin", "auth_mode", "trusted_hosts", "trusted_host_suffixes", "leganto_origin", "panopto_origin", "display_timezone", "ultra_supported"}
-    unknown = set(data) - allowed
+    # ``auth_mode`` is accepted for trees published before the browser-only
+    # backend, but it is not a user-facing option.
+    unknown = set(data) - set(USER_ALLOWED_KEYS) - {"auth_mode"}
     if unknown:
-        raise ValueError("Site config contains unsupported fields: " + ", ".join(sorted(unknown)))
+        raise ValueError(
+            "Site config contains unsupported fields: "
+            + ", ".join(sorted(unknown))
+            + " (allowed: "
+            + ", ".join(sorted(USER_ALLOWED_KEYS))
+            + ")"
+        )
     origin = str(data.get("origin") or "").strip()
     if not origin:
         raise ValueError("Site config requires origin")

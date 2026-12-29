@@ -427,9 +427,15 @@ class Store:
             require(isinstance(identity.get('course_id'), str) and bool(identity['course_id']))
         require(isinstance(self._data.get('file_cleanup', []), list))
         for entry in self._data.get('file_cleanup', []):
-            for side in ('old', 'new'):
-                safe_archive_path(self.root, entry[side]['path'], root_resolved=True, verified_dirs=verified_dirs)
-                require(_SHA256_RE.fullmatch(entry[side]['sha256']))
+            old = entry.get('old')
+            require(isinstance(old, dict) and isinstance(old.get('path'), str))
+            safe_archive_path(self.root, old['path'], root_resolved=True, verified_dirs=verified_dirs)
+            require(_SHA256_RE.fullmatch(old['sha256']))
+            new = entry.get('new')
+            if new is not None:
+                require(isinstance(new, dict) and isinstance(new.get('path'), str))
+                safe_archive_path(self.root, new['path'], root_resolved=True, verified_dirs=verified_dirs)
+                require(_SHA256_RE.fullmatch(new['sha256']))
         for run in self._data['runs']:
             require(all(isinstance(run[k], str) for k in ('id', 'command', 'started_at', 'status')))
 
@@ -710,17 +716,21 @@ class Store:
         completed = []
         while self.cleanup_pending():
             entry = self.cleanup_pending()[0]
-            old, new = entry['old'], entry['new']
-            replacement = safe_archive_path(self.root, new['path'])
+            old = entry['old']
+            new = entry.get('new')
             target = safe_archive_path(self.root, old['path'])
             old_registered = self._files_by_path.get(old['path'])
-            new_registered = self._files_by_path.get(new['path'])
-            if not old_registered or not new_registered:
+            if not old_registered:
                 raise ArchiveIntegrityError('Cleanup references unregistered files')
-            if not matches_registered_file(
-                replacement, new['sha256'], new_registered, verified_hashes=verified_hashes
-            ):
-                raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
+            if new is not None:
+                replacement = safe_archive_path(self.root, new['path'])
+                new_registered = self._files_by_path.get(new['path'])
+                if not new_registered:
+                    raise ArchiveIntegrityError('Cleanup references unregistered files')
+                if not matches_registered_file(
+                    replacement, new['sha256'], new_registered, verified_hashes=verified_hashes
+                ):
+                    raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
             if target.exists() or target.is_symlink():
                 if not matches_registered_file(
                     target, old['sha256'], old_registered, verified_hashes=verified_hashes
@@ -735,7 +745,7 @@ class Store:
                 success = resource.get('success')
                 if success and old['path'] in success['paths']:
                     paths = [p for p in success['paths'] if p != old['path']]
-                    if any(f['path'] == new['path'] for f in resource['files']):
+                    if new is not None and any(f['path'] == new['path'] for f in resource['files']):
                         paths.append(new['path'])
                     if paths:
                         success['paths'] = list(dict.fromkeys(paths))

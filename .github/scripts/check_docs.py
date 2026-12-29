@@ -31,7 +31,7 @@ IGNORED_SCHEMES = frozenset({"http", "https", "mailto"})
 SHELL_LANGS = frozenset({"bash", "sh", "shell", "zsh"})
 STOP_TOKENS = frozenset({"&&", "||", ";", "|"})
 REQUIRED_DOCUMENTS = ("README.md", "SKILL.md", "SPEC.md", "CONTRIBUTING.md")
-REQUIRED_EXAMPLE_SOURCES = ("README.md", "SKILL.md", "references/change-plan.md")
+REQUIRED_EXAMPLE_SOURCES = ("README.md", "SKILL.md")
 
 
 def markdown_files(root: Path) -> list[Path]:
@@ -151,7 +151,7 @@ def validate_links(root: Path) -> list[str]:
                 errors.append(f"broken local link '{raw}' (target not found) at {rel}:{lineno}")
             elif parsed.fragment and not target.is_file():
                 # A fragment can only address a heading inside a file; a bare
-                # directory such as ``references/#missing`` hides a typo.
+                # directory such as ``docs/#missing`` hides a typo.
                 errors.append(f"broken heading anchor '{raw}' (target is not a file) at {rel}:{lineno}")
             elif parsed.fragment:
                 anchors.setdefault(target, heading_anchors(target.read_text(encoding="utf-8")))
@@ -247,8 +247,6 @@ def main() -> int:
     md_files = markdown_files(REPO_ROOT)
     rel_paths = {path.relative_to(REPO_ROOT).as_posix() for path in md_files}
     errors.extend(f"missing documented file: {required}" for required in REQUIRED_DOCUMENTS if required not in rel_paths)
-    if not any(path.startswith("references/") for path in rel_paths):
-        errors.append("no references/*.md documents found")
     link_count = sum(len(list(_local_links(path.read_text(encoding="utf-8")))) for path in md_files)
     if link_count == 0:
         errors.append("no local Markdown links found to validate")
