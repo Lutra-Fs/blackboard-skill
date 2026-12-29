@@ -11,7 +11,6 @@ one-off override in ``fetch`` and deliberately not a provider.
 from __future__ import annotations
 
 import contextlib
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -20,7 +19,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from .archive_io import ArchiveIntegrityError, safe_archive_path
 from .archive_repository import ArchiveState
 from .attachment_plan import plan_unique_attachments
-from .browser_backend import has_browser_method
 from .cli_requests import FetchRequest
 from .content_rules import (
     MAX_EMBEDDED_HTML_BYTES,
@@ -254,7 +252,6 @@ class ReadingListProvider(Provider):
             return rl.export_reading_list(browser, fetcher, replace(tool, course_root=stage),
                                           wait_seconds=2, retry_count=2, formats=(fmt,),
                                           site_config=ctx.site,
-                                          refresh_credentials=session.refresh_credentials,
                                           resolved_cache=ctx.reading_list_resolved)
         return export
 
@@ -271,7 +268,6 @@ class ExternalDocsProvider(Provider):
         def download(stage):
             return ext.download_document(
                 replace(doc, course_root=stage),
-                runner=ctx.runner,
                 fetcher=ctx.get_external_fetcher(),
             )
         return download
@@ -411,53 +407,32 @@ class PanoptoProvider(Provider):
     def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
         """Open one Panopto recording or archived LTI tool once to mint Panopto cookies.
 
-        Cookies are re-read at short intervals until the navigation turns them
-        over, for at most ``_AUTH_TIMEOUT_SECONDS``; the former fixed wait was
-        paid even when the cookies were already there.
+        Navigation and cookie polling run inside one ego-browser subprocess:
+        cookies are re-read at short intervals until the navigation turns them
+        over, for at most ``_AUTH_TIMEOUT_SECONDS``, and the result is injected
+        into the session's cookie store, which every Panopto fetch needs: a
+        fetcher without one could not carry the minted cookies at all.
         """
         if ctx.panopto_bootstrapped:
             return
         ctx.panopto_bootstrapped = True
         session = ctx.session_factory()
         browser, fetcher = session.transport()
+        cookie_store = getattr(fetcher, 'cookie_store', None)
+        if cookie_store is None:
+            raise ArchiveIntegrityError('Panopto auth bootstrap requires the session cookie store')
         tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
         target_url = tools[0]['href'] if tools else link.url
-        cookie_store = getattr(fetcher, 'cookie_store', None)
-        if (
-            cookie_store is not None
-            and has_browser_method(browser, 'open_and_poll_cookies')
-            and hasattr(cookie_store, 'domains')
-            and callable(getattr(cookie_store, 'update', None))
-        ):
-            match_url = pan.delivery_info_url(ctx.site)
-            cached_header_fn = getattr(cookie_store, 'cached_cookie_header', None)
-            previous_header = cached_header_fn(match_url) if callable(cached_header_fn) else None
-            cookies = browser.open_and_poll_cookies(
-                target_url,
-                list(cookie_store.domains),
-                match_url=match_url,
-                previous_header=previous_header,
-                timeout_seconds=_AUTH_TIMEOUT_SECONDS,
-                poll_interval_seconds=pan.POLL_INTERVAL_SECONDS,
-            )
-            cookie_store.update(cookies)
-            return
-        before = pan.panopto_cookie_header(fetcher, site_config=ctx.site)
-        browser.open(target_url)
-        refresh = getattr(session, 'refresh_credentials', None)
-        deadline = time.monotonic() + _AUTH_TIMEOUT_SECONDS
-        while True:
-            if callable(refresh):
-                refresh()
-            after = pan.panopto_cookie_header(fetcher, site_config=ctx.site)
-            # Without a cookie store nothing is observable; otherwise the stale
-            # cookies must differ before the navigation counts as minted.
-            if cookie_store is None or (after and after != before):
-                return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            time.sleep(min(pan.POLL_INTERVAL_SECONDS, remaining))
+        match_url = pan.delivery_info_url(ctx.site)
+        cookies = browser.open_and_poll_cookies(
+            target_url,
+            list(cookie_store.domains),
+            match_url=match_url,
+            previous_header=cookie_store.cached_cookie_header(match_url),
+            timeout_seconds=_AUTH_TIMEOUT_SECONDS,
+            poll_interval_seconds=pan.POLL_INTERVAL_SECONDS,
+        )
+        cookie_store.update(cookies)
 
     def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
         """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -281,24 +282,6 @@ class CookieFallbackTests(unittest.TestCase):
         self.assertIn("--cookies-from-browser", subtitle_calls[0])
         self.assertEqual(subtitle_calls[0][subtitle_calls[0].index("--cookies-from-browser") + 1], "firefox")
 
-    def test_fetch_transcript_wrapper_returns_single_language(self):
-        vtt = CaptionProjectionTests.SAMPLE_VTT
-
-        class FakeRunner:
-            def run(self, cmd, *, cwd=None, check=True, timeout=None):
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                out_prefix.with_name(f"{out_prefix.name}.en.vtt").write_text(vtt, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        fetched = yt.fetch_transcript(
-            "https://www.youtube.com/watch?v=abc123",
-            "en",
-            cookies_browser=None,
-            runner=FakeRunner(),
-        )
-        self.assertEqual(fetched, ("vtt", vtt))
-
-
 class YtdlpResolutionTests(unittest.TestCase):
     """yt-dlp stays behind the subprocess boundary and is resolved per invocation."""
 
@@ -399,8 +382,6 @@ class CookiesBrowserValidationTests(unittest.TestCase):
 
     def test_cli_rejects_a_bad_value_as_invalid_input_before_any_archive_work(self) -> None:
         import contextlib
-        import io
-        import json
 
         from blackboard import cli
         from blackboard import course_service as service
@@ -420,7 +401,6 @@ class CookiesBrowserValidationTests(unittest.TestCase):
 
     def test_cli_passes_a_valid_value_to_the_fetch_request(self) -> None:
         import contextlib
-        import io
 
         from blackboard import cli
         from blackboard import course_service as service

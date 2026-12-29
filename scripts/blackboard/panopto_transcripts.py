@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,8 +14,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
-from .browser_backend import has_browser_method
-from .fetch_errors import FetchError
+from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
@@ -28,24 +25,6 @@ if TYPE_CHECKING:
 
 
 POLL_INTERVAL_SECONDS = 0.25
-
-
-def poll_until(read: Callable[[], Any], *, budget: float) -> Any:
-    """Return the first non-None ``read()`` within ``budget`` seconds, else None.
-
-    The first read runs at once and later reads every ``POLL_INTERVAL_SECONDS``.
-    No sleep follows the last read, so a page that never settles costs at most
-    ``budget``.
-    """
-    deadline = time.monotonic() + budget
-    while True:
-        result = read()
-        if result is not None:
-            return result
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
 
 
 def captions_to_srt(captions_list: list[dict[str, Any]]) -> str:
@@ -261,10 +240,6 @@ def panopto_page_info_script() -> str:
 """
 
 
-def _links_on_page(info: dict[str, Any], *, site_config: SiteConfig) -> bool:
-    return bool(info.get("links")) or is_viewer_url(str(info.get("url") or ""), site_config=site_config)
-
-
 def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) -> list[PanoptoLink]:
     site = site_config
     links: dict[str, PanoptoLink] = {}
@@ -287,16 +262,6 @@ def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) ->
     return list(links.values())
 
 
-def _course_menu_ready(payload: Any) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if payload.get("panoptoTools"):
-        return True
-    if payload.get("settled") is True:
-        return True
-    return payload.get("classicStatus") == 200 and payload.get("ultraStatus") == 200
-
-
 def resolve_panopto_tool_links(
     browser: BrowserSession,
     root: Path,
@@ -308,65 +273,44 @@ def resolve_panopto_tool_links(
 ) -> list[PanoptoLink]:
     """Open one LTI tool and read its recording links once the page has settled.
 
-    The first read is used as is when it already answers. Later reads are
-    polled within ``wait_seconds * retry_count``; no sleep follows the last.
+    Navigation and polling run inside one ego-browser subprocess; reads repeat
+    within ``wait_seconds * retry_count`` until the page answers, and no sleep
+    follows the last read.
     """
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
         return []
     budget = wait_seconds * max(1, retry_count)
-    if has_browser_method(browser, "open_and_poll_json"):
-        panopto_origin = json.dumps(site.panopto_origin or "")
-        ready_js = (
-            "(data) => {"
-            " if (!data) return false;"
-            " if (Array.isArray(data.links) && data.links.length > 0) return true;"
-            f" const panoptoOrigin = {panopto_origin};"
-            " if (!panoptoOrigin || !matchesOrigin(data.url, panoptoOrigin)) return false;"
-            " try {"
-            "  const parsed = new URL(String(data.url));"
-            "  if (parsed.pathname !== '/Panopto/Pages/Viewer.aspx' && parsed.pathname !== '/Panopto/Pages/Embed.aspx') return false;"
-            "  return Boolean(parsed.searchParams.get('id') || parsed.searchParams.get('tid'));"
-            " } catch (_) { return false; }"
-            "}"
-        )
-        iframe_follow = {
-            "skip_origins": [site.panopto_origin] if site.panopto_origin else [],
-            "allow_origins": [site.panopto_origin] if site.panopto_origin else [],
-            "allow_origin_prefixes": [
-                {"origin": site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
-            ],
-        }
-        final_info, _ = browser.open_and_poll_json(
-            tool_url,
-            panopto_page_info_script(),
-            ready_js=ready_js,
-            timeout_seconds=budget,
-            poll_interval_seconds=POLL_INTERVAL_SECONDS,
-            iframe_follow=iframe_follow,
-        )
-        return _page_links(final_info, root, site_config=site) if isinstance(final_info, dict) else []
-
-    browser.open(tool_url)
-    info: dict[str, Any] = browser.eval_json(panopto_page_info_script())
-    if _links_on_page(info, site_config=site):
-        return _page_links(info, root, site_config=site)
-
-    # Blackboard wraps the LTI launch in a same-origin iframe. Navigating that
-    # iframe URL as the top page lets Panopto complete the redirect and render
-    # the sessions list where recording links are visible.
-    if not is_panopto_url(str(info.get("url", "")), site_config=site):
-        for iframe_src in info.get("iframes") or []:
-            if is_blackboard_url(iframe_src, prefixes=("/webapps/blackboard/execute/blti/",), site_config=site) or is_panopto_url(iframe_src, site_config=site):
-                browser.goto(iframe_src)
-                break
-
-    def settled() -> dict[str, Any] | None:
-        current: dict[str, Any] = browser.eval_json(panopto_page_info_script())
-        return current if _links_on_page(current, site_config=site) else None
-
-    final_info = poll_until(settled, budget=budget)
-    return _page_links(final_info, root, site_config=site) if final_info is not None else []
+    panopto_origin = json.dumps(site.panopto_origin or "")
+    ready_js = (
+        "(data) => {"
+        " if (!data) return false;"
+        " if (Array.isArray(data.links) && data.links.length > 0) return true;"
+        f" const panoptoOrigin = {panopto_origin};"
+        " if (!panoptoOrigin || !matchesOrigin(data.url, panoptoOrigin)) return false;"
+        " try {"
+        "  const parsed = new URL(String(data.url));"
+        "  if (parsed.pathname !== '/Panopto/Pages/Viewer.aspx' && parsed.pathname !== '/Panopto/Pages/Embed.aspx') return false;"
+        "  return Boolean(parsed.searchParams.get('id') || parsed.searchParams.get('tid'));"
+        " } catch (_) { return false; }"
+        "}"
+    )
+    iframe_follow = {
+        "skip_origins": [site.panopto_origin] if site.panopto_origin else [],
+        "allow_origins": [site.panopto_origin] if site.panopto_origin else [],
+        "allow_origin_prefixes": [
+            {"origin": site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
+        ],
+    }
+    final_info, _ = browser.open_and_poll_json(
+        tool_url,
+        panopto_page_info_script(),
+        ready_js=ready_js,
+        timeout_seconds=budget,
+        poll_interval_seconds=POLL_INTERVAL_SECONDS,
+        iframe_follow=iframe_follow,
+    )
+    return _page_links(final_info, root, site_config=site) if isinstance(final_info, dict) else []
 
 
 def discover_course_menu_panopto_links(
@@ -384,34 +328,24 @@ def discover_course_menu_panopto_links(
     tools = archived_panopto_tools(pages, site_config=site)
     if not tools:
         # The Ultra outline settles after navigation. Its menu was read once
-        # after ``wait_seconds``; it is now polled within that same budget.
+        # after ``wait_seconds``; it is polled within that same budget inside
+        # one ego-browser subprocess.
         outline_url = f"{site.origin}/ultra/courses/{course_id}/outline"
         menu_script = blackboard_course_menu_script(course_id)
-        if has_browser_method(browser, "open_and_poll_json"):
-            menu_info, _ = browser.open_and_poll_json(
-                outline_url,
-                menu_script,
-                ready_js=(
-                    "(data) => Boolean("
-                    "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
-                    " || data.settled === true"
-                    " || (data.classicStatus === 200 && data.ultraStatus === 200))"
-                    ")"
-                ),
-                timeout_seconds=wait_seconds,
-                poll_interval_seconds=POLL_INTERVAL_SECONDS,
-            )
-            tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
-        else:
-            browser.open(outline_url)
-
-            def _read_menu() -> list[dict[str, Any]] | None:
-                payload = browser.eval_json(menu_script)
-                if _course_menu_ready(payload):
-                    return list(payload.get("panoptoTools") or [])
-                return None
-
-            tools = poll_until(_read_menu, budget=wait_seconds) or []
+        menu_info, _ = browser.open_and_poll_json(
+            outline_url,
+            menu_script,
+            ready_js=(
+                "(data) => Boolean("
+                "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
+                " || data.settled === true"
+                " || (data.classicStatus === 200 && data.ultraStatus === 200))"
+                ")"
+            ),
+            timeout_seconds=wait_seconds,
+            poll_interval_seconds=POLL_INTERVAL_SECONDS,
+        )
+        tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
     for tool in tools:
         href = tool.get("href") or ""
         if not href:
@@ -419,44 +353,6 @@ def discover_course_menu_panopto_links(
         for link in resolve_panopto_tool_links(browser, root.resolve(), href, wait_seconds=wait_seconds, retry_count=retry_count, site_config=site):
             add_unique_link(links, link, site_config=site)
     return list(links.values())
-
-
-def delivery_script(video_id: str, is_tid: bool) -> str:
-    return f"""
-(() => {{
-  const videoId = {json.dumps(video_id)};
-  const isTid = {str(is_tid).lower()};
-  const makeBody = language => {{
-    if (isTid) {{
-      return language
-        ? `tid=${{encodeURIComponent(videoId)}}&getCaptions=true&language=${{encodeURIComponent(language)}}&responseType=json`
-        : `&tid=${{encodeURIComponent(videoId)}}&isLiveNotes=false&refreshAuthCookie=true&isActiveBroadcast=false&isEditing=false&isKollectiveAgentInstalled=false&isEmbed=false&responseType=json`;
-    }}
-    return language
-      ? `deliveryId=${{encodeURIComponent(videoId)}}&getCaptions=true&language=${{encodeURIComponent(language)}}&responseType=json`
-      : `deliveryId=${{encodeURIComponent(videoId)}}&isEmbed=true&responseType=json`;
-  }};
-  const post = body => {{
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', location.origin + '/Panopto/Pages/Viewer/DeliveryInfo.aspx', false);
-    xhr.setRequestHeader('accept', 'application/json, text/javascript, */*; q=0.01');
-    xhr.setRequestHeader('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
-    xhr.send(body);
-    if (xhr.status < 200 || xhr.status >= 300) {{
-      return {{ ErrorCode: xhr.status, ErrorMessage: xhr.responseText || xhr.statusText }};
-    }}
-    return JSON.parse(xhr.responseText);
-  }};
-  const delivery = post(makeBody(null));
-  const captions = [];
-  for (const item of (delivery?.Delivery?.AvailableCaptions || [])) {{
-    const language = item.Language;
-    const content = post(makeBody(language));
-    captions.push({{ language, content }});
-  }}
-  return JSON.stringify({{ ok: !delivery.ErrorCode, delivery, captions }});
-}})()
-"""
 
 
 _CAPTION_WORKERS = 4
@@ -528,10 +424,7 @@ def has_panopto_cookies(fetcher: Any, *, site_config: SiteConfig) -> bool:
 def _is_auth_fetch_error(exc: FetchError) -> bool:
     if exc.http_status == 401:
         return True
-    message = str(exc)
-    if "Redirect target rejected" in message or "non-JSON response" in message:
-        return True
-    return False
+    return exc.code in {"redirect_rejected", "non_json"}
 
 
 def _is_auth_delivery_error(delivery: Any) -> bool:

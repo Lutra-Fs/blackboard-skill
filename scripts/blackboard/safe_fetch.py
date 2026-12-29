@@ -19,10 +19,9 @@ from . import RUNTIME_DEPENDENCIES_HINT
 
 try:
     import httpx
-except ModuleNotFoundError as exc:  # offline commands never load this module
+except ModuleNotFoundError as exc:
     raise ModuleNotFoundError(f"Network acquisition needs httpx. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
-from .fetch_errors import FetchError, RateLimitedError
 from .url_policy import (
     _safe_https_host,
     is_public_ip_address,
@@ -34,6 +33,42 @@ from .url_policy import (
 from .browser_backend import SessionRequired
 
 
+class FetchError(RuntimeError):
+    """Raised when a bounded HTTP(S) transfer cannot be validated.
+
+    ``http_status`` carries the response status when one was received and
+    ``code`` names the structured reason for the failures callers branch on
+    (``redirect_rejected`` for a redirect target the policy refused,
+    ``non_json`` for a body that is not JSON).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retry_after: float | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.retry_after = retry_after
+        self.code = code
+
+
+class RateLimitedError(FetchError):
+    """Raised when the remote server rate-limits requests (HTTP 429) past retry bounds."""
+
+    def __init__(
+        self,
+        message: str = "HTTP 429 Too Many Requests",
+        *,
+        http_status: int = 429,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, http_status=http_status, retry_after=retry_after)
+
+
 def _at_origin(url: str, origin: str | None) -> bool:
     if not origin:
         return False
@@ -43,21 +78,6 @@ def _at_origin(url: str, origin: str | None) -> bool:
         return (a.scheme, a.hostname, a.port or default) == (b.scheme, b.hostname, b.port or default)
     except ValueError:
         return False
-
-
-def _allowed_target(url, policy, auth_origin, site):
-    selected = is_valid_http_url(url) and (
-        _at_origin(url, auth_origin) or bool(site and (
-            any(site.matches_origin(url, origin) for origin in site.cookie_origins())
-            or is_trusted_attachment_source_url(url, site_config=site))))
-    # Selected targets (the site origin, its integration origins, configured
-    # trusted attachment hosts) honour the operator's SiteConfig even when it
-    # names an internal or plain-HTTP host. Everything else — CDN redirect hops,
-    # external documents — must be a public HTTPS URL whose DNS answers are
-    # public too, so a hostname cannot rebind to loopback/private/link-local.
-    if not (selected or is_resolved_public_https_url(url)):
-        return False
-    return policy(url) or (selected and policy is is_safe_public_https_url)
 
 
 def _protected(url: str, origin: str | None) -> bool:
@@ -158,7 +178,7 @@ _HOP_STRIPPED_HEADERS = ("cookie", "authorization", "host")
 _BODY_STRIPPED_HEADERS = ("content-type", "content-length")
 # Redirect hops followed before giving up; the cap bounds cookie re-sending and
 # policy checks to a fixed number of hops.
-_MAX_REDIRECT_HOPS = 5
+_MAX_REDIRECT_HOPS = 10
 # A redirect or error body up to this size is drained so its pooled connection
 # stays reusable.
 _DRAIN_LIMIT = 65536
@@ -288,6 +308,11 @@ class HttpFetcher:
         return allowed
 
     def _is_allowed_target(self, url: str, policy: Callable[[str], bool]) -> bool:
+        # Selected targets (the site origin, its integration origins, configured
+        # trusted attachment hosts) honour the operator's SiteConfig even when it
+        # names an internal or plain-HTTP host. Everything else — CDN redirect hops,
+        # external documents — must be a public HTTPS URL whose DNS answers are
+        # public too, so a hostname cannot rebind to loopback/private/link-local.
         selected = is_valid_http_url(url) and (
             _at_origin(url, self.auth_origin) or bool(self.site and (
                 any(self.site.matches_origin(url, origin) for origin in self.site.cookie_origins())
@@ -341,6 +366,7 @@ class HttpFetcher:
         *,
         timeout: float,
         rejection: str,
+        rejection_code: str | None = None,
     ) -> httpx.Request:
         """Build one hop for *url*, which the URL policy has already approved."""
         try:
@@ -349,11 +375,11 @@ class HttpFetcher:
                 extensions={"timeout": httpx.Timeout(timeout).as_dict()},
             )
         except httpx.InvalidURL as exc:
-            raise FetchError(rejection) from exc
+            raise FetchError(rejection, code=rejection_code) from exc
         # httpx normalises URLs (IDNA, case, default ports). Policy ran on *url*,
         # so the wire request must still name the very same scheme, host, and port.
         if not _at_origin(str(request.url), url):
-            raise FetchError(rejection)
+            raise FetchError(rejection, code=rejection_code)
         return request
 
     def _build_request(
@@ -390,10 +416,10 @@ class HttpFetcher:
                 message = str(exc)
                 if message.startswith(_INVALID_LOCATION_PREFIX):
                     # A Location that cannot even be parsed is a target refused before dispatch.
-                    raise FetchError("Redirect target rejected before dispatch") from exc
+                    raise FetchError("Redirect target rejected before dispatch", code="redirect_rejected") from exc
                 # A pooled Keep-Alive connection the server closed idle fails
                 # like this before any response arrives: retry once on a fresh
-                # connection, as the hand-rolled pool this replaced did.
+                # connection.
                 if attempt > 1 or message != _STALE_CONNECTION_MESSAGE:
                     raise FetchError(f"HTTP transfer failed: {exc}") from exc
             except httpx.HTTPError as exc:
@@ -436,6 +462,7 @@ class HttpFetcher:
         return self._new_request(
             method, new_url, headers, content,
             timeout=timeout, rejection="Redirect target rejected before dispatch",
+            rejection_code="redirect_rejected",
         )
 
     def _open(
@@ -467,7 +494,7 @@ class HttpFetcher:
                 if _protected(current_url, self.auth_origin) and _login_target(new_url, self.auth_origin):
                     raise SessionRequired('Blackboard redirected a protected request to sign-in')
                 if not self._is_allowed_target(new_url, url_policy):
-                    raise FetchError("Redirect target rejected before dispatch")
+                    raise FetchError("Redirect target rejected before dispatch", code="redirect_rejected")
                 current = self._redirect_request(
                     current, response.status_code, new_url, from_url=current_url, timeout=timeout,
                 )
@@ -698,7 +725,7 @@ class HttpFetcher:
         except RecursionError as exc:
             raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise FetchError(f"non-JSON response: {exc}", http_status=http_status) from exc
+            raise FetchError(f"non-JSON response: {exc}", http_status=http_status, code="non_json") from exc
 
     def fetch_json(
         self,

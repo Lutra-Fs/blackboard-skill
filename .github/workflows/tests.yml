@@ -31,6 +31,8 @@ jobs:
         run: python scripts/blackboard_cli.py --help
       - name: Run static type check
         run: pyrefly check
+      - name: Check docs and CLI examples
+        run: python .github/scripts/check_docs.py
       - name: Run offline tests
         run: python -m pytest -q
 

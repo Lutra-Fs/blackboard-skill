@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import contextlib
 import http.server
 import json
 import sys
 import tempfile
 import threading
-import time
 import unittest
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -22,10 +19,11 @@ if str(SCRIPTS) not in sys.path:
 from blackboard import course_service as svc
 from blackboard import panopto_transcripts as pan
 from blackboard import providers
+from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.browser_backend import SessionRequired
 from blackboard.cli_requests import FetchRequest
 from blackboard.cookie_store import CookieStore
-from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.safe_fetch import HttpFetcher
 from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Page
 from http_fixture import start_local_http_server
@@ -63,27 +61,8 @@ def _sample_captions(video_id: str, language: str) -> list[dict]:
     ]
 
 
-@contextlib.contextmanager
-def virtual_clock() -> Iterator[tuple[MagicMock, list[float]]]:
-    """Make ``time.sleep`` advance ``time.monotonic`` instantly.
-
-    Yields the sleep mock and the virtual clock, so a test can assert the exact
-    intervals and the total time a poll loop spent.
-    """
-    now = [0.0]
-
-    def sleep(seconds: float) -> None:
-        now[0] += seconds
-
-    with (
-        patch.object(time, "sleep", side_effect=sleep) as sleep_mock,
-        patch.object(time, "monotonic", side_effect=lambda: now[0]),
-    ):
-        yield sleep_mock, now
-
-
 class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
-    def test_delivery_form_body_matches_delivery_script_for_id_and_tid(self) -> None:
+    def test_delivery_form_body_for_id_tid_and_caption_languages(self) -> None:
         # Delivery metadata bodies
         self.assertEqual(
             pan.delivery_form_body("abc-123/45", is_tid=False),
@@ -349,8 +328,9 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if mode == "error-code" and "fresh-panopto" not in cookie:
-                    body = json.dumps({"ErrorCode": 2, "ErrorMessage": "User is not logged in"}).encode("utf-8")
+                if mode in ("error-code", "error-code-401") and "fresh-panopto" not in cookie:
+                    code = 2 if mode == "error-code" else 401
+                    body = json.dumps({"ErrorCode": code, "ErrorMessage": "User is not logged in"}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -430,14 +410,13 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             cookies=cookies, fetcher=fetcher, session=session,
         )
 
-    def test_warm_cookies_12_recordings_zero_browser_calls_and_zero_sleep(self) -> None:
-        """Regression test: 12 recordings with warm cookies make 0 browser/sleep calls."""
+    def test_warm_cookies_12_recordings_make_no_browser_calls(self) -> None:
+        """Regression test: 12 recordings with warm cookies make 0 browser calls."""
         batch = self._batch_setup()
-        batch.browser.open.side_effect = AssertionError("browser.open must not be called on warm cookies")
-        batch.browser.eval_json.side_effect = AssertionError("browser.eval_json must not be called")
+        batch.browser.open_and_poll_cookies.side_effect = AssertionError("cookie poll must not run on warm cookies")
+        batch.browser.open_and_poll_json.side_effect = AssertionError("page poll must not run on warm cookies")
         try:
-            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                 patch.object(providers.time, "sleep", side_effect=AssertionError("time.sleep must not be called")):
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                 result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
             batch.fetcher.close()
@@ -447,8 +426,8 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         self.assertTrue(all(r["status"] == "downloaded" for r in result["results"]))
         # 12 metadata POSTs + 24 caption POSTs = 36 HTTP POSTs over Keep-Alive.
         self.assertEqual(batch.state["requests"], 36)
-        batch.browser.open.assert_not_called()
-        batch.browser.eval_json.assert_not_called()
+        batch.browser.open_and_poll_cookies.assert_not_called()
+        batch.browser.open_and_poll_json.assert_not_called()
 
     def test_expand_refreshes_credentials_after_live_discovery(self) -> None:
         site = EXAMPLE_SITE
@@ -487,37 +466,32 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         cookie_jar = {"items": []}  # No Panopto cookies initially.
         batch = self._batch_setup(auth_mode="401", cookie_jar=cookie_jar, cache_discovery=True)
 
-        def fake_open(url: str):
+        def fake_poll(url, cookie_urls, *, match_url, previous_header, timeout_seconds, poll_interval_seconds):
             cookie_jar["items"] = [
                 {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
             ]
+            return list(cookie_jar["items"])
 
-        batch.browser.open.side_effect = fake_open
-        refresh_calls = 0
-
-        def refresh():
-            nonlocal refresh_calls
-            refresh_calls += 1
-            batch.cookies.refresh()
-
+        batch.browser.open_and_poll_cookies.side_effect = fake_poll
+        refresh = MagicMock()
         batch.session.refresh_credentials = refresh
         try:
-            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                 patch.object(providers.time, "sleep") as sleep_mock:
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                 result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
             batch.fetcher.close()
 
         self.assertTrue(result["complete"], result)
         self.assertEqual(len(result["results"]), 12)
-        self.assertEqual(batch.browser.open.call_count, 1)
-        self.assertEqual(refresh_calls, 1)
-        # The navigation minted the cookies: the first read ends the bootstrap.
-        self.assertEqual(sleep_mock.call_count, 0)
+        # One compound cookie poll bootstraps the whole batch; its captured cookies are injected
+        # into the store, so no refresh subprocess is needed.
+        self.assertEqual(batch.browser.open_and_poll_cookies.call_count, 1)
+        refresh.assert_not_called()
+        self.assertEqual(batch.cookies.cached_cookie_header(pan.delivery_info_url(batch.site)), ".ASPXAUTH=fresh-panopto")
         self.assertEqual(batch.state["requests"], 36)
 
     def test_expired_cookies_bootstrap_once_for_all_auth_failure_modes(self) -> None:
-        for mode in ("401", "redirect", "html-login", "error-code"):
+        for mode in ("401", "redirect", "html-login", "error-code", "error-code-401"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 self.root = Path(tmp)
                 # Start with stale/expired Panopto cookies.
@@ -530,25 +504,27 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
                     auth_mode=mode, cookie_jar=cookie_jar, include_lti_tool=True, cache_discovery=True
                 )
 
-                def fake_open(url: str):
+                def fake_poll(url, cookie_urls, *, match_url, previous_header, timeout_seconds, poll_interval_seconds):
+                    # The poll starts from the stale cookie the store already holds.
                     cookie_jar["items"] = [
                         {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "127.0.0.1", "path": "/", "secure": False},
                     ]
+                    return list(cookie_jar["items"])
 
-                batch.browser.open.side_effect = fake_open
+                batch.browser.open_and_poll_cookies.side_effect = fake_poll
                 refresh_mock = MagicMock(side_effect=batch.cookies.refresh)
                 batch.session.refresh_credentials = refresh_mock
                 try:
-                    with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                         patch.object(providers.time, "sleep"):
+                    with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                         result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
                 finally:
                     batch.fetcher.close()
 
                 self.assertTrue(result["complete"], result)
                 self.assertEqual(len(result["results"]), 12)
-                self.assertEqual(batch.browser.open.call_count, 1)
-                self.assertEqual(refresh_mock.call_count, 1)
+                self.assertEqual(batch.browser.open_and_poll_cookies.call_count, 1)
+                self.assertEqual(batch.cookies.cached_cookie_header(pan.delivery_info_url(batch.site)), ".ASPXAUTH=fresh-panopto")
+                refresh_mock.assert_not_called()
 
     def test_unrecoverable_session_expiry_raises_session_required_and_halts_batch(self) -> None:
         batch = self._batch_setup(
@@ -556,9 +532,12 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             link_ids=[f"rec-{i:02d}" for i in range(1, 5)],
             cookie_value="still-expired",
         )
+        # The navigation never turns the cookies over: the poll hands back the same stale cookie.
+        batch.browser.open_and_poll_cookies.return_value = [
+            {"name": ".ASPXAUTH", "value": "still-expired", "domain": "127.0.0.1", "path": "/", "secure": False},
+        ]
         try:
-            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                 virtual_clock() as (sleep_mock, clock):
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                 result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
             batch.fetcher.close()
@@ -567,10 +546,11 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "needs-action")
         self.assertEqual(len(result["results"]), 1)
         self.assertTrue(result["results"][0]["needs_action"])
-        self.assertEqual(batch.browser.open.call_count, 1)
-        # Bootstrap polled the unchanged cookies for at most 2 s, then handed the failure back.
-        self.assertEqual(clock[0], 2.0)
-        self.assertEqual(sleep_mock.call_count, 8)
+        # One bounded cookie poll; the unchanged cookies hand the failure back.
+        batch.browser.open_and_poll_cookies.assert_called_once()
+        call = batch.browser.open_and_poll_cookies.call_args
+        self.assertEqual(call.kwargs["timeout_seconds"], providers._AUTH_TIMEOUT_SECONDS)
+        self.assertEqual(call.kwargs["poll_interval_seconds"], pan.POLL_INTERVAL_SECONDS)
         # Only 2 HTTP requests (initial attempt + post-bootstrap retry) for rec-01; none for rec-02..04.
         self.assertEqual(batch.state["requests"], 2)
 
@@ -579,8 +559,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             link_ids=["missing-rec", "good-rec"],
         )
         try:
-            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                 patch.object(providers.time, "sleep"):
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                 result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
             batch.fetcher.close()
@@ -592,7 +571,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         self.assertFalse(result["results"][0].get("needs_action", False))
         self.assertEqual(result["results"][0]["result"]["reason"], "Delivery not found")
         self.assertEqual(result["results"][1]["status"], "downloaded")
-        batch.browser.open.assert_not_called()
+        batch.browser.open_and_poll_cookies.assert_not_called()
 
     def test_permission_denied_403_and_messages_do_not_halt_batch(self) -> None:
         batch = self._batch_setup(
@@ -600,8 +579,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             cache_discovery=True,
         )
         try:
-            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]), \
-                 patch.object(providers.time, "sleep"):
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
                 result = svc.fetch(self.root, _fetch_request(), batch.session, site_config=batch.site)
         finally:
             batch.fetcher.close()
@@ -621,24 +599,10 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             self.assertFalse(row.get("needs_action", False), row)
             self.assertIn(expected_reason, row["result"]["reason"])
         self.assertEqual(result["results"][4]["status"], "downloaded")
-        batch.browser.open.assert_not_called()
-
-    def test_auth_error_classification_distinguishes_401_from_403_and_permission_denials(self) -> None:
-        self.assertTrue(pan._is_auth_fetch_error(FetchError("Unauthorized", http_status=401)))
-        self.assertTrue(pan._is_auth_fetch_error(FetchError("Redirect target rejected by site policy")))
-        self.assertTrue(pan._is_auth_fetch_error(FetchError("non-JSON response from Panopto")))
-        self.assertFalse(pan._is_auth_fetch_error(FetchError("Forbidden", http_status=403)))
-
-        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 401, "ErrorMessage": "Unauthorized"}))
-        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Session expired, please sign in"}))
-        self.assertTrue(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Authentication required"}))
-        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 403, "ErrorMessage": "Forbidden"}))
-        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "Access denied"}))
-        self.assertFalse(pan._is_auth_delivery_error({"ErrorCode": 2, "ErrorMessage": "You do not have access"}))
-
+        batch.browser.open_and_poll_cookies.assert_not_called()
 
 class PanoptoPollingTests(unittest.TestCase):
-    """Page reads and the auth bootstrap poll at short intervals; none sleeps blind."""
+    """Navigation and polling run inside one ego-browser subprocess per workflow."""
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -651,9 +615,16 @@ class PanoptoPollingTests(unittest.TestCase):
         self.recording_url = f"{self.site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-1"
 
     @staticmethod
-    def _browser(*reads: dict) -> SimpleNamespace:
-        """A browser whose page reads come from ``reads``; one more read fails the test."""
-        return SimpleNamespace(open=MagicMock(), goto=MagicMock(), eval_json=MagicMock(side_effect=list(reads)))
+    def _browser(page: dict | None | Exception) -> SimpleNamespace:
+        """A browser whose single compound poll answers with ``page``.
+
+        An ``Exception`` instance is raised by that one call, so a workflow that
+        must not poll at all fails loudly; any second call fails the test too.
+        """
+        return SimpleNamespace(
+            open_and_poll_json=MagicMock(side_effect=[(page, None)]),
+            open_and_poll_cookies=MagicMock(side_effect=AssertionError("page workflows never poll cookies")),
+        )
 
     def _launch_page(self) -> dict:
         return {"url": self.launch_url, "title": "Panopto", "links": [], "iframes": [self.iframe_url]}
@@ -669,64 +640,51 @@ class PanoptoPollingTests(unittest.TestCase):
             pages=pages or [], site_config=self.site,
         )
 
-    def test_tool_link_first_read_answers_without_sleep_or_second_read(self) -> None:
+    def test_tool_link_resolves_from_one_poll_bounded_by_the_wait_budget(self) -> None:
         browser = self._browser({"url": self.viewer_url, "title": "Lecture 1", "links": []})
-        with virtual_clock() as (sleep, _clock):
-            links = self._resolve(browser)
+        links = self._resolve(browser)
         self.assertEqual([(link.url, link.source_type) for link in links],
                          [(self.viewer_url, "course-menu-current-viewer")])
-        self.assertEqual(browser.eval_json.call_count, 1)
-        browser.goto.assert_not_called()
-        sleep.assert_not_called()
+        browser.open_and_poll_json.assert_called_once()
+        call = browser.open_and_poll_json.call_args
+        self.assertEqual(call.args[0], self.launch_url)
+        self.assertEqual(call.kwargs["timeout_seconds"], 4.0)  # 2 s x 2 retries
+        self.assertEqual(call.kwargs["poll_interval_seconds"], pan.POLL_INTERVAL_SECONDS)
 
-    def test_tool_link_enters_lti_iframe_then_polls_at_short_intervals(self) -> None:
-        pending = {"url": self.iframe_url, "title": "", "links": []}
-        settled = {"url": self.iframe_url, "title": "Recordings",
-                   "links": [{"text": "Lecture 1", "href": self.recording_url}]}
-        browser = self._browser(self._launch_page(), pending, settled)
-        with virtual_clock() as (sleep, _clock):
-            links = self._resolve(browser)
-        browser.goto.assert_called_once_with(self.iframe_url)
-        self.assertEqual(browser.eval_json.call_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [pan.POLL_INTERVAL_SECONDS])
-        self.assertEqual([(link.url, link.link_title, link.source_type) for link in links],
-                         [(self.recording_url, "Lecture 1", "course-menu-recordings")])
+    def test_tool_link_hands_the_lti_iframe_rules_to_the_single_script(self) -> None:
+        browser = self._browser(self._launch_page())
+        self._resolve(browser)
+        follow = browser.open_and_poll_json.call_args.kwargs["iframe_follow"]
+        self.assertEqual(follow["skip_origins"], [self.site.panopto_origin])
+        self.assertEqual(follow["allow_origins"], [self.site.panopto_origin])
+        self.assertEqual(follow["allow_origin_prefixes"], [
+            {"origin": self.site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
+        ])
 
-    def test_tool_link_unsettled_page_stops_at_budget_without_trailing_sleep(self) -> None:
-        launch = self._launch_page()
-        launch["iframes"] = []  # nothing to navigate into; the launch page never settles
-        browser = self._browser(*[launch] * 40)
-        with virtual_clock() as (sleep, clock):
-            links = self._resolve(browser)
-        self.assertEqual(links, [])
-        # One read per 0.25 s inside the 4 s budget (2 s x 2 retries), then the first read; no sleep after the last.
-        self.assertEqual(clock[0], 4.0)
-        self.assertEqual(browser.eval_json.call_count, 18)
-        self.assertEqual(sleep.call_count, 16)
+    def test_tool_link_timeout_returns_no_links_without_a_second_subprocess(self) -> None:
+        browser = self._browser(None)  # the page never settles inside the budget
+        self.assertEqual(self._resolve(browser), [])
+        browser.open_and_poll_json.assert_called_once()
+        self.assertEqual(browser.open_and_poll_json.call_args.kwargs["timeout_seconds"], 4.0)
 
-    def test_menu_tools_are_polled_within_the_former_single_wait(self) -> None:
+    def test_menu_tools_resolve_through_one_poll_within_the_single_wait(self) -> None:
         menu = {"courseId": "_1_1", "panoptoTools": [{"text": "Panopto", "href": self.launch_url}]}
-        browser = self._browser({"courseId": "_1_1", "panoptoTools": []}, menu)
-        with (
-            virtual_clock() as (sleep, _clock),
-            patch.object(pan, "resolve_panopto_tool_links",
-                         return_value=[pan.PanoptoLink(self.recording_url, course_root=self.root)]) as resolve,
-        ):
+        browser = self._browser(menu)
+        with patch.object(pan, "resolve_panopto_tool_links",
+                          return_value=[pan.PanoptoLink(self.recording_url, course_root=self.root)]) as resolve:
             links = self._discover(browser)
-        browser.open.assert_called_once_with(f"{self.site.origin}/ultra/courses/_1_1/outline")
-        self.assertEqual(browser.eval_json.call_count, 2)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [pan.POLL_INTERVAL_SECONDS])
+        browser.open_and_poll_json.assert_called_once()
+        call = browser.open_and_poll_json.call_args
+        self.assertEqual(call.args[0], f"{self.site.origin}/ultra/courses/_1_1/outline")
+        self.assertEqual(call.kwargs["timeout_seconds"], 2.0)
         resolve.assert_called_once()
         self.assertEqual([link.url for link in links], [self.recording_url])
 
-    def test_menu_without_panopto_tool_costs_only_the_former_single_wait(self) -> None:
-        browser = self._browser(*[{"courseId": "_1_1", "panoptoTools": []}] * 20)
-        with virtual_clock() as (sleep, clock):
-            links = self._discover(browser)
-        self.assertEqual(links, [])
-        self.assertEqual(clock[0], 2.0)
-        self.assertEqual(browser.eval_json.call_count, 9)
-        self.assertEqual(sleep.call_count, 8)
+    def test_menu_without_panopto_tool_costs_only_the_single_wait(self) -> None:
+        browser = self._browser(None)
+        self.assertEqual(self._discover(browser), [])
+        browser.open_and_poll_json.assert_called_once()
+        self.assertEqual(browser.open_and_poll_json.call_args.kwargs["timeout_seconds"], 2.0)
 
     def test_archived_tools_skip_the_menu_poll(self) -> None:
         page = Page(
@@ -734,55 +692,53 @@ class PanoptoPollingTests(unittest.TestCase):
             external_links=[{"text": "Panopto", "href": self.launch_url,
                              "kind": "lti_launch", "handle": "panopto", "placement_id": "_1173_1"}],
         )
-        browser = self._browser()  # any page read would fail the test
+        browser = self._browser(AssertionError("any page poll would fail the test"))
         with patch.object(pan, "resolve_panopto_tool_links", return_value=[]) as resolve:
             links = self._discover(browser, pages=[page])
         self.assertEqual(links, [])
-        browser.open.assert_not_called()
-        browser.eval_json.assert_not_called()
+        browser.open_and_poll_json.assert_not_called()
         resolve.assert_called_once()
 
     def _bootstrap(
-        self, before: str, *, minted: str | None = None, cookie_store: bool = True,
-    ) -> tuple[SimpleNamespace, MagicMock, MagicMock, list[float]]:
-        """Run one bootstrap whose cookies read as ``before`` and turn into ``minted`` on navigation."""
-        jar = {"value": before}
-
-        def open_recording(url: str) -> None:
-            self.assertEqual(url, self.viewer_url)
-            if minted is not None:
-                jar["value"] = minted
-
-        browser = SimpleNamespace(open=MagicMock(side_effect=open_recording))
-        store = SimpleNamespace(cookie_header=MagicMock(side_effect=lambda _url: jar["value"]))
-        fetcher = SimpleNamespace(cookie_store=store if cookie_store else None)
+        self, cookies: list[dict], *, cookie_store: bool = True,
+    ) -> tuple[SimpleNamespace, CookieStore | None, MagicMock]:
+        """Run one bootstrap whose compound cookie poll returns ``cookies``."""
+        browser = SimpleNamespace(open_and_poll_cookies=MagicMock(return_value=cookies))
+        store = None
+        if cookie_store:
+            store = CookieStore(browser, domains=self.site.cookie_origins())
+            store.update([{"name": ".ASPXAUTH", "value": "stale", "domain": "example.au.panopto.com",
+                           "path": "/", "secure": True}])
+        fetcher = SimpleNamespace(cookie_store=store)
         refresh = MagicMock()
         session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh)
         ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=self.site, request=FetchRequest(),
                                      snapshot="snap-1", session_factory=lambda: session)
-        with virtual_clock() as (sleep, clock):
-            providers.PanoptoProvider().bootstrap_auth(ctx, pan.PanoptoLink(self.viewer_url, course_root=self.root))
-        return browser, refresh, sleep, clock
+        providers.PanoptoProvider().bootstrap_auth(ctx, pan.PanoptoLink(self.viewer_url, course_root=self.root))
+        return browser, store, refresh
 
-    def test_bootstrap_leaves_once_the_navigation_mints_cookies(self) -> None:
-        # Cookies absent before, or stale before: the first read after the navigation ends the wait.
-        for before in ("", ".ASPXAUTH=stale"):
-            with self.subTest(before=before):
-                _browser, refresh, sleep, _clock = self._bootstrap(before, minted=".ASPXAUTH=fresh")
-                refresh.assert_called_once()
-                sleep.assert_not_called()
+    def test_bootstrap_polls_cookies_once_and_injects_the_result_into_the_store(self) -> None:
+        fresh = [{"name": ".ASPXAUTH", "value": "fresh", "domain": "example.au.panopto.com", "path": "/", "secure": True}]
+        browser, store, refresh = self._bootstrap(fresh)
+        assert store is not None
+        browser.open_and_poll_cookies.assert_called_once()
+        call = browser.open_and_poll_cookies.call_args
+        self.assertEqual(call.args[0], self.viewer_url)
+        self.assertEqual(call.args[1], list(store.domains))
+        self.assertEqual(call.kwargs["match_url"], pan.delivery_info_url(self.site))
+        self.assertEqual(call.kwargs["previous_header"], ".ASPXAUTH=stale")
+        self.assertEqual(call.kwargs["timeout_seconds"], providers._AUTH_TIMEOUT_SECONDS)
+        self.assertEqual(call.kwargs["poll_interval_seconds"], pan.POLL_INTERVAL_SECONDS)
+        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(self.site)), ".ASPXAUTH=fresh")
+        refresh.assert_not_called()
 
-    def test_bootstrap_gives_up_after_two_seconds_when_cookies_do_not_turn_over(self) -> None:
-        _browser, refresh, sleep, clock = self._bootstrap(".ASPXAUTH=still-expired")
-        # One cookie read per 0.25 s up to the 2 s cap; no sleep after the last read.
-        self.assertEqual(refresh.call_count, 9)
-        self.assertEqual(clock[0], 2.0)
-        self.assertEqual(sleep.call_count, 8)
+    def test_bootstrap_without_a_cookie_store_fails_closed_without_a_browser_call(self) -> None:
+        """A fetcher without the session store could not carry minted cookies: a wiring error, not a sign-in."""
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            self._bootstrap([], cookie_store=False)
+        self.assertIn("requires the session cookie store", str(ctx.exception))
 
-    def test_bootstrap_without_cookie_store_does_not_wait(self) -> None:
-        _browser, refresh, sleep, _clock = self._bootstrap("", cookie_store=False)
-        refresh.assert_called_once()
-        sleep.assert_not_called()
+
 
 
 class PanoptoCaptionTimestampSafetyTests(unittest.TestCase):

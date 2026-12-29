@@ -246,7 +246,8 @@ class MetadataGenerationTests(unittest.TestCase):
             writer = MetadataWriter(state, "_1_1", run_id="run-description", site_config=EXAMPLE_SITE)
             writer.write_page_artifacts([page], {"status": "complete", "safe_to_replace": True})
 
-            loaded = state.load_published_pages()[0]
+            tree = archive_io.load_course_tree(state.course_tree_path, required=True)
+            loaded = state.load_tree_pages(tree)[0]
             self.assertEqual(loaded.description_text, "Write a lesson plan.")
             self.assertEqual(loaded.due_at, "2026-09-11T13:59:00.000Z")
             markdown = (root / "_blackboard/generations/run-description/pages/assessment/page.md").read_text(encoding="utf-8")

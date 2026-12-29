@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,7 @@ from blackboard.safe_fetch import (
     DownloadOutcome,
     FetchError,
     HttpFetcher,
+    RateLimitedError,
     filename_from_content_disposition,
 )
 from http_fixture import (
@@ -283,7 +285,6 @@ class EncodedDownloadTests(unittest.TestCase):
 
     def test_download_stream_errors_over_loopback_fail_cleanly_in_store_acquisition(self) -> None:
         import http.server
-        import json
         from blackboard.resource_store import Store
 
         class _MalformedHandler(http.server.BaseHTTPRequestHandler):
@@ -457,6 +458,13 @@ class FetchJsonTests(unittest.TestCase):
         with self.assertRaises(FetchError) as ctx:
             fetcher.fetch_json("https://learn.example.edu/api")
         self.assertIn("non-JSON", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "non_json")
+        self.assertEqual(ctx.exception.http_status, 200)
+
+    def test_fetch_error_code_is_none_unless_a_structured_reason_applies(self) -> None:
+        self.assertIsNone(FetchError("HTTP transfer failed").code)
+        self.assertIsNone(FetchError("HTTP 404", http_status=404).code)
+        self.assertIsNone(RateLimitedError().code)
 
     def test_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
         from blackboard.panopto_transcripts import _is_auth_fetch_error
@@ -621,7 +629,6 @@ class FetchJsonTests(unittest.TestCase):
 
     def test_json_loopback_negotiates_gzip_and_reuses_keepalive_connection(self) -> None:
         import http.server
-        import json
 
         raw = {
             "get": json.dumps({"results": [{"id": i} for i in range(20)]}).encode("utf-8"),
@@ -699,7 +706,6 @@ class _CountingTcpListener:
 
     def __init__(self) -> None:
         import socket
-        import threading
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -778,7 +784,6 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
 
     def test_shorthand_ipv4_literals_never_open_socket(self) -> None:
         from blackboard import external_documents as ed
-        from blackboard import runtime
 
         listener = _CountingTcpListener()
         fetcher = HttpFetcher()
@@ -799,7 +804,7 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
                             fetcher.fetch_json(url)
                         self.assertIsNone(fetcher.probe(url))
                         doc = ed.ExternalDoc(url, course_root=out_dir, normalized_bucket="10_Week_01")
-                        res = ed.download_document(doc, runner=runtime.CommandRunner())
+                        res = ed.download_document(doc)
                         self.assertEqual(res["status"], "failed")
 
             self.assertEqual(listener.connections, 0)
@@ -924,9 +929,11 @@ class DnsRebindingTests(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FetchError) as ctx:
                         fetcher.download(f"{origin}/go", Path(tmp) / "out.pdf")
                     self.assertIn("Redirect target rejected before dispatch", str(ctx.exception))
+                    self.assertEqual(ctx.exception.code, "redirect_rejected")
                     with self.assertRaises(FetchError) as ctx:
                         fetcher.fetch_json(f"{origin}/go")
                     self.assertIn("Redirect target rejected before dispatch", str(ctx.exception))
+                    self.assertEqual(ctx.exception.code, "redirect_rejected")
                     self.assertIsNone(fetcher.probe(f"{origin}/go"))
                     # Offline variant: the hop is refused outright, so no request for the target is produced.
                     mock = ScriptedTransport(mock_response(302, headers={"Location": redirect_location[0]}))
@@ -1219,16 +1226,16 @@ class PostFormJsonTests(unittest.TestCase):
 class RedirectAndTransportInvariantTests(unittest.TestCase):
     """Hop-by-hop guarantees that httpx's own redirect handling would not give us."""
 
-    def test_five_redirect_hops_are_followed_and_the_sixth_is_refused(self) -> None:
+    def test_ten_redirect_hops_are_followed_and_the_eleventh_is_refused(self) -> None:
         def redirect_forever(request: httpx.Request) -> httpx.Response:
             return mock_response(302, headers={"Location": f"/hop-{len(mock.requests)}"})
 
-        def five_hops_then_ok(request: httpx.Request) -> httpx.Response:
+        def ten_hops_then_ok(request: httpx.Request) -> httpx.Response:
             if len(mock.requests) <= _MAX_REDIRECT_HOPS:
                 return mock_response(302, headers={"Location": "/next"})
             return mock_response(200, body=b'{"ok": true}')
 
-        mock = ScriptedTransport(five_hops_then_ok)
+        mock = ScriptedTransport(ten_hops_then_ok)
         self.assertEqual(
             HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start"), {"ok": True},
         )
@@ -1238,9 +1245,10 @@ class RedirectAndTransportInvariantTests(unittest.TestCase):
         with self.assertRaises(FetchError) as ctx:
             HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
         self.assertEqual(str(ctx.exception), "Too many HTTP redirects")
-        # The initial request plus five followed hops; the sixth target is never dispatched.
+        self.assertIsNone(ctx.exception.code)
+        # The initial request plus ten followed hops; the eleventh target is never dispatched.
         self.assertEqual(len(mock.requests), _MAX_REDIRECT_HOPS + 1)
-        self.assertEqual(_MAX_REDIRECT_HOPS, 5)
+        self.assertEqual(_MAX_REDIRECT_HOPS, 10)
 
     def test_method_and_body_follow_the_redirect_status(self) -> None:
         payload = "deliveryId=a"
@@ -1390,11 +1398,12 @@ class RedirectAndTransportInvariantTests(unittest.TestCase):
 
     def test_unparseable_location_is_a_rejected_redirect_target(self) -> None:
         # httpx cannot build a request for this Location; it must surface as our
-        # own redirect rejection (the phrase Panopto auth detection keys on).
+        # own structured redirect rejection (which Panopto auth detection keys on).
         mock = ScriptedTransport(mock_response(302, headers={"Location": "https://0177.0.0.1/x"}))
         with self.assertRaises(FetchError) as ctx:
             HttpFetcher(transport=mock.transport).fetch_json("https://example.com/start")
         self.assertEqual(str(ctx.exception), "Redirect target rejected before dispatch")
+        self.assertEqual(ctx.exception.code, "redirect_rejected")
         self.assertEqual(len(mock.requests), 1)
 
     def test_download_validates_content_length_and_content_encoding(self) -> None:
@@ -1501,8 +1510,6 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
         self.assertLessEqual(sleeps[0], 3.1)
 
     def test_sustained_429_trips_circuit_breaker_and_stops_subsequent_calls(self) -> None:
-        from blackboard.fetch_errors import RateLimitedError
-
         mock = ScriptedTransport(
             mock_response(429, headers={"Retry-After": "0"}),
             mock_response(429, headers={"Retry-After": "0"}),
@@ -1526,8 +1533,6 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
         self.assertEqual(len(mock.requests), sent_before_tripped)
 
     def test_oversized_retry_after_fails_fast_and_trips_immediately(self) -> None:
-        from blackboard.fetch_errors import RateLimitedError
-
         mock = ScriptedTransport(
             mock_response(429, headers={"Retry-After": "300"}),
             mock_response(200, body=b'{"never": true}'),

@@ -123,13 +123,13 @@ class AgentRecoveryTests(unittest.TestCase):
         session = SimpleNamespace(transport=lambda: (browser, fetcher), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
-             patch.object(providers.pan, 'save_transcripts', return_value={'status': 'failed', 'error': 'Recording unavailable'}), \
-             patch.object(providers.time, 'sleep'):
+             patch.object(providers.pan, 'save_transcripts', return_value={'status': 'failed', 'error': 'Recording unavailable'}):
             code, payload = self.invoke('fetch', '--asset', key)
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload['data']['results'][0]['asset_id'], key)
         fetcher.post_form_json.assert_called_once()
         browser.open.assert_not_called()
+        browser.open_and_poll_cookies.assert_not_called()
         session.close.assert_called_once()
 
     def test_post_discovery_failure_always_closes_owned_session(self):

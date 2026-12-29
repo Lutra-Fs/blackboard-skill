@@ -15,7 +15,8 @@ from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import ArchiveState, MetadataWriter
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
-from .fetch_errors import RateLimitedError
+from .browser_backend import BrowserSession
+from .cookie_store import CookieStore
 from .redaction import clean, redact_urls_for_error, stable_url
 from .resource_store import (
     Acquisition,
@@ -26,36 +27,11 @@ from .resource_store import (
     _acquisition_errors,
     _needs_action,
 )
+from .rest_crawler import RestCrawler
+from .safe_fetch import HttpFetcher, RateLimitedError, cdn_path_key
 from .sync_models import Attachment
 from .site_config import SiteConfig, from_origin, site_config_from_dict
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
-
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
-    'BrowserSession': ('.browser_backend', 'BrowserSession'),
-    'CookieStore': ('.cookie_store', 'CookieStore'),
-    'RestCrawler': ('.rest_crawler', 'RestCrawler'),
-    'HttpFetcher': ('.safe_fetch', 'HttpFetcher'),
-    'cdn_path_key': ('.safe_fetch', 'cdn_path_key'),
-}
-
-
-def __getattr__(name: str) -> Any:
-    target = _LAZY_ATTRS.get(name)
-    if target is not None:
-        import importlib
-        mod = importlib.import_module(target[0], __package__)
-        val = getattr(mod, target[1])
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _lazy(name: str) -> Any:
-    val = globals().get(name)
-    if val is not None:
-        return val
-    return __getattr__(name)
-
 
 def resolve_site(explicit: SiteConfig | None, tree: dict | None, *, course=None) -> SiteConfig:
     """Use the explicit site, published archive, or caller's course URL."""
@@ -110,12 +86,12 @@ class Session:
         self.site = site_config
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
-        self.browser = _lazy('BrowserSession')(session=options.browser_session or default_session)
+        self.browser = BrowserSession(session=options.browser_session or default_session)
         # Same-browser invariant by construction: the store reads cookies
         # through the very session object that navigates.
-        self.cookies = _lazy('CookieStore')(self.browser, domains=self.site.cookie_origins())
-        self.fetcher = _lazy('HttpFetcher')(cookie_store=self.cookies, auth_origin=self.site.origin,
-                                            site_config=self.site)
+        self.cookies = CookieStore(self.browser, domains=self.site.cookie_origins())
+        self.fetcher = HttpFetcher(cookie_store=self.cookies, auth_origin=self.site.origin,
+                                   site_config=self.site)
 
     def transport(self):
         """Return business transports without navigating or checking login."""
@@ -155,7 +131,7 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
         state.validate_tree_structure(state.existing_tree)
     if pages is None:
         _, fetcher = session.transport()
-        crawler = _lazy('RestCrawler')(fetcher, course_id, site_config=site)
+        crawler = RestCrawler(fetcher, course_id, site_config=site)
         pages = crawler.crawl()
         source_status = {'rest': crawler.rest_status}
     # Strip transient credentials from both structured metadata and body URLs.
@@ -203,11 +179,6 @@ def verify_snapshot(state, tree, *, verify_page_files: bool = True):
         if node.get('parent_id') != page.parent_id:
             raise ArchiveIntegrityError('Tree/source parent disagreement')
     return pages
-
-
-def read_files(root, key=None):
-    with Store(root) as db:
-        return db.files(key=key)
 
 
 def _resource_catalog(db, planned):
@@ -389,12 +360,12 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     url = site.origin.rstrip('/') + path
     # One short-lived session per call. This command cleans up its own task
     # group afterward; cookies remain in the browser profile.
-    browser = _lazy('BrowserSession')(session='blackboard-request')
+    browser = BrowserSession(session='blackboard-request')
     fetcher = None
     try:
-        cookies = _lazy('CookieStore')(browser, domains=site.cookie_origins())
-        fetcher = _lazy('HttpFetcher')(cookie_store=cookies, auth_origin=site.origin,
-                                       site_config=site)
+        cookies = CookieStore(browser, domains=site.cookie_origins())
+        fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin,
+                              site_config=site)
         result = fetcher.fetch_json(url, url_policy=site.matches_origin)
     finally:
         if fetcher is not None and hasattr(fetcher, 'close'):
@@ -436,7 +407,7 @@ def _revision_changed(prior, head, local_size):
     ``local_size`` is None when the probed length cannot be compared with the
     local file: an HTML wrapper's page length, or several registered files.
     """
-    remote = _lazy('cdn_path_key')(head.get('effective_url') or '')
+    remote = cdn_path_key(head.get('effective_url') or '')
     if prior.get('cdn_path') != remote:
         return True
     length = head.get('content_length')
@@ -608,9 +579,9 @@ def _prefetch_probes(db, ctx, work, registry):
     # before fanning out pure HTTP probes across worker threads.
     session = ctx.session_factory()
     cookies = getattr(session, 'cookies', None)
-    if cookies is not None and callable(getattr(cookies, 'cookie_header', None)):
+    if cookies is not None and callable(getattr(cookies, 'warm', None)):
         try:
-            cookies.cookie_header()
+            cookies.warm()
         except _acquisition_errors():
             return {}
     from concurrent.futures import ThreadPoolExecutor
@@ -709,8 +680,8 @@ def _warm_download_transport(ctx, kind: str, warmed: set[str]) -> None:
             try:
                 session = session_factory()
                 cookies = getattr(session, 'cookies', None)
-                if cookies is not None and callable(getattr(cookies, 'cookie_header', None)):
-                    cookies.cookie_header()
+                if cookies is not None and callable(getattr(cookies, 'warm', None)):
+                    cookies.warm()
             except _acquisition_errors():
                 pass
     elif kind == 'external-docs':

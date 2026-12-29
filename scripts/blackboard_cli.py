@@ -12,8 +12,8 @@
 The inline script metadata above (PEP 723) lists the runtime dependencies, so
 ``uv run scripts/blackboard_cli.py --help`` resolves them into an ephemeral
 environment on first use. A virtualenv that installed ``requirements-dev.txt``
-works too; ``python3`` without those packages keeps offline commands usable and
-reports the missing dependency when an operation needs it.
+works too; a bare ``python3`` without those packages stops with a hint pointing
+back at ``uv run``.
 """
 import sys
 

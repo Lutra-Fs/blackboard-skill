@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import cli
 from blackboard import course_service as service
 from blackboard import site_config
-from blackboard.safe_fetch import HttpFetcher, FetchError, _allowed_target
+from blackboard.safe_fetch import HttpFetcher, FetchError
 from blackboard.sync_models import Page
 from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, is_trusted_attachment_source_url
 from http_fixture import ScriptedTransport, mock_response
@@ -211,8 +211,12 @@ class SiteEntryTests(unittest.TestCase):
         viewer = site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=123&unused=1'
         self.assertEqual(canonical_viewer_url(viewer, site_config=site),
                          site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=123')
-        self.assertTrue(_allowed_target(list_url, is_safe_public_https_url, site.origin, site))
-        self.assertTrue(_allowed_target(viewer, is_safe_public_https_url, site.origin, site))
+        # Both integration origins are dispatchable exactly as configured (scheme and port).
+        mock = ScriptedTransport(lambda _request: mock_response(200, body=b'{}'))
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
+        self.assertEqual(fetcher.fetch_json(list_url), {})
+        self.assertEqual(fetcher.fetch_json(viewer), {})
+        self.assertEqual([str(request.url) for request in mock.requests], [list_url, viewer])
 
     def test_https_site_rejects_cleartext_http_on_trusted_hosts_and_suffixes(self):
         site = site_config.SiteConfig(
@@ -229,10 +233,13 @@ class SiteEntryTests(unittest.TestCase):
             'https://files.internal/reading.json',
             'https://files.example.edu/syllabus.pdf',
         )
+        allowed_mock = ScriptedTransport(lambda _request: mock_response(200, body=b'{}'))
+        allowed_fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=allowed_mock.transport)
         for url in https_urls:
             with self.subTest(allowed=url):
                 self.assertTrue(is_trusted_attachment_source_url(url, site_config=site))
-                self.assertTrue(_allowed_target(url, is_safe_public_https_url, site.origin, site))
+                self.assertEqual(allowed_fetcher.fetch_json(url), {})
+        self.assertEqual([str(request.url) for request in allowed_mock.requests], list(https_urls))
 
         mock = ScriptedTransport()
         fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
@@ -242,7 +249,6 @@ class SiteEntryTests(unittest.TestCase):
             for url in cleartext_urls:
                 with self.subTest(rejected=url):
                     self.assertFalse(is_trusted_attachment_source_url(url, site_config=site))
-                    self.assertFalse(_allowed_target(url, is_safe_public_https_url, site.origin, site))
                     with self.assertRaises(FetchError):
                         fetcher.fetch_json(url)
                     with self.assertRaises(FetchError):
@@ -281,15 +287,19 @@ class SiteEntryTests(unittest.TestCase):
             trusted_hosts=('files.local',),
             trusted_host_suffixes=('local.test',),
         )
-        for url in (
+        urls = (
             'http://learn.local:8080/bbcswebdav/xid-1',
             'http://files.local/syllabus.pdf',
             'http://cdn.local.test/syllabus.pdf',
             'https://files.local/syllabus.pdf',
-        ):
+        )
+        mock = ScriptedTransport(lambda _request: mock_response(200, body=b'{}'))
+        fetcher = HttpFetcher(auth_origin=site.origin, site_config=site, transport=mock.transport)
+        for url in urls:
             with self.subTest(url=url):
                 self.assertTrue(is_trusted_attachment_source_url(url, site_config=site))
-                self.assertTrue(_allowed_target(url, is_safe_public_https_url, site.origin, site))
+                self.assertEqual(fetcher.fetch_json(url), {})
+        self.assertEqual([str(request.url) for request in mock.requests], list(urls))
         self.assertFalse(is_trusted_attachment_source_url('https://learn.local:8080/bbcswebdav/xid-1', site_config=site))
 
 

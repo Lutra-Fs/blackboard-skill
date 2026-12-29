@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
@@ -92,24 +94,19 @@ class LinkDiscoveryTests(unittest.TestCase):
 
 class DryRunTests(unittest.TestCase):
     def test_dry_run_emits_planned_without_downloading(self) -> None:
-        from blackboard import runtime
-
-        runner = runtime.CommandRunner()
         doc = ed.ExternalDoc(
             "https://example.com/report.pdf",
             course_root=Path("/tmp/nonexistent-course"),
             normalized_bucket="12_Week_02",
             link_text="Report",
         )
-        result = ed.download_document(doc, runner=runner, dry_run=True)
+        result = ed.download_document(doc, dry_run=True)
         self.assertEqual(result["status"], "planned")
         self.assertEqual(result["bucket"], "12_Week_02")
         self.assertIn("destination", result)
 
 
 def _zip_bytes(entries: list[tuple[str, bytes | str]], *, encrypted: bool = False) -> bytes:
-    import io
-    import zipfile
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -131,8 +128,8 @@ def _zip_bytes(entries: list[tuple[str, bytes | str]], *, encrypted: bool = Fals
 
 
 class DownloadValidationTests(unittest.TestCase):
-    def test_valid_pdf_docx_epub_download_without_subprocess_and_emit_verified_evidence(self) -> None:
-        from unittest.mock import MagicMock, patch
+    def test_valid_pdf_docx_epub_download_and_emit_verified_evidence(self) -> None:
+        from unittest.mock import patch
         from blackboard import resource_store, safe_fetch
 
         valid_cases = [
@@ -156,17 +153,14 @@ class DownloadValidationTests(unittest.TestCase):
             with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
                 course_root = Path(tmpdir)
                 doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
-                runner = MagicMock()
-                runner.run.side_effect = AssertionError("CommandRunner.run must not be called")
 
                 def fake_download(_self, _url, dest, *, headers=None):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
                     Path(dest).write_bytes(payload)
 
                 with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
-                    result = ed.download_document(doc, runner=runner)
+                    result = ed.download_document(doc)
 
-                runner.run.assert_not_called()
                 self.assertEqual(result["status"], "downloaded")
                 self.assertEqual(result["mime"], expected_mime)
                 dest_path = Path(result["destination"])
@@ -180,27 +174,8 @@ class DownloadValidationTests(unittest.TestCase):
                 self.assertEqual(evidence["sha256"], result["sha256"])
                 self.assertEqual(evidence["size"], len(payload))
 
-    def test_download_document_allows_omitting_runner(self) -> None:
-        from unittest.mock import patch
-        from blackboard import safe_fetch
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            doc = ed.ExternalDoc(
-                "https://example.com/files/guide.pdf",
-                course_root=Path(tmpdir),
-                normalized_bucket="12_Week_02",
-            )
-
-            def fake_download(_self, _url, dest, *, headers=None):
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                Path(dest).write_bytes(b"%PDF-1.4\nok\n%%EOF\n")
-
-            with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
-                result = ed.download_document(doc)
-            self.assertEqual(result["status"], "downloaded")
-
     def test_rejects_html_login_wall_invalid_epub_and_unsupported_suffix(self) -> None:
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import patch
         from blackboard import safe_fetch
 
         invalid_cases = [
@@ -222,48 +197,16 @@ class DownloadValidationTests(unittest.TestCase):
             with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
                 course_root = Path(tmpdir)
                 doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
-                runner = MagicMock()
-                runner.run.side_effect = AssertionError("CommandRunner.run must not be called")
 
                 def fake_download(_self, _url, dest, *, headers=None):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
                     Path(dest).write_bytes(payload)
 
                 with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
-                    result = ed.download_document(doc, runner=runner)
+                    result = ed.download_document(doc)
 
-                runner.run.assert_not_called()
                 self.assertEqual(result["status"], "failed")
                 self.assertEqual(list(course_root.rglob("*.part")), [])
-
-    def test_same_content_existing_skips_without_overwriting(self) -> None:
-        from unittest.mock import patch
-        from blackboard import safe_fetch
-
-        payload = b"%PDF-1.4\nexisting\n%%EOF\n"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            course_root = Path(tmpdir)
-            dest = course_root / "12_Week_02" / "guide.pdf"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(payload)
-            orig_ino = dest.stat().st_ino
-            doc = ed.ExternalDoc(
-                "https://example.com/files/guide.pdf",
-                course_root=course_root,
-                normalized_bucket="12_Week_02",
-            )
-
-            def fake_download(_self, _url, target, *, headers=None):
-                Path(target).parent.mkdir(parents=True, exist_ok=True)
-                Path(target).write_bytes(payload)
-
-            with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
-                result = ed.download_document(doc)
-
-            self.assertEqual(result["status"], "skipped")
-            self.assertEqual(result["reason"], "same-content-existing")
-            self.assertEqual(dest.stat().st_ino, orig_ino)
-
 
 class FetcherLifecycleTests(unittest.TestCase):
     PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
@@ -278,7 +221,6 @@ class FetcherLifecycleTests(unittest.TestCase):
 
     def test_standalone_download_closes_local_fetcher_on_success(self) -> None:
         from unittest.mock import MagicMock, patch
-        from blackboard import runtime, safe_fetch
 
         fake_fetcher = MagicMock()
 
@@ -290,8 +232,8 @@ class FetcherLifecycleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             doc = self._make_doc(Path(tmpdir))
-            with patch.object(safe_fetch, "HttpFetcher", return_value=fake_fetcher) as ctor:
-                result = ed.download_document(doc, runner=runtime.CommandRunner())
+            with patch.object(ed, "HttpFetcher", return_value=fake_fetcher) as ctor:
+                result = ed.download_document(doc)
 
         self.assertEqual(result["status"], "downloaded")
         ctor.assert_called_once_with()
@@ -299,15 +241,15 @@ class FetcherLifecycleTests(unittest.TestCase):
 
     def test_standalone_download_closes_local_fetcher_on_fetch_error(self) -> None:
         from unittest.mock import MagicMock, patch
-        from blackboard import runtime, safe_fetch
+        from blackboard import safe_fetch
 
         fake_fetcher = MagicMock()
         fake_fetcher.download.side_effect = safe_fetch.FetchError("network down")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             doc = self._make_doc(Path(tmpdir))
-            with patch.object(safe_fetch, "HttpFetcher", return_value=fake_fetcher) as ctor:
-                result = ed.download_document(doc, runner=runtime.CommandRunner())
+            with patch.object(ed, "HttpFetcher", return_value=fake_fetcher) as ctor:
+                result = ed.download_document(doc)
 
         self.assertEqual(result["status"], "failed")
         self.assertIn("fetch-failed", result["reason"])
@@ -316,7 +258,7 @@ class FetcherLifecycleTests(unittest.TestCase):
 
     def test_shared_fetcher_is_reused_and_not_closed(self) -> None:
         from unittest.mock import MagicMock, patch
-        from blackboard import runtime, safe_fetch
+        from blackboard import safe_fetch
 
         shared = MagicMock()
 
@@ -332,9 +274,9 @@ class FetcherLifecycleTests(unittest.TestCase):
             root = Path(tmpdir)
             doc_ok = self._make_doc(root, "ok.pdf")
             doc_fail = self._make_doc(root, "fail.pdf")
-            with patch.object(safe_fetch, "HttpFetcher", side_effect=AssertionError("unexpected local fetcher")):
-                res_ok = ed.download_document(doc_ok, runner=runtime.CommandRunner(), fetcher=shared)
-                res_fail = ed.download_document(doc_fail, runner=runtime.CommandRunner(), fetcher=shared)
+            with patch.object(ed, "HttpFetcher", side_effect=AssertionError("unexpected local fetcher")):
+                res_ok = ed.download_document(doc_ok, fetcher=shared)
+                res_fail = ed.download_document(doc_fail, fetcher=shared)
 
         self.assertEqual(res_ok["status"], "downloaded")
         self.assertEqual(res_fail["status"], "failed")
@@ -343,11 +285,10 @@ class FetcherLifecycleTests(unittest.TestCase):
 
     def test_dry_run_does_not_allocate_fetcher(self) -> None:
         from unittest.mock import patch
-        from blackboard import runtime, safe_fetch
 
         doc = self._make_doc(Path("/tmp/nonexistent-course"))
-        with patch.object(safe_fetch, "HttpFetcher", side_effect=AssertionError("dry_run must not construct fetcher")):
-            result = ed.download_document(doc, runner=runtime.CommandRunner(), dry_run=True)
+        with patch.object(ed, "HttpFetcher", side_effect=AssertionError("dry_run must not construct fetcher")):
+            result = ed.download_document(doc, dry_run=True)
         self.assertEqual(result["status"], "planned")
 
     def test_course_fetch_reuses_one_unauthenticated_fetcher_and_closes_on_exit(self) -> None:
@@ -444,6 +385,7 @@ class FetcherLifecycleTests(unittest.TestCase):
             with (
                 patch.object(service, "BrowserSession", side_effect=AssertionError("must not start browser")),
                 patch.object(safe_fetch, "HttpFetcher", side_effect=AssertionError("dry_run must not allocate fetcher")),
+                patch.object(ed, "HttpFetcher", side_effect=AssertionError("dry_run must not construct fetcher")),
             ):
                 result = service.fetch(
                     root,

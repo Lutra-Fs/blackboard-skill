@@ -28,7 +28,6 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from blackboard import browser_backend
 from blackboard import panopto_transcripts
 from blackboard import reading_lists
 from blackboard import url_policy
@@ -647,15 +646,6 @@ class PanoptoPrivacyTests(unittest.TestCase):
             self.assertNotIn("secret", serialized)
             self.assertNotIn("token=secret", source["source_url"])
             self.assertEqual(set(captions[0]), {"Caption", "Time", "CaptionDuration"})
-
-
-class BrowserLeaseTests(unittest.TestCase):
-    def test_borrowed_session_is_not_closed(self) -> None:
-        # A non-owning (borrowed) session must not send a close command for
-        # the underlying tab when close() is called.
-        with mock.patch.object(browser_backend._EgoImpl, "close", side_effect=AssertionError("borrowed tab must not be closed")):
-            session = browser_backend.BrowserSession(session="fixture", borrowed=True)
-            session.close()  # must not raise or close the tab
 
 
 if __name__ == "__main__":

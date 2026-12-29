@@ -1,10 +1,14 @@
 from __future__ import annotations
 import contextlib
+import httpx
 import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import zipfile
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -259,7 +263,6 @@ class IntegrationOutcomeTests(unittest.TestCase):
         from blackboard import reading_lists as rl
 
         from collections import Counter
-        import zipfile
         self.capture()
         tool=rl.ReadingListTool(self.root,'_1_1','https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1')
         calls=Counter()
@@ -273,7 +276,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
                     z.writestr('[Content_Types].xml','<Types/>');z.writestr('xl/workbook.xml','<workbook/>')
             return {'status':'downloaded'}
         session=SimpleNamespace(login=lambda:None,fetcher=None,runner=MagicMock(),
-                                transport=lambda:(None,None),refresh_credentials=lambda:None)
+                                transport=lambda:(None,None))
         with patch.object(rl,'iter_archived_reading_list_tools',return_value=[tool]),patch.object(rl,'export_reading_list',side_effect=export):
             first=svc.fetch(self.root,args(kind=['reading-list']),session)
             second=svc.fetch(self.root,args(kind=['reading-list']),session)
@@ -282,7 +285,6 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
     def test_reading_list_fetch_caches_resolution_across_formats(self):
         from blackboard import reading_lists as rl
-        import zipfile
 
         self.capture()
         launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
@@ -290,12 +292,9 @@ class IntegrationOutcomeTests(unittest.TestCase):
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
         browser = SimpleNamespace(
-            open=MagicMock(),
-            eval_json=MagicMock(return_value={
-                'url': list_url,
-                'title': 'Reading List',
-                'citationCount': 1,
-            }),
+            open_and_poll_json=MagicMock(return_value=(
+                {'url': list_url, 'title': 'Reading List', 'citationCount': 1}, None,
+            )),
         )
         downloaded_urls: list[str] = []
 
@@ -310,41 +309,39 @@ class IntegrationOutcomeTests(unittest.TestCase):
                     z.writestr('xl/workbook.xml', '<workbook/>')
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-        refresh_credentials = MagicMock()
         session = SimpleNamespace(
             login=lambda: browser,
             fetcher=fetcher,
             runner=MagicMock(),
             transport=lambda: (browser, fetcher),
-            refresh_credentials=refresh_credentials,
         )
 
-        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
-             patch.object(rl.time, 'sleep') as sleep_mock:
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]):
             result = svc.fetch(self.root, args(kind=['reading-list']), session)
 
         self.assertTrue(result['complete'], result)
         self.assertEqual(len(result['results']), 2)
         self.assertEqual([r['status'] for r in result['results']], ['downloaded', 'downloaded'])
-        self.assertEqual(browser.open.call_count, 1)
-        self.assertEqual(browser.eval_json.call_count, 1)
-        self.assertEqual(refresh_credentials.call_count, 1)
-        # The launch had settled: the first read resolves it with no blind wait.
-        sleep_mock.assert_not_called()
+        # One compound poll resolves the launch; the second format reuses the cached resolution.
+        browser.open_and_poll_json.assert_called_once()
+        call = browser.open_and_poll_json.call_args
+        self.assertEqual(call.args[0], launch_url)
+        self.assertEqual(call.kwargs['timeout_seconds'], 4.0)
+        self.assertEqual(call.kwargs['poll_interval_seconds'], rl.POLL_INTERVAL_SECONDS)
+        self.assertIsNone(call.kwargs['cookie_urls'])  # no cookie store on the fetcher: nothing to capture
         self.assertEqual(len(downloaded_urls), 2)
         self.assertTrue(any('/ris/' in u for u in downloaded_urls))
         self.assertTrue(any('/excel/' in u for u in downloaded_urls))
 
     def test_reading_list_failed_resolution_not_cached_for_next_format(self):
         from blackboard import reading_lists as rl
-        import zipfile
 
         self.capture()
         launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
         list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
-        browser = SimpleNamespace(open=MagicMock(), eval_json=MagicMock())
+        browser = SimpleNamespace()  # resolve_leganto_list is patched below; the browser is never driven.
 
         def download(url, dest, *, url_policy=None, headers=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -353,13 +350,11 @@ class IntegrationOutcomeTests(unittest.TestCase):
                 z.writestr('xl/workbook.xml', '<workbook/>')
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-        refresh_credentials = MagicMock()
         session = SimpleNamespace(
             login=lambda: browser,
             fetcher=fetcher,
             runner=MagicMock(),
             transport=lambda: (browser, fetcher),
-            refresh_credentials=refresh_credentials,
         )
 
         with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
@@ -369,7 +364,6 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertEqual([r['status'] for r in result['results']], ['failed', 'downloaded'])
         self.assertEqual(resolve_mock.call_count, 2)
-        self.assertEqual(refresh_credentials.call_count, 1)
         self.assertEqual(fetcher.download.call_count, 1)
     def test_new_remote_revision_preserves_previous_file(self):
         self.capture();revision=['one']
@@ -403,8 +397,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
                   'kind':'panopto','url':pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE),'metadata':{}}]
         static=[{'asset_id':planned[0]['asset_id'],'kind':'panopto',
                  'url':planned[0]['url'],'metadata':{},'source':link}]
-        browser=SimpleNamespace(open=MagicMock(side_effect=AssertionError('should not open browser')),
-                                eval_json=MagicMock(side_effect=AssertionError('should not eval_json')))
+        browser=SimpleNamespace(open_and_poll_cookies=MagicMock(side_effect=AssertionError('should not poll cookies')))
         fetcher=SimpleNamespace(
             cookie_store=None,
             post_form_json=MagicMock(return_value={'Delivery':{'SessionName':'Lecture','AvailableCaptions':[]}}),
@@ -507,7 +500,6 @@ class IntegrationOutcomeTests(unittest.TestCase):
         session_cls.return_value.close.assert_called_once()
 
     def test_request_get_enforces_exact_origin_on_redirects(self):
-        import httpx
         from http_fixture import mock_response
         from blackboard.site_config import SiteConfig
 
@@ -1145,7 +1137,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         session.login.assert_not_called()
 
     def test_acquisition_reuses_verified_evidence_single_hash_and_testzip(self):
-        import zipfile
         from blackboard.content_rules import sha256_file as real_sha256_file
 
         self.capture()
@@ -1246,7 +1237,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertIn(str(self.root), published_path.read_text(encoding='utf-8'))
 
     def test_file_evidence_accepts_valid_zip_and_office_containers(self):
-        import zipfile
 
         containers = {
             'archive.zip': [('notes.txt', 'hello world')],
@@ -1272,8 +1262,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             file_evidence(missing_prefix)
 
     def test_file_evidence_and_validate_reject_high_ratio_zip_bomb(self):
-        import time
-        import zipfile
 
         bomb_path = self.root / 'bomb.zip'
         chunk = b'\x00' * (1024 * 1024)
@@ -1353,7 +1341,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         self.assertIn('ratio', str(ctx.exception).lower())
 
     def test_file_evidence_rejects_zip_exceeding_entry_count_limit(self):
-        import zipfile
 
         path = self.root / 'many.zip'
         with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1366,7 +1353,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
     def test_file_evidence_rejects_forged_zip_size_header_during_streaming(self):
         import struct
-        import zipfile
 
         bomb_path = self.root / 'forged.zip'
         uncompressed_size = 12 * 1024 * 1024
@@ -1398,7 +1384,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         self.assertIn('ratio', str(ctx.exception).lower())
 
     def test_file_evidence_rejects_corrupted_zip_member_crc(self):
-        import zipfile
 
         path = self.root / 'corrupt.zip'
         with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as zf:
@@ -1413,7 +1398,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             file_evidence(path)
 
     def test_file_evidence_validates_epub_container(self):
-        import zipfile
 
         valid_epub = self.root / 'book.epub'
         with zipfile.ZipFile(valid_epub, 'w', compression=zipfile.ZIP_STORED) as zf:
@@ -1441,7 +1425,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             file_evidence(not_a_zip)
 
     def test_validate_file_signature_rejects_encrypted_zip_office_and_epub_members(self):
-        import zipfile
 
         def _mark_encrypted(raw: bytes) -> bytes:
             data = bytearray(raw)
@@ -1471,8 +1454,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 with self.assertRaises(ArchiveIntegrityError):
                     resource_store.validate_file_signature(path)
 
-    def test_external_document_acquisition_hashes_once_without_subprocess(self):
-        import zipfile
+    def test_external_document_acquisition_hashes_once(self):
         from blackboard import external_documents as ed
         from blackboard import safe_fetch
         from blackboard.content_rules import sha256_file as real_sha256_file
@@ -1493,8 +1475,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             ('https://example.com/files/book.epub', buf_epub.getvalue(), '.epub'),
         ]
 
-        runner = MagicMock()
-        runner.run.side_effect = AssertionError('CommandRunner.run must not be called')
         doc_sha_calls: list[Path] = []
 
         def counted_sha256(path):
@@ -1513,23 +1493,20 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             with (
                 patch.object(safe_fetch.HttpFetcher, 'download', new=fake_download),
                 patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
-                patch.object(ed, 'sha256_file', side_effect=counted_sha256),
             ):
                 with Store(self.root, create=True) as db:
                     key = db.asset('external-docs', url)
                     with db.acquisition(key, 'snapshot') as acq:
                         doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='10_Week_01')
-                        acq.result = ed.download_document(doc, runner=runner)
+                        acq.result = ed.download_document(doc)
                     self.assertEqual(acq.outcome['status'], 'downloaded')
 
             self.assertEqual(len(doc_sha_calls), 1, f'Expected 1 sha256_file call for {suffix}, got {doc_sha_calls}')
 
-        runner.run.assert_not_called()
         state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
         self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
 
     def test_validate_skips_sha256_and_preserves_signature_checks(self):
-        import zipfile
 
         self.capture([page(attachments=False)])
         staged_pdf = self.root / 'staged.pdf'
@@ -1583,7 +1560,6 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
     @staticmethod
     def _make_zip_bytes(*, flag_bits_or: int = 0, compress_method: int | None = None) -> bytes:
         import struct
-        import zipfile
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_STORED) as zf:
@@ -2218,7 +2194,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         return captured['snapshot'], urls
 
     def test_attachments_download_concurrently_with_barrier(self):
-        import threading
 
         count = svc._DOWNLOAD_WORKERS
         _snap, urls = self._capture_attachments(count)
@@ -2250,7 +2225,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertEqual(len(db.files()), count)
 
     def test_external_docs_download_concurrently_with_private_stage(self):
-        import threading
 
         snap = self.capture()['snapshot']
         count = 3
@@ -2301,7 +2275,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertEqual(fetcher_created_on, [main_tid])
 
     def test_concurrent_downloads_preserve_original_work_order(self):
-        import threading
 
         count = svc._DOWNLOAD_WORKERS
         _snap, urls = self._capture_attachments(count)
@@ -2331,7 +2304,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertEqual([r['asset_id'] for r in res['results']], expected_ids)
 
     def test_concurrent_filename_collision_disambiguates_on_main_thread(self):
-        import threading
 
         _snap, urls = self._capture_attachments(2, same_name=True)
         barrier = threading.Barrier(2, timeout=5)
@@ -2355,8 +2327,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertEqual(bodies, {PDF + b'different-content-0', PDF + b'different-content-1'})
 
     def test_concurrent_needs_action_stops_submitting_and_drains_cleanly(self):
-        import threading
-        import time
         from blackboard.browser_backend import SessionRequired
 
         count = 10
@@ -2398,7 +2368,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
 
     def test_concurrent_unexpected_error_drains_active_futures_without_leaking_staging(self):
-        import threading
 
         count = svc._DOWNLOAD_WORKERS
         snap, urls = self._capture_attachments(count)
@@ -2434,9 +2403,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
 
     def test_concurrent_rate_limited_stops_submitting_and_drains_cleanly(self):
-        import threading
-        import time
-        from blackboard.fetch_errors import RateLimitedError
+        from blackboard.safe_fetch import RateLimitedError
 
         count = 8
         _snap, urls = self._capture_attachments(count)
@@ -2501,7 +2468,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
         self.assertEqual([r['status'] for r in results], ['downloaded', 'skipped'])
 
     def test_browser_backed_providers_stay_sequential(self):
-        import threading
 
         snap = self.capture()['snapshot']
         main_tid = threading.get_ident()
@@ -2545,7 +2511,6 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 self.assertEqual(threads_seen, {main_tid})
 
     def test_materialize_batches_checked_snapshot_and_runs_probes_concurrently(self):
-        import threading
         from blackboard import providers
 
         urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf' for i in range(svc._PROBE_WORKERS)]

@@ -1,9 +1,11 @@
 """Browser automation through ego-browser.
 
-BrowserSession provides open, goto, eval_text, eval_json, cookies and close.
-ego-browser is the sole backend: one ``ego-browser nodejs`` subprocess per
-operation, with the single subprocess boundary in :mod:`runtime`. Transport
-errors are scrubbed before reaching logs.
+ego-browser is the sole backend: :class:`BrowserSession` drives one task space
+with one ``ego-browser nodejs`` subprocess per operation, through the single
+subprocess boundary in :mod:`runtime`. Transport errors are scrubbed before
+reaching logs. Navigation and polling compound into a single script per
+workflow (``open_and_poll_json``, ``open_and_poll_cookies``), so integration
+callers need no tab plumbing and never sleep between subprocesses.
 """
 
 from __future__ import annotations
@@ -16,10 +18,6 @@ from typing import Any
 
 from .redaction import redact_urls_for_error
 from .runtime import CliResult, CommandRunner
-
-# Test/back-compat seam: the URL-redaction implementation lives in
-# ``redaction``; the backend calls it through this private name.
-_redact_urls_for_error = redact_urls_for_error
 
 
 class BrowserUnavailable(RuntimeError):
@@ -58,13 +56,10 @@ class SessionRequired(RuntimeError):
 # Subprocess plumbing
 # ---------------------------------------------------------------------------
 
-# Back-compat/test seam: the result shape is owned by runtime.
-_CliResult = CliResult
-
 _COMMAND_RUNNER = CommandRunner()
 
 
-def _run_cli(cmd: list[str], *, timeout: float, input_text: str | None = None) -> _CliResult:
+def _run_cli(cmd: list[str], *, timeout: float, input_text: str | None = None) -> CliResult:
     """Run one CLI command without raising; launch/timeout failures become results."""
     return _COMMAND_RUNNER.run_cli(cmd, timeout=timeout, input_text=input_text)
 
@@ -87,7 +82,7 @@ def _extract_marker(stdout: str, marker: str) -> tuple[bool, Any]:
     return False, None
 
 
-def _combined_output(result: _CliResult) -> str:
+def _combined_output(result: CliResult) -> str:
     """ego-browser's nodejs mode routes script ``console.log`` to stderr, so
     marker/result scanning always covers both streams."""
     return (result.stdout or "") + "\n" + (result.stderr or "")
@@ -110,60 +105,31 @@ def _resolve_tool() -> str | None:
     return found
 
 
-# ---------------------------------------------------------------------------
-# Health probe
-# ---------------------------------------------------------------------------
-
 _EGO_RESULT_MARKER = "__BB_RESULT__ "
-_EGO_PROBE_MARKER = "__BB_PROBE__"
-_EGO_PROBE_SCRIPT = (
-    'const task = await taskSpace("blackboard-probe");\n'
-    f'console.log("{_EGO_PROBE_MARKER} ego-ok");\n'
-    "try { await task.finish({ keep: [] }); } catch (e) {}\n"
-)
+_EGO_PAGE_LABEL = "p1"
 
 
-def probe_ego_health() -> dict[str, Any]:
-    """Roundtrip a minimal ego-browser script (create/reuse a probe task space).
-
-    Healthy = clean exit plus the probe marker (``console.log`` lands on
-    stderr in ego-browser's nodejs mode, so both streams are scanned).
-    """
-    tool = _resolve_tool()
-    if not tool:
-        return {"ok": False, "detail": "ego-browser CLI not found"}
-    result = _run_cli([tool, "nodejs"], timeout=20, input_text=_EGO_PROBE_SCRIPT)
-    combined = _combined_output(result)
-    ok = result.returncode == 0 and _EGO_PROBE_MARKER in combined
-    detail = "roundtrip ok" if ok else _excerpt(combined or f"exit {result.returncode}")
-    return {"ok": ok, "bin": tool, "detail": detail}
-
-
-# ---------------------------------------------------------------------------
-# ego-browser backend
-# ---------------------------------------------------------------------------
-
-class _EgoImpl:
-    """Drive ego-browser: one ``ego-browser nodejs`` subprocess per operation.
+class BrowserSession:
+    """One ego-browser task space, driven by one subprocess per operation.
 
     Each script re-acquires ``taskSpace(<session>)`` and the tracked page
     label; results are printed as a ``__BB_RESULT__ `` JSON marker line.
     ego-browser's nodejs mode routes script ``console.log`` to stderr, so
     markers are scanned across both output streams and unrelated noise cannot
-    corrupt them.
+    corrupt them. Construction never probes or launches a browser: the first
+    operation is the first subprocess.
     """
 
-    name = "ego"
-    default_label = "p1"
+    backend = "ego"
 
-    def __init__(self, *, session: str) -> None:
+    def __init__(self, *, session: str = "blackboard-sync") -> None:
         self.session = session
-        self.label = self.default_label
+        self._closed = False
 
     def _script(self, body: str) -> str:
         return (
             f"const task = await taskSpace({json.dumps(self.session)});\n"
-            f"const page = task.page({json.dumps(self.label)});\n"
+            f"const page = task.page({json.dumps(_EGO_PAGE_LABEL)});\n"
             f"{body}"
         )
 
@@ -176,46 +142,33 @@ class _EgoImpl:
         if result.returncode != 0:
             raise RuntimeError(
                 f"ego-browser {op} failed: "
-                f"{_redact_urls_for_error(_excerpt(combined))}"
+                f"{redact_urls_for_error(_excerpt(combined))}"
             )
         found, payload = _extract_marker(combined, _EGO_RESULT_MARKER)
         if not found or not isinstance(payload, dict):
             raise RuntimeError(
                 f"ego-browser {op} produced no result marker: "
-                f"{_redact_urls_for_error(_excerpt(combined))}"
+                f"{redact_urls_for_error(_excerpt(combined))}"
             )
         if not payload.get("ok", True):
             raise RuntimeError(
-                f"ego-browser {op} failed: {_redact_urls_for_error(_excerpt(payload.get('error')))}"
+                f"ego-browser {op} failed: {redact_urls_for_error(_excerpt(payload.get('error')))}"
             )
         return payload
 
-    def open(self, url: str) -> str:
-        body = (
-            f"await page.goto({json.dumps(url)}, "
-            '{timeout: 30000, waitUntil: "domcontentloaded"});\n'
-            'console.log("__BB_RESULT__ " + JSON.stringify({ok: true, url: String(await page.url())}));\n'
-        )
-        self._run("open", body, timeout=60)
-        return self.label
-
-    def goto(self, url: str) -> None:
-        self.open(url)
-
-    def eval_text(self, script: str) -> str:
-        body = (
-            f"const value = await page.evaluate({json.dumps(script)});\n"
-            'console.log("__BB_RESULT__ " + JSON.stringify({ok: true, value: value === undefined ? null : value}));\n'
-        )
-        payload = self._run("eval", body, timeout=90)
-        return _jsonish_to_text(payload.get("value"))
-
     def close(self) -> None:
+        """Finish the task space once; repeat calls and transport failures are no-ops."""
+        if self._closed:
+            return
+        self._closed = True
         body = (
             "try { await task.finish({keep: []}); } catch (e) {}\n"
             'console.log("__BB_RESULT__ " + JSON.stringify({ok: true}));\n'
         )
-        self._run("close", body, timeout=30)
+        try:
+            self._run("close", body, timeout=30)
+        except RuntimeError:
+            pass
 
     def cookies(self, urls: list[str]) -> list[dict[str, Any]]:
         """Read cookies for ``urls`` via the page's CDP passthrough."""
@@ -463,138 +416,6 @@ def _extract_valid_cookies(payload: dict[str, Any], *, op: str) -> list[dict[str
     if not isinstance(cookies, list):
         raise RuntimeError(
             f"ego-browser {op} returned no cookies: "
-            f"{_redact_urls_for_error(_excerpt(json.dumps(payload)))}"
+            f"{redact_urls_for_error(_excerpt(json.dumps(payload)))}"
         )
     return [c for c in cookies if isinstance(c, dict) and c.get("name") and c.get("value")]
-
-
-def has_browser_method(browser: Any, name: str) -> bool:
-    """Return True when ``browser`` explicitly defines callable ``name``.
-
-    Checks the class and instance ``__dict__`` directly so ``MagicMock`` test
-    doubles do not fabricate compound helpers on attribute lookup.
-    """
-    if getattr(type(browser), name, None) is not None:
-        return callable(getattr(browser, name))
-    instance_dict = getattr(browser, "__dict__", None)
-    if isinstance(instance_dict, dict) and name in instance_dict:
-        return callable(instance_dict[name])
-    return False
-
-
-def _jsonish_to_text(value: Any) -> str:
-    """Stringify an eval result: strings pass through, everything else is JSON."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    return json.dumps(value)
-
-
-# ---------------------------------------------------------------------------
-# BrowserSession — the facade callers use
-# ---------------------------------------------------------------------------
-
-class BrowserSession:
-    """Chrome tab control through ego-browser.
-
-    Provides the narrowed interface callers use (``open``, ``goto``,
-    ``eval_text``, ``eval_json``, ``cookies``, ``close``) plus compound
-    single-script polling helpers (``open_and_poll_json``,
-    ``open_and_poll_cookies``) so integration callers (Panopto, Leganto) need
-    no tab-id plumbing. ego-browser is the only backend, so ``self.backend`` is
-    always ``"ego"`` and construction never probes or launches a browser: the
-    first operation is the first subprocess.
-
-    ``borrowed=True`` marks a non-owning session: one wrapped around a tab
-    the caller already had, so ``close()`` will not close it.
-    """
-
-    backend = "ego"
-
-    def __init__(self, *, session: str = "blackboard-sync", borrowed: bool = False) -> None:
-        self._owns_session = not borrowed
-        self._closed = False
-        self.session = session
-        self._impl = _EgoImpl(session=session)
-
-    # -- public interface ---------------------------------------------------
-
-    def open(self, url: str) -> str:
-        """Navigate to ``url`` and return the backend's tab/page id."""
-        return self._impl.open(url)
-
-    def goto(self, url: str) -> None:
-        """Navigate the current tab to a new URL."""
-        self._impl.goto(url)
-
-    def eval_text(self, script: str) -> str:
-        """Evaluate a JS expression in the tab and return its string value."""
-        return self._impl.eval_text(script)
-
-    def eval_json(self, script: str) -> Any:
-        """Evaluate a JS expression that returns JSON and parse it."""
-        stdout = self.eval_text(script)
-        try:
-            return json.loads(stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Could not parse browser eval JSON: {_redact_urls_for_error(stdout[:500])}"
-            ) from exc
-
-    def cookies(self, urls: list[str]) -> list[dict[str, Any]]:
-        """Read cookies for ``urls`` via CDP ``Network.getCookies``."""
-        return self._impl.cookies(list(urls))
-
-    def open_and_poll_json(
-        self,
-        url: str,
-        script: str,
-        *,
-        ready_js: str,
-        timeout_seconds: float,
-        poll_interval_seconds: float = 0.25,
-        iframe_follow: dict[str, Any] | None = None,
-        cookie_urls: list[str] | None = None,
-    ) -> tuple[Any | None, list[dict[str, Any]] | None]:
-        """Navigate to ``url`` and poll ``script`` in one ego-browser subprocess."""
-        return self._impl.open_and_poll_json(
-            url,
-            script,
-            ready_js=ready_js,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            iframe_follow=iframe_follow,
-            cookie_urls=cookie_urls,
-        )
-
-    def open_and_poll_cookies(
-        self,
-        url: str,
-        cookie_urls: list[str],
-        *,
-        match_url: str,
-        previous_header: str | None,
-        timeout_seconds: float,
-        poll_interval_seconds: float = 0.25,
-    ) -> list[dict[str, Any]]:
-        """Navigate to ``url`` and poll CDP cookies in one ego-browser subprocess."""
-        return self._impl.open_and_poll_cookies(
-            url,
-            list(cookie_urls),
-            match_url=match_url,
-            previous_header=previous_header,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-        )
-
-    def close(self) -> None:
-        if self._closed or not self._owns_session:
-            return
-        impl = getattr(self, "_impl", None)
-        if impl is not None:
-            try:
-                impl.close()
-            except RuntimeError:
-                pass
-        self._closed = True

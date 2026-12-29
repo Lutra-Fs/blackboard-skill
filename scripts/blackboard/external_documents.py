@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .archive_io import (
@@ -12,8 +14,9 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .content_rules import bucket_for_hierarchy, sha256_file
+from .content_rules import bucket_for_hierarchy
 from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key, is_private_stage, write_stage_json
+from .safe_fetch import FetchError, HttpFetcher
 from .site_config import SiteConfig
 from .url_policy import (
     is_blackboard_url,
@@ -25,10 +28,6 @@ from .url_policy import (
 )
 
 from .sync_models import Page
-
-if TYPE_CHECKING:
-    from .runtime import CommandRunner
-    from .safe_fetch import HttpFetcher
 
 # Document extensions captured by this stage. Anything else in external_links is
 # left as a plain web link (org sites, search portals) — link-only is correct.
@@ -115,7 +114,6 @@ def _bucket_priority(bucket: str) -> int:
     because a cross-referenced reading is most canonically the week it first
     appears in."""
     text = str(bucket).casefold()
-    import re
     if "assessment" in text:
         return 100
     week = re.search(r"(?:^|/)(\d+)_week", text)
@@ -161,11 +159,9 @@ def iter_external_documents(
 def download_document(
     doc: ExternalDoc,
     *,
-    runner: CommandRunner | None = None,
     dry_run: bool = False,
     fetcher: HttpFetcher | None = None,
 ) -> dict[str, Any]:
-    del runner  # Retained for backwards compatibility with callers.
     bucket = bucket_for_doc(doc)
     filename = filename_from_url(doc.url, doc.link_text)
     try:
@@ -188,7 +184,6 @@ def download_document(
     mime = DOCUMENT_MIME_BY_EXTENSION.get(suffix)
     if mime is None:
         return {"url": doc.url, "status": "failed", "reason": f"unsupported-document-extension: {suffix or filename}"}
-    from .safe_fetch import FetchError, HttpFetcher
 
     working = absolute_dest.with_name(absolute_dest.name + ".part")
     working.unlink(missing_ok=True)
@@ -210,13 +205,9 @@ def download_document(
         except (ArchiveIntegrityError, ValueError) as exc:
             working.unlink(missing_ok=True)
             return {"url": doc.url, "status": "failed", "reason": f"invalid-document: {exc}"}
-        # Store starts with an empty stage and handles deduplication at publication.
+        # Store hands every download an empty private stage and deduplicates at publication.
         digest = evidence["sha256"]
         absolute_dest.parent.mkdir(parents=True, exist_ok=True)
-        if not is_private_stage(doc.course_root) and absolute_dest.exists() and sha256_file(absolute_dest) == digest:
-            working.unlink(missing_ok=True)
-            _write_source_meta(meta_path, doc, absolute_dest, digest, bucket, mime)
-            return {"url": doc.url, "status": "skipped", "reason": "same-content-existing", "destination": str(absolute_dest)}
         working.replace(absolute_dest)
         _write_source_meta(meta_path, doc, absolute_dest, digest, bucket, mime)
         result: dict[str, Any] = {
@@ -242,7 +233,6 @@ def download_document(
 
 
 def sha256_text_short(text: str) -> str:
-    import hashlib
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 

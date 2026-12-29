@@ -1,13 +1,11 @@
 from __future__ import annotations
 
+import httpx
 import json
 import sys
 import tempfile
-import time
 import tracemalloc
 import unittest
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,19 +15,16 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from blackboard import course_service as svc
 from blackboard.cli_requests import FetchRequest, BrowserOptions  # noqa: E402
-from blackboard import cli
-from blackboard.browser_backend import SessionRequired
 from blackboard.archive_io import ArchiveIntegrityError
-from blackboard.cookie_store import CookieStore
 from blackboard.resource_store import Store
 from blackboard.site_config import SiteConfig
 from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Attachment, Page
 from blackboard.ultra_content import canonical_ultra_course_url, parse_course_id
-from blackboard.url_policy import is_blackboard_url, is_safe_public_https_url, is_trusted_attachment_source_url
+from blackboard.url_policy import is_blackboard_url, is_trusted_attachment_source_url
 from blackboard.content_rules import MAX_EMBEDDED_HTML_BYTES, embedded_html_linked_download
 from blackboard.providers import attachment_download
-from blackboard.safe_fetch import FetchError, HttpFetcher, _allowed_target
+from blackboard.safe_fetch import FetchError, HttpFetcher
 from http_fixture import local_http_server
 
 
@@ -144,7 +139,6 @@ class SiteGeneralizationTests(unittest.TestCase):
             )
 
     def test_attachment_download_rejects_oversized_unsafe_html_with_bounded_memory(self):
-        import httpx
         from http_fixture import ScriptedTransport, mock_response
 
         total_bytes = 32 * 1024 * 1024
@@ -281,8 +275,8 @@ class SiteGeneralizationTests(unittest.TestCase):
                     self.assertIs(browser, fake_browser)
                     self.assertIs(fetcher, session.fetcher)
                     self.assertEqual(session.transport(), (browser, fetcher))
-                    fake_browser.open.assert_not_called()
-                    fake_browser.eval_text.assert_not_called()
+                    fake_browser.open_and_poll_cookies.assert_not_called()
+                    fake_browser.open_and_poll_json.assert_not_called()
                     session.close()
                     fake_browser.close.assert_called_once()
 
@@ -290,8 +284,6 @@ class SiteGeneralizationTests(unittest.TestCase):
         fake_browser = MagicMock()
         fake_browser.session = "custom-session"
         fake_browser.backend = "ego"
-        fake_browser.open.return_value = "tab"
-        fake_browser.eval_text.return_value = PORT_SITE.origin + "/ultra"
         with patch.object(svc, "BrowserSession", return_value=fake_browser) as browser_ctor:
             session = svc.Session("_1_1", BrowserOptions(), site_config=PORT_SITE)
             self.assertIn("blackboard-blackboard_example_edu_8443-1_1", browser_ctor.call_args.kwargs["session"])
@@ -355,23 +347,7 @@ class SiteGeneralizationTests(unittest.TestCase):
             "https://bbcswebdav.example.edu/f?a=1&b=2",
         )
 
-    def test_cookie_filter_honors_host_only_and_path(self):
-        # No fetch happens: the cached set is seeded directly, so the browser
-        # argument is only the resolved-session the store delegates to.
-        store = CookieStore(SimpleNamespace(backend="ego"), domains=(CUSTOM.origin,))
-        store._cached = [
-            {"name": "host", "value": "1", "domain": "blackboard.example.edu", "hostOnly": True, "path": "/learn"},
-            {"name": "domain", "value": "2", "domain": ".example.edu", "hostOnly": False, "path": "/"},
-        ]
-        store._cache_at = time.time()
-        self.assertIn("host=1", store.cookie_header("https://blackboard.example.edu/learn/api"))
-        self.assertIn("domain=2", store.cookie_header("https://blackboard.example.edu/learn/api"))
-        self.assertNotIn("host=1", store.cookie_header("https://blackboard.example.edu/ultra"))
-        self.assertNotIn("host=1", store.cookie_header("https://other.example.edu/learn/api"))
-        self.assertIn("domain=2", store.cookie_header("https://other.example.edu/learn/api"))
-
     def test_https_site_blocks_cleartext_http_trusted_attachment_end_to_end(self):
-        import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         received_requests: list[str] = []
@@ -396,18 +372,8 @@ class SiteGeneralizationTests(unittest.TestCase):
                 trusted_hosts=("127.0.0.1",),
                 trusted_host_suffixes=("example.edu",),
             )
-            self.assertFalse(is_trusted_attachment_source_url("http://files.example.edu/syllabus.pdf", site_config=site))
-            self.assertFalse(
-                _allowed_target(
-                    "http://files.example.edu/syllabus.pdf",
-                    is_safe_public_https_url,
-                    site.origin,
-                    site,
-                )
-            )
             cleartext_url = f"http://127.0.0.1:{port}/syllabus.pdf"
             self.assertFalse(is_trusted_attachment_source_url(cleartext_url, site_config=site))
-            self.assertFalse(_allowed_target(cleartext_url, is_safe_public_https_url, site.origin, site))
 
             page = Page(
                 "_1_1",

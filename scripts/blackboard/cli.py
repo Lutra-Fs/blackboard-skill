@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive_io import ArchiveIntegrityError
+from .browser_backend import BrowserUnavailable, SessionRequired
 from .cli_requests import (
     CLI_PATH,
     FetchRequest,
@@ -195,7 +196,6 @@ def execute(args) -> tuple[dict[str, Any], int]:
     service.ensure_writable(root)
     def write():
         from .archive_repository import ArchiveState
-        from .browser_backend import SessionRequired
         archive = ArchiveState(root) if command in ('capture', 'sync', 'fetch') else None
         tree_context = archive.existing_tree if archive is not None else None
         course = args.course if command in ('capture', 'sync') else (tree_context or {}).get('course_id')
@@ -305,10 +305,6 @@ def main(argv=None):
         solution = getattr(exc, 'solution', None) or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
         data, code, errors = getattr(exc, 'data', {}), 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
     except Exception as exc:
-        # Both live in ``browser_backend`` (stdlib-only, but kept out of this
-        # module's import-time graph by test_cli_import_stays_lazy); either one
-        # can only be in flight once that module has already been loaded.
-        from .browser_backend import BrowserUnavailable, SessionRequired
         exc_type_name = type(exc).__name__
         if isinstance(exc, LockBusyError): code = LOCK_CONFLICT_EXIT_CODE
         elif isinstance(exc, ArchiveIntegrityError): code = 3

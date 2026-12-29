@@ -53,12 +53,6 @@ class ArchiveState:
 
         return page.bucket
 
-    def load_published_pages(self, *, expected_run_id: str | None = None) -> list[Page]:
-        """Rehydrate pages from the immutable generation selected by the tree."""
-        tree = load_course_tree(self.course_tree_path, required=True)
-        assert tree is not None
-        return self.load_tree_pages(tree, expected_run_id=expected_run_id)
-
     def load_generation_tree(self, generation_id: str, *, expected_run_id: str | None = None) -> dict[str, Any]:
         safe_generation = safe_path_component(generation_id, label="metadata generation id")
         tree_path = safe_archive_path(

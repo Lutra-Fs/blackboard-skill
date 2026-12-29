@@ -32,10 +32,6 @@ def strip_unsafe_filename_chars(text: str) -> str:
     return _UNSAFE_FILENAME_CHARS.sub("", str(text or ""))
 
 
-def as_json(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-
-
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -153,26 +149,6 @@ def load_json_object(path: Path, *, required: bool = False) -> dict[str, Any] | 
         return None
     if not isinstance(value, dict):
         raise ArchiveIntegrityError(f"Archive state must contain a JSON object: {path}")
-    return value
-
-
-@overload
-def load_json_list(path: Path, *, required: Literal[True]) -> list[Any]: ...
-@overload
-def load_json_list(path: Path, *, required: bool = False) -> list[Any] | None: ...
-
-
-def load_json_list(path: Path, *, required: bool = False) -> list[Any] | None:
-    """Load a list-valued JSON file through the shared archive boundary.
-
-    With ``required=True`` the result is always a list; the missing-file case
-    raises instead of returning ``None``.
-    """
-    value = load_json_value(path, required=required)
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise ArchiveIntegrityError(f"Archive state must contain a JSON array: {path}")
     return value
 
 

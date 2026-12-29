@@ -32,13 +32,16 @@ API = ORIGIN + '/learn/api/public/v1/courses/_1_1/contents'
 def test_missing_cookies_only_block_protected_blackboard_requests():
     cookies = MagicMock()
     cookies.cookie_header.return_value = ''
-    mock = ScriptedTransport()
+    mock = ScriptedTransport(lambda _request: mock_response(200, body=b'{}'))
     fetcher = HttpFetcher(cookie_store=cookies, auth_origin=ORIGIN, transport=mock.transport)
     with pytest.raises(SessionRequired):
         fetcher.fetch_json(API)
     assert mock.requests == []
-    assert fetcher._build_request('https://cdn.example.com/file').headers.get('Cookie') is None
-    assert fetcher._build_request(ORIGIN + '/public/info').headers.get('Cookie') is None
+    # Unprotected requests still go out, and none carries a Cookie header.
+    assert fetcher.fetch_json(ORIGIN + '/public/info') == {}
+    assert fetcher.fetch_json('https://cdn.example.com/file') == {}
+    assert [str(request.url) for request in mock.requests] == [ORIGIN + '/public/info', 'https://cdn.example.com/file']
+    assert all(request.headers.get('Cookie') is None for request in mock.requests)
 
 
 def test_cookie_read_failure_is_a_dependency_not_authentication():
@@ -66,8 +69,8 @@ def test_session_uses_cookies_without_a_login_navigation():
                 fetcher.fetch_json(API)
             request, = mock.requests
             assert request.headers.get('Cookie') == 'fixture-cookie=fixture'
-            browser.open.assert_not_called()
-            browser.eval_text.assert_not_called()
+            browser.open_and_poll_cookies.assert_not_called()
+            browser.open_and_poll_json.assert_not_called()
         finally:
             session.close()
     browser.close.assert_called_once()
@@ -176,21 +179,6 @@ def test_auth_resource_result_emits_stable_code_and_solution():
     assert payload['data']['snapshot'] == 'snap'
     assert payload['errors'][0]['code'] == 'blackboard.browser_session_required'
     assert shlex.split(payload['errors'][0]['solution'].splitlines()[1])[2] == 'fetch'
-
-
-def test_session_required_solution_defaults_to_none_and_is_assignable():
-    exc = SessionRequired('Sign in required')
-    assert exc.solution is None
-    assert exc.code == 'blackboard.browser_session_required'
-    assert exc.retryable
-    exc.solution = 'Sign in and rerun fetch'
-    assert exc.solution == 'Sign in and rerun fetch'
-
-
-def test_session_required_keyword_arguments_are_preserved():
-    exc = SessionRequired('Expired', retryable=False, solution='Re-authenticate')
-    assert not exc.retryable
-    assert exc.solution == 'Re-authenticate'
 
 
 @pytest.mark.parametrize('error_type', [OSError, KeyboardInterrupt])

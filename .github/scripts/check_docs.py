@@ -1,15 +1,23 @@
-"""Repository checks: Markdown links/anchors, documented CLI examples, and ``uv run`` launchers."""
+#!/usr/bin/env python3
+"""Repository documentation checks: Markdown links/anchors, documented CLI examples, and ``uv run`` launchers.
+
+These checks guard the repository rather than the CLI's runtime behaviour, so
+they run in CI and through the ``pre-commit`` hook (see
+``.pre-commit-config.yaml``) instead of the pytest suite. Exit status is 0
+when every check passes and 1 with a list of failures otherwise.
+"""
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 import shlex
 import subprocess
 import sys
-import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from blackboard.cli import build_parser
@@ -22,6 +30,8 @@ INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
 IGNORED_SCHEMES = frozenset({"http", "https", "mailto"})
 SHELL_LANGS = frozenset({"bash", "sh", "shell", "zsh"})
 STOP_TOKENS = frozenset({"&&", "||", ";", "|"})
+REQUIRED_DOCUMENTS = ("README.md", "SKILL.md", "SPEC.md", "CONTRIBUTING.md")
+REQUIRED_EXAMPLE_SOURCES = ("README.md", "SKILL.md", "references/change-plan.md")
 
 
 def markdown_files(root: Path) -> list[Path]:
@@ -133,11 +143,11 @@ def validate_links(root: Path) -> list[str]:
             parsed = urlsplit(raw)
             target = (source.parent / unquote(parsed.path)).resolve() if parsed.path else source.resolve()
             if not target.exists():
-                errors.append(f"{rel}:{lineno}: broken local link '{raw}' (target not found)")
+                errors.append(f"broken local link '{raw}' (target not found) at {rel}:{lineno}")
             elif parsed.fragment and target.is_file():
                 anchors.setdefault(target, heading_anchors(target.read_text(encoding="utf-8")))
                 if unquote(parsed.fragment).lower() not in anchors[target]:
-                    errors.append(f"{rel}:{lineno}: broken heading anchor '{raw}'")
+                    errors.append(f"broken heading anchor '{raw}' at {rel}:{lineno}")
     return errors
 
 
@@ -188,47 +198,70 @@ def cli_examples(root: Path) -> list[tuple[Path, int, str, tuple[str, ...]]]:
 
 
 def validate_cli_examples(root: Path) -> list[tuple[Path, int, str, tuple[str, ...]]]:
-    """Extract and parse every documented CLI invocation against ``build_parser()``."""
+    """Extract and parse every documented CLI invocation against ``build_parser()``.
+
+    Raises :class:`UsageError` naming the offending document and line.
+    """
     parser = build_parser()
     examples = cli_examples(root)
     for source, line, _command, argv in examples:
         try:
-            parser.parse_args(list(argv))
+            with contextlib.redirect_stdout(io.StringIO()):
+                parser.parse_args(list(argv))
         except UsageError as exc:
-            raise UsageError(f"{source}:{line}: {exc}") from exc
+            raise UsageError(f"{source.relative_to(root)}:{line}: {exc}") from exc
         except SystemExit as exc:
             if exc.code != 0:
-                raise UsageError(f"{source}:{line}: CLI exited with code {exc.code}") from exc
+                raise UsageError(f"{source.relative_to(root)}:{line}: CLI exited with code {exc.code}") from exc
     return examples
 
 
-class DocIntegrityRepositoryTests(unittest.TestCase):
-    def test_repository_markdown_links_and_anchors_resolve(self) -> None:
-        md_files = markdown_files(REPO_ROOT)
-        rel_paths = {path.relative_to(REPO_ROOT).as_posix() for path in md_files}
-        self.assertTrue({"README.md", "SKILL.md", "SPEC.md", "CONTRIBUTING.md"} <= rel_paths)
-        self.assertTrue(any(path.startswith("references/") for path in rel_paths))
-        link_count = sum(len(list(_local_links(path.read_text(encoding="utf-8")))) for path in md_files)
-        self.assertGreater(link_count, 0)
-        self.assertEqual(validate_links(REPO_ROOT), [])
+def stale_launchers(root: Path) -> list[str]:
+    """Documented invocations that bypass ``uv run``, which resolves the PEP 723 dependencies."""
+    return [
+        f"{source.relative_to(root)}:{lineno}: {line.strip()}"
+        for source in markdown_files(root)
+        for lineno, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1)
+        if re.search(r"python3?[^\n]*blackboard_cli\.py", line)
+    ]
 
-    def test_repository_fenced_cli_examples_parse(self) -> None:
+
+def main() -> int:
+    errors: list[str] = []
+    md_files = markdown_files(REPO_ROOT)
+    rel_paths = {path.relative_to(REPO_ROOT).as_posix() for path in md_files}
+    errors.extend(f"missing documented file: {required}" for required in REQUIRED_DOCUMENTS if required not in rel_paths)
+    if not any(path.startswith("references/") for path in rel_paths):
+        errors.append("no references/*.md documents found")
+    link_count = sum(len(list(_local_links(path.read_text(encoding="utf-8")))) for path in md_files)
+    if link_count == 0:
+        errors.append("no local Markdown links found to validate")
+    errors.extend(validate_links(REPO_ROOT))
+
+    examples: list[tuple[Path, int, str, tuple[str, ...]]] = []
+    try:
         examples = validate_cli_examples(REPO_ROOT)
-        self.assertGreater(len(examples), 0)
+    except UsageError as exc:
+        errors.append(str(exc))
+    if not examples:
+        errors.append("no documented blackboard_cli.py examples found")
+    else:
         sources = {source.relative_to(REPO_ROOT).as_posix() for source, *_ in examples}
-        self.assertTrue({"README.md", "SKILL.md", "references/change-plan.md"} <= sources)
-        self.assertTrue(any(command.startswith("uv run ") for _source, _line, command, _argv in examples))
+        errors.extend(
+            f"no CLI example documented in {required}" for required in REQUIRED_EXAMPLE_SOURCES if required not in sources
+        )
+        if not any(command.startswith("uv run ") for _source, _line, command, _argv in examples):
+            errors.append("no documented CLI example starts with 'uv run '")
+    errors.extend(stale_launchers(REPO_ROOT))
 
-    def test_repository_cli_launchers_use_uv_run(self) -> None:
-        """Every documented invocation goes through ``uv run``, which resolves the PEP 723 dependencies."""
-        stale = [
-            f"{source.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}"
-            for source in markdown_files(REPO_ROOT)
-            for lineno, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1)
-            if re.search(r"python3?[^\n]*blackboard_cli\.py", line)
-        ]
-        self.assertEqual(stale, [])
+    if errors:
+        print("Documentation checks failed:", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+        return 1
+    print(f"OK: {len(md_files)} Markdown files, {link_count} local links and {len(examples)} CLI examples validated")
+    return 0
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(main())

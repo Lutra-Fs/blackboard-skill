@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -397,7 +398,6 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(self.state_bytes(), before)
 
     def test_apply_plan_remove_old_hashes_once_per_file_and_single_testzip(self):
-        import zipfile
         from blackboard import course_changes, resource_store
 
         def make_pptx(label: str) -> bytes:

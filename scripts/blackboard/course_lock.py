@@ -11,7 +11,7 @@ from . import RUNTIME_DEPENDENCIES_HINT
 
 try:
     import filelock
-except ModuleNotFoundError as exc:  # offline read-only commands never load this module
+except ModuleNotFoundError as exc:
     raise ModuleNotFoundError(f"Archive writer locks need filelock. {RUNTIME_DEPENDENCIES_HINT}") from exc
 
 from .archive_io import atomic_write_json, safe_archive_path, utc_now_iso
@@ -93,7 +93,7 @@ class CourseLock(AbstractContextManager["CourseLock"]):
     def __enter__(self) -> CourseLock:
         return self.acquire()
 
-    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+    def __exit__(self, *args) -> None:
         self.release()
 
     def _owner_payload(self) -> dict[str, Any]:

@@ -279,27 +279,6 @@ def fetch_transcripts(
     return fetched
 
 
-def fetch_transcript(
-    canonical_url: str,
-    language: str,
-    *,
-    cookies_browser: str | None,
-    runner: CommandRunner | None = None,
-) -> tuple[str, str] | None:
-    """Download one language track and return ``(format, vtt_body)``.
-
-    Prefers a manual caption track over auto-generated captions. Returns None
-    when yt-dlp cannot produce a VTT body for the requested language.
-    """
-    fetched = fetch_transcripts(
-        canonical_url,
-        [language],
-        cookies_browser=cookies_browser,
-        runner=runner,
-    )
-    return fetched.get(language)
-
-
 _VTT_TIMESTAMP = re.compile(r"(\d{2}):(\d{2}):(\d{2})[.,](\d{3})")
 _VTT_TAG = re.compile(r"<[^>]+>")
 

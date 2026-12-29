@@ -1,0 +1,19 @@
+# Repository style hooks for `prek` (or pre-commit). Both hooks use the system
+# Python so they need no extra environment; install with `prek install`.
+repos:
+  - repo: local
+    hooks:
+      - id: check-docs
+        name: Check docs and CLI examples
+        entry: python3 .github/scripts/check_docs.py
+        language: system
+        pass_filenames: false
+        files: '(\.md$|^scripts/blackboard/cli\.py$)'
+        stages: [pre-commit]
+      - id: conventional-commit
+        name: Check commit message follows Conventional Commits
+        entry: python3 .github/scripts/check_conventional_commit.py
+        language: system
+        pass_filenames: true
+        always_run: true
+        stages: [commit-msg]

@@ -148,7 +148,7 @@ def bucket_for_hierarchy(title: str, parent_title: str | None, breadcrumbs: list
             number = int(week.group(1))
             return f"{10 + number:02d}_Week_{number:02d}"
 
-    # TEAC5020 currently labels weekly units as Module 01, Module 02, etc.
+    # Some courses label weekly units as Module 01, Module 02, etc.
     # Use a numerical module only when no explicit Week/Assessment ancestor was
     # available; generic modules continue to fall back to the page title rule.
     for value in reversed(labels):

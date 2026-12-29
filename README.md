@@ -106,8 +106,9 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 Tests use synthetic responses and temporary archives.
 The suite operates without course access, browser sessions, or credentials.
+Documentation links and CLI examples are checked by `python .github/scripts/check_docs.py`, which CI and the `pre-commit` hooks run.
 Development dependencies include the tools for TED contract tests.
-CI runs the suite on Linux and macOS.
+CI runs the suite on Linux (Python 3.11) alongside secret scanning.
 
 ## License
 

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -20,21 +20,22 @@ from blackboard import browser_backend
 from blackboard import panopto_transcripts as pan
 from blackboard import providers
 from blackboard import reading_lists as rl
-from blackboard.browser_backend import BrowserSession, _CliResult, has_browser_method
+from blackboard.browser_backend import BrowserSession
 from blackboard.cli_requests import FetchRequest
 from blackboard.cookie_store import CookieStore
 from blackboard.safe_fetch import HttpFetcher
+from blackboard.runtime import CliResult
 from site_fixture import EXAMPLE_SITE
 
 EGO_TOOL = "/fake/ego-browser"
 NODE_BIN = shutil.which("node")
 
 
-def _result(returncode: int = 0, stdout: str = "", stderr: str = "") -> _CliResult:
-    return _CliResult(returncode, stdout, stderr)
+def _result(returncode: int = 0, stdout: str = "", stderr: str = "") -> CliResult:
+    return CliResult(returncode, stdout, stderr)
 
 
-def _marker(payload: dict, *, stderr: bool = True) -> _CliResult:
+def _marker(payload: dict, *, stderr: bool = True) -> CliResult:
     line = f"__BB_RESULT__ {json.dumps(payload)}\n"
     return _result(0, "" if stderr else line, line if stderr else "")
 
@@ -81,7 +82,7 @@ class _NodeBackedEgoCli:
         self.calls: list[dict] = []
         self.traces: list[dict] = []
 
-    def __call__(self, cmd: list[str], *, timeout: float, input_text: str | None = None) -> _CliResult:
+    def __call__(self, cmd: list[str], *, timeout: float, input_text: str | None = None) -> CliResult:
         self.calls.append({"cmd": cmd, "timeout": timeout, "input_text": input_text})
         assert input_text is not None
         outcome = _run_ego_script_in_node(input_text, self.harness_js)
@@ -89,97 +90,15 @@ class _NodeBackedEgoCli:
         return _marker(outcome["payload"])
 
 
-class CookieStoreUpdateTests(unittest.TestCase):
-    def test_update_injects_cookies_without_browser_subprocess(self) -> None:
-        browser = MagicMock()
-        browser.cookies.side_effect = AssertionError("update() must not call browser.cookies()")
-        store = CookieStore(browser, domains=EXAMPLE_SITE.cookie_origins())
-
-        self.assertIsNone(store.cached_cookie_header(EXAMPLE_SITE.origin))
-
-        header_all = store.update([
-            {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "example.au.panopto.com", "path": "/", "secure": True},
-            {"name": "leganto_sid", "value": "fresh-leg", "domain": "example.leganto.exlibrisgroup.com", "path": "/", "secure": True},
-            {"name": "empty", "value": ""},
-            {"value": "no-name"},
-        ])
-        self.assertIn(".ASPXAUTH=fresh-panopto", header_all)
-        self.assertIn("leganto_sid=fresh-leg", header_all)
-        self.assertNotIn("empty=", header_all)
-
-        panopto_url = pan.delivery_info_url(EXAMPLE_SITE)
-        self.assertEqual(store.cached_cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
-        self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
-        self.assertEqual(
-            store.cookie_header("https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/123"),
-            "leganto_sid=fresh-leg",
-        )
-        browser.cookies.assert_not_called()
-
-
-class HasBrowserMethodTests(unittest.TestCase):
-    def test_detects_real_and_explicit_methods_while_ignoring_magicmock(self) -> None:
-        self.assertTrue(has_browser_method(BrowserSession(session="t"), "open_and_poll_json"))
-        self.assertTrue(has_browser_method(BrowserSession(session="t"), "open_and_poll_cookies"))
-        self.assertFalse(has_browser_method(MagicMock(), "open_and_poll_json"))
-        self.assertFalse(has_browser_method(MagicMock(), "open_and_poll_cookies"))
-        self.assertFalse(has_browser_method(SimpleNamespace(open=lambda _u: "p1"), "open_and_poll_json"))
-        self.assertTrue(has_browser_method(SimpleNamespace(open_and_poll_json=lambda *a, **k: (None, None)), "open_and_poll_json"))
-
-
 class CompoundPollingUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.launch_url = f"{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1"
         self.leganto_launch_url = f"{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_977_1"
         self.leganto_list_url = f"{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/75083168910001571"
-        self.viewer_url = f"{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=abc-123"
 
-    def test_compound_poll_errors_redact_urls_and_tokens(self) -> None:
-        error_payload = _marker({
-            "ok": False,
-            "error": "goto failed at https://learn.example.edu/launch?token=supersecret&sig=xyz",
-        })
-        with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
-             patch.object(browser_backend, "_run_cli", return_value=error_payload):
-            session = BrowserSession(session="t")
-            with self.assertRaises(RuntimeError) as ctx:
-                session.open_and_poll_json(
-                    self.launch_url,
-                    "JSON.stringify({})",
-                    ready_js="(d) => Boolean(d)",
-                    timeout_seconds=2.0,
-                )
-        msg = str(ctx.exception)
-        self.assertIn("ego-browser poll failed", msg)
-        self.assertNotIn("supersecret", msg)
-        self.assertNotIn("xyz", msg)
-
-        cookie_err = _result(1, "", "cdp failed for https://example.au.panopto.com/x?api_key=leakme")
-        with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
-             patch.object(browser_backend, "_run_cli", return_value=cookie_err):
-            session = BrowserSession(session="t")
-            with self.assertRaises(RuntimeError) as ctx:
-                session.open_and_poll_cookies(
-                    self.viewer_url,
-                    list(EXAMPLE_SITE.cookie_origins()),
-                    match_url=pan.delivery_info_url(EXAMPLE_SITE),
-                    previous_header="",
-                    timeout_seconds=2.0,
-                )
-        self.assertIn("ego-browser cookie poll failed", str(ctx.exception))
-        self.assertNotIn("leakme", str(ctx.exception))
-
-    def test_course_menu_script_uses_async_fetch_and_zero_xhr(self) -> None:
-        script = pan.blackboard_course_menu_script("_9007_1")
-        self.assertNotIn("XMLHttpRequest", script)
-        self.assertIn("Promise.all", script)
-        self.assertIn("fetch(", script)
-        self.assertIn("credentials: 'same-origin'", script)
-
-    def test_export_reading_list_updates_cookie_store_without_extra_refresh_subprocess(self) -> None:
+    def test_export_reading_list_captures_cookies_in_the_resolution_subprocess(self) -> None:
         ris_text = "TY  - BOOK\nTI  - One\nER  -\n"
         captured_cookies = [
             {"name": "leganto_sid", "value": "minted-1", "domain": "example.leganto.exlibrisgroup.com", "path": "/", "secure": True},
@@ -209,7 +128,6 @@ class CompoundPollingUnitTests(unittest.TestCase):
                 Path(destination).write_text(ris_text, encoding="utf-8")
 
         fetcher = FakeFetcher(cookie_store)
-        refresh_mock = MagicMock(side_effect=AssertionError("refresh_credentials must not run when compound poll captured cookies"))
         tool = rl.ReadingListTool(
             course_root=self.root / "COMP1001_Course",
             course_id="_9007_1",
@@ -225,38 +143,11 @@ class CompoundPollingUnitTests(unittest.TestCase):
                 retry_count=2,
                 formats=("ris",),
                 site_config=EXAMPLE_SITE,
-                refresh_credentials=refresh_mock,
             )
 
         self.assertEqual(result["status"], "downloaded")
         self.assertEqual(len(cli_calls), 1)
         self.assertEqual(fetcher.seen_headers, ["leganto_sid=minted-1"])
-        refresh_mock.assert_not_called()
-
-    def test_discover_course_menu_fallback_stops_immediately_on_settled_empty_response(self) -> None:
-        browser = SimpleNamespace(
-            open=MagicMock(),
-            eval_json=MagicMock(return_value={
-                "courseId": "_9007_1",
-                "panoptoTools": [],
-                "classicStatus": 200,
-                "ultraStatus": 200,
-                "settled": True,
-            }),
-        )
-        with patch.object(pan.time, "sleep", side_effect=AssertionError("must not sleep after HTTP 200 settle")):
-            links = pan.discover_course_menu_panopto_links(
-                self.root,
-                browser,  # type: ignore[arg-type]
-                wait_seconds=2,
-                retry_count=2,
-                course_id="_9007_1",
-                pages=[],
-                site_config=EXAMPLE_SITE,
-            )
-        self.assertEqual(links, [])
-        browser.open.assert_called_once()
-        self.assertEqual(browser.eval_json.call_count, 1)
 
 
 class SubprocessRegressionBenchmarkTests(unittest.TestCase):

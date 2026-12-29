@@ -92,14 +92,6 @@ class SiteConfig:
     def blackboard_host(self) -> str:
         return (urlparse(self.origin).hostname or "").lower()
 
-    @property
-    def leganto_host(self) -> str | None:
-        return (urlparse(self.leganto_origin).hostname or "").lower() if self.leganto_origin else None
-
-    @property
-    def panopto_host(self) -> str | None:
-        return (urlparse(self.panopto_origin).hostname or "").lower() if self.panopto_origin else None
-
     def url(self, path: str = "") -> str:
         return self.origin.rstrip("/") + "/" + str(path).lstrip("/") if path else self.origin
 

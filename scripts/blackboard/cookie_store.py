@@ -40,9 +40,12 @@ def _is_expired(cookie: dict[str, Any], now: float) -> bool:
 class CookieStore:
     """Cached cookie set from the session's browser backend, filtered per-request by origin.
 
-    Cookies are cached for ``max_age_seconds`` (default 5 minutes); call
-    :meth:`refresh` to force a re-fetch when the session may have expired.
-    ``domains`` names the origins whose cookies this store reads (the site's
+    Cookies are cached for ``max_age_seconds`` (default 5 minutes). Every read
+    is filtered against one request URL, so there is no all-origins header:
+    :meth:`warm` fills the cache ahead of a fan-out, :meth:`refresh` re-reads
+    the browser after a hop may have minted cookies, and :meth:`update`
+    injects a snapshot captured inside a compound browser script. ``domains``
+    names the origins whose cookies this store reads (the site's
     ``cookie_origins()``); reads are scoped to the selected site and integrations.
     """
 
@@ -53,47 +56,44 @@ class CookieStore:
         self._cache_at: float = 0.0
         self._lock = threading.Lock()
 
-    def cookie_header(self, url: str = "", *, max_age_seconds: float = 300.0) -> str:
-        """Return a ``name=value; name=value; ...`` string for the URL's origin.
+    def cookie_header(self, url: str, *, max_age_seconds: float = 300.0) -> str:
+        """Return the ``name=value; ...`` cookies RFC 6265 lets ``url`` carry.
 
-        If ``url`` is empty, returns all cached cookies (backwards compat for
-        callers that don't pass a URL). Otherwise filters by RFC 6265 domain
-        matching so cross-origin cookies are not leaked.
+        The cache is re-read first when it is older than ``max_age_seconds``.
+        Cookies are domain/path/secure matched against ``url`` alone, so a
+        Blackboard request never carries Leganto or Panopto cookies.
         """
-        now = time.time()
-        cache_at = self._cache_at
-        cached = self._cached
-        if cached is None or (now - cache_at) > max_age_seconds:
-            with self._lock:
-                cached = self._cached
-                if cached is None or (now - self._cache_at) > max_age_seconds:
-                    cached = self._fetch_raw()
-                    self._cached = cached
-                    self._cache_at = now
         if not url:
-            return self._all_cookies_header(cached)
-        return self._filtered_header(url, cached, now=now)
+            raise ValueError("cookie_header requires the request URL")
+        now = time.time()
+        return self._filtered_header(url, self._snapshot(now, max_age_seconds), now=now)
 
-    def refresh(self) -> str:
-        """Force a re-fetch on the next :meth:`cookie_header` call."""
+    def warm(self, *, max_age_seconds: float = 300.0) -> None:
+        """Fill the cache now so later headers on any thread need no fetch."""
+        self._snapshot(time.time(), max_age_seconds)
+
+    def refresh(self) -> None:
+        """Drop the cache and re-read the browser after a hop may have minted cookies.
+
+        A failed re-read leaves the cache empty: the next read retries rather
+        than serving the cookies this refresh was meant to replace.
+        """
         with self._lock:
             self._cached = None
-            cached = self._fetch_raw()
-            self._cached = cached
+            self._cached = self._fetch_raw()
             self._cache_at = time.time()
-        return self._all_cookies_header(cached)
 
-    def cached_cookie_header(self, url: str = "") -> str | None:
+    def cached_cookie_header(self, url: str) -> str | None:
         """Return the filtered header from the current cache without fetching, or ``None`` if cold."""
+        if not url:
+            raise ValueError("cached_cookie_header requires the request URL")
         cached = self._cached
         if cached is None:
             return None
-        if not url:
-            return self._all_cookies_header(cached)
         return self._filtered_header(url, cached)
 
-    def update(self, cookies: list[dict[str, Any]]) -> str:
-        """Inject a freshly fetched CDP cookie snapshot into the cache."""
+    def update(self, cookies: list[dict[str, Any]]) -> None:
+        """Inject a freshly captured CDP cookie snapshot into the cache."""
         valid = [
             dict(c) for c in cookies
             if isinstance(c, dict) and c.get("name") and c.get("value")
@@ -101,21 +101,27 @@ class CookieStore:
         with self._lock:
             self._cached = valid
             self._cache_at = time.time()
-        return self._all_cookies_header(valid)
 
-    def _all_cookies_header(self, cookies: list[dict[str, Any]] | None = None) -> str:
-        cookie_list = self._cached if cookies is None else cookies
-        pairs = [f"{c['name']}={c['value']}" for c in (cookie_list or []) if c.get("name") and c.get("value")]
-        return "; ".join(pairs)
+    def _snapshot(self, now: float, max_age_seconds: float) -> list[dict[str, Any]]:
+        """Return the cached cookie set, fetching it once when cold or stale."""
+        cached = self._cached
+        if cached is not None and (now - self._cache_at) <= max_age_seconds:
+            return cached
+        with self._lock:
+            cached = self._cached
+            if cached is None or (now - self._cache_at) > max_age_seconds:
+                cached = self._fetch_raw()
+                self._cached = cached
+                self._cache_at = now
+            return cached
 
     def _filtered_header(
         self,
         url: str,
-        cookies: list[dict[str, Any]] | None = None,
+        cookies: list[dict[str, Any]],
         *,
         now: float | None = None,
     ) -> str:
-        cookie_list = self._cached if cookies is None else cookies
         parsed_url = urlparse(url)
         request_host = (parsed_url.hostname or "").lower().rstrip(".")
         if not request_host:
@@ -123,7 +129,7 @@ class CookieStore:
         request_path = parsed_url.path or "/"
         current_time = time.time() if now is None else now
         pairs: list[str] = []
-        for cookie in cookie_list or []:
+        for cookie in cookies:
             name = str(cookie.get("name") or "")
             value = str(cookie.get("value") or "")
             if not name or not value:

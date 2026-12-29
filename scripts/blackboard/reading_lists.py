@@ -2,26 +2,26 @@ from __future__ import annotations
 
 import json
 import re
-import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from . import resource_store
-from .browser_backend import has_browser_method
 from .archive_io import (
     atomic_write_json,
     safe_artifact_name,
     utc_now_iso,
 )
+from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
+from .safe_fetch import FetchError
 from .site_config import SiteConfig
 from .sync_models import Page
 from .url_policy import is_blackboard_url, is_leganto_url
 
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
+    from .cookie_store import CookieStore
     from .safe_fetch import HttpFetcher
 
 
@@ -90,7 +90,6 @@ class ReadingListTool:
     course_id: str
     launch_url: str
     title: str = "Reading List"
-    handle: str = "leganto_reading_list"
 
 
 def iter_archived_reading_list_tools(
@@ -122,7 +121,6 @@ def iter_archived_reading_list_tools(
                 course_id=course_id,
                 launch_url=href,
                 title=str(item.get("text") or "Reading List"),
-                handle=handle,
             ))
     return list(tools.values())
 
@@ -146,61 +144,45 @@ def resolve_leganto_list(
     wait_seconds: float,
     retry_count: int,
     site_config: SiteConfig,
-    cookie_store: Any = None,
+    cookie_store: CookieStore | None = None,
 ) -> tuple[str, str, int] | None:
     """Open the LTI launch and read the list once the browser has settled on it.
 
-    The first read runs at once and later reads every ``POLL_INTERVAL_SECONDS``
-    within ``wait_seconds * retry_count``; no sleep follows the last read, so a
-    settled launch costs no wait and an unsettled one costs at most the budget.
+    Navigation and polling run inside one ego-browser subprocess; reads repeat
+    every ``POLL_INTERVAL_SECONDS`` within ``wait_seconds * retry_count`` and no
+    sleep follows the last read. When ``cookie_store`` is given, the Leganto
+    session cookie minted by the launch is captured in the same script and
+    injected into the store.
     """
     budget = wait_seconds * max(1, retry_count)
-    if has_browser_method(browser, "open_and_poll_json"):
-        leganto_origin = json.dumps(site_config.leganto_origin or "")
-        ready_js = (
-            "(info) => {"
-            " if (!info || !info.url) return false;"
-            f" const legantoOrigin = {leganto_origin};"
-            " if (!legantoOrigin || !matchesOrigin(info.url, legantoOrigin)) return false;"
-            " try {"
-            "  return /\\/leganto\\/nui\\/lists\\/(\\d+)(?:\\/|$)/.test(new URL(String(info.url)).pathname);"
-            " } catch (_) { return false; }"
-            "}"
-        )
-        can_update_cookies = (
-            cookie_store is not None
-            and hasattr(cookie_store, "domains")
-            and callable(getattr(cookie_store, "update", None))
-        )
-        cookie_urls = list(cookie_store.domains) if can_update_cookies else None
-        info, cookies = browser.open_and_poll_json(
-            tool.launch_url,
-            leganto_page_info_script(),
-            ready_js=ready_js,
-            timeout_seconds=budget,
-            poll_interval_seconds=POLL_INTERVAL_SECONDS,
-            cookie_urls=cookie_urls,
-        )
-        if not isinstance(info, dict):
-            return None
-        current_url = str(info.get("url") or "")
-        if not leganto_list_id(current_url, site_config=site_config):
-            return None
-        if can_update_cookies and cookies is not None:
-            cookie_store.update(cookies)
-        return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
-
-    browser.open(tool.launch_url)
-    deadline = time.monotonic() + budget
-    while True:
-        info = browser.eval_json(leganto_page_info_script())
-        current_url = str(info.get("url") or "")
-        if leganto_list_id(current_url, site_config=site_config):
-            return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+    leganto_origin = json.dumps(site_config.leganto_origin or "")
+    ready_js = (
+        "(info) => {"
+        " if (!info || !info.url) return false;"
+        f" const legantoOrigin = {leganto_origin};"
+        " if (!legantoOrigin || !matchesOrigin(info.url, legantoOrigin)) return false;"
+        " try {"
+        "  return /\\/leganto\\/nui\\/lists\\/(\\d+)(?:\\/|$)/.test(new URL(String(info.url)).pathname);"
+        " } catch (_) { return false; }"
+        "}"
+    )
+    cookie_urls = list(cookie_store.domains) if cookie_store is not None else None
+    info, cookies = browser.open_and_poll_json(
+        tool.launch_url,
+        leganto_page_info_script(),
+        ready_js=ready_js,
+        timeout_seconds=budget,
+        poll_interval_seconds=POLL_INTERVAL_SECONDS,
+        cookie_urls=cookie_urls,
+    )
+    if not isinstance(info, dict):
+        return None
+    current_url = str(info.get("url") or "")
+    if not leganto_list_id(current_url, site_config=site_config):
+        return None
+    if cookie_store is not None and cookies is not None:
+        cookie_store.update(cookies)
+    return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
 
 
 def export_leganto_excel(
@@ -216,7 +198,6 @@ def export_leganto_excel(
         return {"status": "failed", "reason": "leganto-excel-url-missing"}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = out_path.with_name(out_path.name + ".part")
-    from .safe_fetch import FetchError
 
     try:
         fetcher.download(excel_url, temporary, url_policy=lambda url: is_leganto_url(url, site_config=site))
@@ -226,7 +207,6 @@ def export_leganto_excel(
     if temporary.stat().st_size <= 0:
         temporary.unlink(missing_ok=True)
         return {"status": "failed", "reason": "leganto-excel-empty"}
-    from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
     try:
         evidence = file_evidence(temporary, out_path.name)
     except (RuntimeError, ValueError) as exc:
@@ -249,7 +229,6 @@ def export_reading_list(
     retry_count: int,
     formats: tuple[str, ...] = ("ris", "xlsx"),
     site_config: SiteConfig,
-    refresh_credentials: Callable[[], None] | None = None,
     resolved_cache: dict[str, tuple[str, str, int]] | None = None,
 ) -> dict[str, Any]:
     site = site_config
@@ -258,29 +237,14 @@ def export_reading_list(
         resolved = cached
     else:
         cookie_store = getattr(fetcher, "cookie_store", None)
-        can_capture_cookies = (
-            has_browser_method(browser, "open_and_poll_json")
-            and cookie_store is not None
-            and hasattr(cookie_store, "domains")
-            and callable(getattr(cookie_store, "update", None))
+        # The LTI launch mints the Leganto session cookie; the store captures it
+        # inside the same subprocess, so the RIS/Excel downloads carry it.
+        resolved = resolve_leganto_list(
+            browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
+            site_config=site, cookie_store=cookie_store,
         )
-        if can_capture_cookies:
-            resolved = resolve_leganto_list(
-                browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
-                site_config=site, cookie_store=cookie_store,
-            )
-        else:
-            resolved = resolve_leganto_list(
-                browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
-                site_config=site,
-            )
         if not resolved:
             return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
-        # The LTI launch just established the Leganto session cookie. When the
-        # compound browser helper already captured and injected cookies, skip
-        # the redundant refresh subprocess.
-        if not can_capture_cookies and refresh_credentials is not None:
-            refresh_credentials()
         if resolved_cache is not None:
             resolved_cache[tool.launch_url] = resolved
     list_url, list_title, visible_count = resolved
@@ -310,7 +274,6 @@ def export_reading_list(
     out_dir.mkdir(parents=True, exist_ok=True)
     temporary = out_path.with_name(out_path.name + ".part")
     temporary.unlink(missing_ok=True)
-    from .safe_fetch import FetchError
 
     try:
         fetcher.download(export_url, temporary, url_policy=lambda url: is_leganto_url(url, site_config=site))
@@ -334,22 +297,9 @@ def export_reading_list(
             "visible_citation_count": visible_count,
             "candidate": str(candidate_path),
         }
-    old_entries = ris_entry_count(out_path) if out_path.exists() else 0
-    if old_entries and entries < old_entries:
-        candidate_path = out_path.with_name(out_path.stem + ".candidate" + out_path.suffix)
-        temporary.replace(candidate_path)
-        return {
-            **base,
-            "status": "ambiguous",
-            "reason": "leganto-ris-entry-count-regressed",
-            "entry_count": entries,
-            "previous_entry_count": old_entries,
-            "candidate": str(candidate_path),
-        }
     temporary.replace(out_path)
     excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
     excel_result = export_leganto_excel(fetcher, list_url, excel_path, site_config=site) if "xlsx" in formats else {"status": "not-requested"}
-    from .resource_store import VERIFIED_EVIDENCE_KEY
     verified_evidence = excel_result.pop(VERIFIED_EVIDENCE_KEY, None)
     manifest = {
         **base,

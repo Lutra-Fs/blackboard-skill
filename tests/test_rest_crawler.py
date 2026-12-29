@@ -57,17 +57,15 @@ class BbmlParseTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# RestCrawler — unit tests with a fake browser
+# RestCrawler — unit tests with a scripted fetcher
 # ---------------------------------------------------------------------------
 
 
 class _FakeFetcher:
-    """Mock CurlFetcher that returns scripted JSON responses keyed by REST path.
+    """Scripted fetcher that answers ``fetch_json(url)`` from a path-keyed map.
 
-    Mirrors the previous _FakeBrowser's path-keyed contract, but adapted to
-    fetch_json(url) instead of eval_json(tab_id, script). The announcements,
-    calendars, and books-and-tools endpoints default to empty results so tests
-    focused on the content tree do not have to mock them.
+    The announcements, calendars, and books-and-tools endpoints default to empty
+    results so tests focused on the content tree do not have to mock them.
     """
 
     _BASE = "https://learn.example.edu"
@@ -75,7 +73,6 @@ class _FakeFetcher:
         "announcements": {"results": []},
         "calendars": {"results": []},
         "books_and_tools": {"results": []},
-        "discussion_forums": {"results": []},
     }
 
     def __init__(self, responses: dict[str, Any], *, course_id: str = "_1_1") -> None:
@@ -112,8 +109,10 @@ class _FakeFetcher:
         return payload
 
 
-# Backwards-compat alias for any test still referencing _FakeBrowser.
-_FakeBrowser = _FakeFetcher
+def _scripted_crawler(responses: dict[str, Any], *, course_id: str = "_1_1") -> tuple[RestCrawler, _FakeFetcher]:
+    """A RestCrawler over a scripted fetcher; the fetcher is returned for call assertions."""
+    fetcher = _FakeFetcher(responses, course_id=course_id)
+    return RestCrawler(fetcher, course_id, site_config=EXAMPLE_SITE), fetcher
 
 
 def _make_node(
@@ -363,8 +362,7 @@ class RestCrawlerTests(unittest.TestCase):
                 },
             },
         ])
-        browser = _FakeBrowser(responses, course_id="_9006_1")
-        crawler = RestCrawler(browser, "_9006_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id="_9006_1")
         pages = crawler.crawl()
 
         ids = {p.content_id for p in pages}
@@ -424,8 +422,7 @@ class RestCrawlerTests(unittest.TestCase):
                 },
             }
         ])
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
 
         assessment = next(p for p in pages if p.content_id == "_assessment_1")
@@ -458,8 +455,7 @@ class RestCrawlerTests(unittest.TestCase):
                 ]
             },
         }
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         ann = [p for p in pages if p.node_type == "announcement"]
         self.assertEqual(len(ann), 1)
@@ -522,8 +518,7 @@ class RestCrawlerTests(unittest.TestCase):
                 ]
             },
         }
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
 
         forums = [p for p in pages if p.node_type == "discussion_forum"]
@@ -562,8 +557,7 @@ class RestCrawlerTests(unittest.TestCase):
             # INTERACTIVE returns empty (no forums).
             "/learn/api/v1/courses/_1_1/contents/INTERACTIVE/children": {"results": []},
         }
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         discussion_pages = [p for p in pages if p.node_type and p.node_type.startswith("discussion")]
         self.assertEqual(discussion_pages, [])
@@ -580,14 +574,13 @@ class RestCrawlerTests(unittest.TestCase):
             "_1_1", [("_f1_1", "General Forum")],
             messages={"_f1_1": [message]}, replies={reply_path: [message]},
         )
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual([m.content_id for m in messages], ["discussion-forum-_f1_1-_10_1"])
         self.assertEqual(
-            browser.calls.count(f"/learn/api/v1/courses/_1_1/discussionboards/default/forums/{reply_path}"), 1
+            fetcher.calls.count(f"/learn/api/v1/courses/_1_1/discussionboards/default/forums/{reply_path}"), 1
         )
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
@@ -604,8 +597,7 @@ class RestCrawlerTests(unittest.TestCase):
                 reply_20: [_message("_10_1", "Node A", "A", children=1)],
             },
         )
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
@@ -614,8 +606,8 @@ class RestCrawlerTests(unittest.TestCase):
             ["discussion-forum-_f1_1-_10_1", "discussion-forum-_f1_1-_10_1-_10_2"],
         )
         base = "/learn/api/v1/courses/_1_1/discussionboards/default/forums/"
-        self.assertEqual(browser.calls.count(base + reply_10), 1)
-        self.assertEqual(browser.calls.count(base + reply_20), 1)
+        self.assertEqual(fetcher.calls.count(base + reply_10), 1)
+        self.assertEqual(fetcher.calls.count(base + reply_20), 1)
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
         self.assertTrue(completeness["safe_to_replace"], completeness)
@@ -636,8 +628,7 @@ class RestCrawlerTests(unittest.TestCase):
             replies=replies,
         )
 
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
@@ -646,7 +637,7 @@ class RestCrawlerTests(unittest.TestCase):
         expected_msg_count = max_depth - 1
         self.assertEqual(len(messages), expected_msg_count)
         self.assertEqual(max(m.depth for m in messages), max_depth)
-        reply_calls = [c for c in browser.calls if c.endswith("/replies")]
+        reply_calls = [c for c in fetcher.calls if c.endswith("/replies")]
         self.assertEqual(len(reply_calls), expected_msg_count - 1)
         self.assertEqual(len(reply_calls), len(set(reply_calls)))
         self.assertEqual(crawler.rest_status["errors"], [])
@@ -662,8 +653,7 @@ class RestCrawlerTests(unittest.TestCase):
                 "_f2_1": [_message("_10_1", "Same ID in Forum 2", "Two")],
             },
         )
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
 
         messages = [p for p in pages if p.node_type == "discussion_message"]
@@ -714,8 +704,7 @@ class RestCrawlerTests(unittest.TestCase):
                 ]
             },
         }
-        browser = _FakeBrowser(responses, course_id="_9006_1")
-        crawler = RestCrawler(browser, "_9006_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id="_9006_1")
         pages = crawler.crawl()
         tools = {p.content_id: p for p in pages if p.node_type == "lti_tool"}
         self.assertEqual(set(tools), {"ultra-lti-_1173_1", "ultra-lti-_977_1"})
@@ -749,8 +738,7 @@ class RestCrawlerTests(unittest.TestCase):
         responses["/learn/api/public/v1/lti/placements?courseId=_1_1&type=Application"] = FetchError(
             "server error: HTTP 500"
         )
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         self.assertIn("_1_1", {p.content_id for p in pages})
         # _fetch_collection records errors as "<phase>-page-<N>".
@@ -762,8 +750,7 @@ class RestCrawlerTests(unittest.TestCase):
         # The recursive contents endpoint 404s; crawl still returns route shells
         # and other endpoints' pages, with the error recorded.
         responses = {}
-        browser = _FakeBrowser(responses)  # no contents response -> 404
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)  # no contents response -> 404
         pages = crawler.crawl()
         # Route shells still present.
         self.assertIn("ultra-outline", {p.content_id for p in pages})
@@ -779,8 +766,7 @@ class RestCrawlerTests(unittest.TestCase):
             _make_node("_2_1", "Middle", handler="resource/x-bb-folder", parent_id="_1_1"),
             _make_node("_3_1", "Leaf", handler="resource/x-bb-document", parent_id="_2_1"),
         ])
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         leaf = next(p for p in pages if p.content_id == "_3_1")
         self.assertEqual(leaf.breadcrumbs, ["Top", "Middle", "Leaf"])
@@ -793,8 +779,7 @@ class RestCrawlerTests(unittest.TestCase):
             _make_node("_1_1", "Assessment Hub", handler="resource/x-bb-lesson"),
             _make_node("_2_1", "Assessment 1", handler="resource/x-bb-document", parent_id="_1_1"),
         ])
-        browser = _FakeBrowser(responses)
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         assessment = next(p for p in pages if p.content_id == "_2_1")
         self.assertEqual(assessment.bucket, "50_Assessments/Assessment 1")
@@ -814,13 +799,12 @@ class RestCrawlerTests(unittest.TestCase):
                 "results": page2,
             },
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         content_pages = [p for p in pages if p.node_type != "route"]
         self.assertEqual(len(content_pages), 237)
         # Both pages were fetched
-        contents_calls = [c for c in browser.calls if "/contents" in c and "recursive" in c]
+        contents_calls = [c for c in fetcher.calls if "/contents" in c and "recursive" in c]
         self.assertEqual(len(contents_calls), 2)
 
     def test_pagination_break_marks_truncated(self) -> None:
@@ -836,8 +820,7 @@ class RestCrawlerTests(unittest.TestCase):
             },
             f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true&offset=200": RestError("page 2 HTTP 500"),
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         # First-page content nodes are preserved for diagnosis.
         content_pages = [p for p in pages if p.node_type != "route"]
@@ -874,13 +857,12 @@ class RestCrawlerTests(unittest.TestCase):
                 {"id": "_a3_1", "title": "Third", "created": "2026-07-03T00:00:00Z", "body": "<p>3</p>"},
             ],
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         ann_titles = {p.title.split(" (")[0] for p in pages if p.node_type == "announcement"}
         self.assertEqual(ann_titles, {"First", "Second", "Third"})
         # Both pages fetched.
-        ann_calls = [c for c in browser.calls if "/announcements" in c]
+        ann_calls = [c for c in fetcher.calls if "/announcements" in c]
         self.assertEqual(len(ann_calls), 2)
 
     def test_collection_malformed_envelope_recorded(self) -> None:
@@ -893,8 +875,7 @@ class RestCrawlerTests(unittest.TestCase):
         responses[f"/learn/api/public/v1/courses/{course_id}/announcements"] = {
             "not_results": [{"id": "_a1_1"}],
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         # Content node still present.
         self.assertIn("_1_1", {p.content_id for p in pages})
@@ -920,15 +901,14 @@ class RestCrawlerTests(unittest.TestCase):
         responses[att_path + "&offset=1"] = {
             "results": [{"id": "_att2_1", "fileName": "b.pdf", "mimeType": "application/pdf"}],
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         file_page = next(p for p in pages if p.content_id == "_f1_1")
         hrefs = {a.href for a in file_page.attachments}
         self.assertTrue(any(h.endswith("/_att1_1/download") for h in hrefs), hrefs)
         self.assertTrue(any(h.endswith("/_att2_1/download") for h in hrefs), hrefs)
         # Both attachment pages fetched.
-        att_calls = [c for c in browser.calls if "/attachments" in c]
+        att_calls = [c for c in fetcher.calls if "/attachments" in c]
         self.assertEqual(len(att_calls), 2)
 
     # ------------------------------------------------------------------
@@ -937,16 +917,14 @@ class RestCrawlerTests(unittest.TestCase):
 
     def test_rest_get_passes_site_matches_origin_url_policy(self) -> None:
         responses = _recursive_response("_1_1", [])
-        browser = _FakeBrowser(responses, course_id="_1_1")
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id="_1_1")
         crawler.crawl()
-        self.assertTrue(browser.call_kwargs)
-        for kwargs in browser.call_kwargs:
+        self.assertTrue(fetcher.call_kwargs)
+        for kwargs in fetcher.call_kwargs:
             self.assertEqual(kwargs.get("url_policy"), EXAMPLE_SITE.matches_origin)
 
     def test_rest_get_rejects_invalid_paths_before_fetch(self) -> None:
-        browser = _FakeBrowser({}, course_id="_1_1")
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler({}, course_id="_1_1")
         invalid_paths = [
             ":8443/canary",
             ".canary.test/canary",
@@ -964,14 +942,14 @@ class RestCrawlerTests(unittest.TestCase):
             with self.subTest(path=bad_path):
                 with self.assertRaises(RestError):
                     crawler._rest_get(bad_path)
-        self.assertEqual(browser.calls, [])
+        self.assertEqual(fetcher.calls, [])
 
     def test_rest_get_redacts_path_and_fetch_error_secrets(self) -> None:
         secret_path = (
             "/learn/api/public/v1/courses/_1_1/contents"
             ";jsessionid=MARKER_JSESS_001?access_token=MARKER_REL_TOK_003&offset=200"
         )
-        browser = _FakeBrowser(
+        crawler, fetcher = _scripted_crawler(
             {
                 secret_path: FetchError(
                     "HTTP 500 (Cookie: BbRouter=MARKER_COOKIE_004; Authorization: Basic MARKER_BASIC_005)",
@@ -980,7 +958,6 @@ class RestCrawlerTests(unittest.TestCase):
             },
             course_id="_1_1",
         )
-        crawler = RestCrawler(browser, "_1_1", site_config=EXAMPLE_SITE)
         with self.assertRaises(RestError) as ctx:
             crawler._rest_get(secret_path)
         message = str(ctx.exception)
@@ -1015,10 +992,9 @@ class RestCrawlerTests(unittest.TestCase):
                         "results": [_make_node("_999_1", "INJECTED_FROM_CURSOR", handler="resource/x-bb-document")],
                     },
                 }
-                browser = _FakeBrowser(responses, course_id=course_id)
-                crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+                crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
                 pages = crawler.crawl()
-                self.assertNotIn(cursor, browser.calls)
+                self.assertNotIn(cursor, fetcher.calls)
                 self.assertFalse(any("INJECTED_FROM_" in p.title for p in pages))
                 self.assertTrue(crawler.rest_status.get("pagination_truncated"))
                 self.assertTrue(
@@ -1038,8 +1014,7 @@ class RestCrawlerTests(unittest.TestCase):
                 "results": [_make_node("_2_1", "Second", handler="resource/x-bb-document")],
             },
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
         ids = {p.content_id for p in pages}
         self.assertIn("_1_1", ids)
@@ -1094,12 +1069,11 @@ class RestCrawlerTests(unittest.TestCase):
                 ],
             },
         }
-        browser = _FakeBrowser(responses, course_id=course_id)
-        crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+        crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
         pages = crawler.crawl()
 
         # No REST call should contain traversal segments or malformed IDs.
-        for call in browser.calls:
+        for call in fetcher.calls:
             self.assertNotIn("..", call)
             self.assertNotIn("evil", call)
             self.assertNotIn("admin", call)
@@ -1205,11 +1179,10 @@ class RestCrawlerTests(unittest.TestCase):
             }
 
         with patch.object(rest_crawler, "_MAX_COLLECTION_PAGES", 3):
-            browser = _FakeBrowser(responses, course_id=course_id)
-            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
             pages = crawler.crawl()
 
-        ann_calls = [c for c in browser.calls if "/announcements" in c]
+        ann_calls = [c for c in fetcher.calls if "/announcements" in c]
         self.assertEqual(len(ann_calls), 3)
         ann_pages = [p for p in pages if p.node_type == "announcement"]
         self.assertEqual(len(ann_pages), 3)
@@ -1241,8 +1214,7 @@ class RestCrawlerTests(unittest.TestCase):
             exact_responses[key] = entry
 
         with patch.object(rest_crawler, "_MAX_COLLECTION_PAGES", 3):
-            browser = _FakeBrowser(exact_responses, course_id=course_id)
-            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            crawler, fetcher = _scripted_crawler(exact_responses, course_id=course_id)
             pages = crawler.crawl()
 
         self.assertEqual(len([p for p in pages if p.node_type == "announcement"]), 3)
@@ -1269,11 +1241,10 @@ class RestCrawlerTests(unittest.TestCase):
         }
 
         with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 5):
-            browser = _FakeBrowser(responses, course_id=course_id)
-            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
             pages = crawler.crawl()
 
-        ann_calls = [c for c in browser.calls if "/announcements" in c]
+        ann_calls = [c for c in fetcher.calls if "/announcements" in c]
         self.assertEqual(len(ann_calls), 2)
         ann_pages = [p for p in pages if p.node_type == "announcement"]
         self.assertEqual(len(ann_pages), 3)
@@ -1289,8 +1260,7 @@ class RestCrawlerTests(unittest.TestCase):
 
         # Single-page overflow on page 1 also truncates without appending items.
         with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 2):
-            browser = _FakeBrowser(responses, course_id=course_id)
-            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            crawler, fetcher = _scripted_crawler(responses, course_id=course_id)
             pages = crawler.crawl()
 
         self.assertEqual([p for p in pages if p.node_type == "announcement"], [])
@@ -1320,8 +1290,7 @@ class RestCrawlerTests(unittest.TestCase):
             ],
         }
         with patch.object(rest_crawler, "_MAX_COLLECTION_ITEMS", 5):
-            browser = _FakeBrowser(exact_responses, course_id=course_id)
-            crawler = RestCrawler(browser, course_id, site_config=EXAMPLE_SITE)
+            crawler, fetcher = _scripted_crawler(exact_responses, course_id=course_id)
             pages = crawler.crawl()
 
         self.assertEqual(len([p for p in pages if p.node_type == "announcement"]), 5)

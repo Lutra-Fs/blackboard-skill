@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -16,10 +16,10 @@ if str(SCRIPTS) not in sys.path:
 
 # Keep standalone (`python3 tests/test_cookie_store.py`) runs offline: a
 # BrowserSession never launches anything at construction, and cookie fetches
-# are intercepted at the session seam — a FakeBrowser double or a patched
-# ego impl — so no transport I/O happens.
+# intercepted at the session seam — a FakeBrowser double or a patched
+# BrowserSession method — so no transport I/O happens.
 
-from blackboard import browser_backend
+from blackboard import panopto_transcripts as pan
 from blackboard import course_service as svc
 from blackboard.browser_backend import BrowserSession, BrowserUnavailable
 from blackboard.cookie_store import CookieStore
@@ -28,6 +28,8 @@ from blackboard.cli_requests import BrowserOptions  # noqa: E402
 
 
 EXAMPLE_DOMAINS = EXAMPLE_SITE.cookie_origins()
+LEARN_API = "https://learn.example.edu/learn/api"
+LEGANTO_RIS = "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/123"
 
 
 class FakeBrowser:
@@ -64,32 +66,32 @@ class FakeBrowser:
 
 class CookieStoreTests(unittest.TestCase):
     def test_cookie_header_refetches_after_expiry(self) -> None:
-        browser = FakeBrowser([{"name": "a", "value": "1"}])
+        browser = FakeBrowser([{"name": "a", "value": "1", "domain": "learn.example.edu"}])
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
         clock = iter((1000.0, 1100.0, 2000.0))
         with patch("blackboard.cookie_store.time.time", side_effect=lambda: next(clock)):
-            first = store.cookie_header(max_age_seconds=300)
-            second = store.cookie_header(max_age_seconds=300)
+            first = store.cookie_header(LEARN_API, max_age_seconds=300)
+            second = store.cookie_header(LEARN_API, max_age_seconds=300)
             self.assertEqual(first, "a=1")
             self.assertEqual(first, second)
             self.assertEqual(len(browser.fetched_urls), 1)
-            store.cookie_header(max_age_seconds=300)
+            store.cookie_header(LEARN_API, max_age_seconds=300)
         self.assertEqual(len(browser.fetched_urls), 2)
 
     def test_refresh_forces_refetch(self) -> None:
-        browser = FakeBrowser([{"name": "a", "value": "1"}])
+        browser = FakeBrowser([{"name": "a", "value": "1", "domain": "learn.example.edu"}])
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
-        store.cookie_header()
-        store.refresh()
+        self.assertIsNone(store.warm())
+        self.assertIsNone(store.refresh())
         self.assertEqual(len(browser.fetched_urls), 2)
 
     def test_fetch_includes_httponly_cookies(self) -> None:
         store = CookieStore(FakeBrowser([
-            {"name": "JSESSIONID", "value": "abc", "httpOnly": False, "domain": "x.example"},
-            {"name": "BbRouter", "value": "long-value", "httpOnly": True, "domain": "y.example"},
-            {"name": "samlCookie", "value": "saml", "httpOnly": True, "domain": "y.example"},
+            {"name": "JSESSIONID", "value": "abc", "httpOnly": False, "domain": "learn.example.edu"},
+            {"name": "BbRouter", "value": "long-value", "httpOnly": True, "domain": "learn.example.edu"},
+            {"name": "samlCookie", "value": "saml", "httpOnly": True, "domain": "learn.example.edu"},
         ]), domains=EXAMPLE_DOMAINS)
-        header = store.cookie_header()
+        header = store.cookie_header(LEARN_API)
         self.assertIn("JSESSIONID=abc", header)
         self.assertIn("BbRouter=long-value", header)
         self.assertIn("samlCookie=saml", header)
@@ -100,7 +102,7 @@ class CookieStoreTests(unittest.TestCase):
             backend="ego",
         )
         with self.assertRaises(RuntimeError) as ctx:
-            CookieStore(browser, domains=EXAMPLE_DOMAINS).cookie_header()
+            CookieStore(browser, domains=EXAMPLE_DOMAINS).warm()
         self.assertIn("refused", str(ctx.exception))
         self.assertIn("cookie fetch via ego backend failed", str(ctx.exception))
 
@@ -110,7 +112,7 @@ class CookieStoreTests(unittest.TestCase):
             "https://example.leganto.exlibrisgroup.com/",
         )
         browser = FakeBrowser([{"name": "a", "value": "1"}])
-        CookieStore(browser, domains=domains).cookie_header()
+        CookieStore(browser, domains=domains).warm()
         self.assertEqual(browser.fetched_urls, [list(domains)])
 
     def test_skips_cookies_without_value(self) -> None:
@@ -120,7 +122,7 @@ class CookieStoreTests(unittest.TestCase):
             {"value": "no-name"},
             {},
         ]), domains=EXAMPLE_DOMAINS)
-        header = store.cookie_header()
+        header = store.cookie_header(LEARN_API)
         self.assertEqual(header, "good=v")
 
     def test_cookie_header_filters_by_origin(self) -> None:
@@ -178,19 +180,28 @@ class CookieStoreTests(unittest.TestCase):
             {"root_scoped=3"},
         )
 
+    def test_cookie_header_rejects_an_empty_url_before_any_fetch(self) -> None:
+        """No URL means no origin to match against: never fall back to every cookie."""
+        store = CookieStore(FakeBrowser([
+            {"name": "BbRouter", "value": "secret", "domain": "learn.example.edu", "path": "/"},
+            {"name": "other", "value": "x", "domain": "other.example.com", "path": "/"},
+        ]), domains=EXAMPLE_DOMAINS)
+        browser = store._browser
+
+        with self.assertRaises(ValueError):
+            store.cookie_header("")
+        with self.assertRaises(ValueError):
+            store.cached_cookie_header("")
+        self.assertEqual(browser.fetched_urls, [])
+
     def test_cookie_header_fails_closed_on_hostless_urls(self) -> None:
         store = CookieStore(FakeBrowser([
             {"name": "BbRouter", "value": "secret", "domain": "learn.example.edu", "path": "/"},
             {"name": "other", "value": "x", "domain": "other.example.com", "path": "/"},
         ]), domains=EXAMPLE_DOMAINS)
-
         self.assertEqual(store.cookie_header("/relative/path"), "")
         self.assertEqual(store.cookie_header("relative/path"), "")
         self.assertEqual(store.cookie_header("https://./learn"), "")
-        # Empty string preserves backwards-compatible all-cookies behavior.
-        all_header = store.cookie_header("")
-        self.assertIn("BbRouter=secret", all_header)
-        self.assertIn("other=x", all_header)
 
     def test_cookie_header_normalizes_trailing_dot_hostnames(self) -> None:
         store = CookieStore(FakeBrowser([
@@ -207,6 +218,19 @@ class CookieStoreTests(unittest.TestCase):
         self.assertIn("domain_plain=3", header)
         self.assertIn("domain_dot=4", header)
         self.assertNotIn("other=", header)
+
+    def test_cookie_header_keeps_host_only_cookies_off_sibling_hosts(self) -> None:
+        store = CookieStore(FakeBrowser([
+            {"name": "host", "value": "1", "domain": "blackboard.example.edu", "hostOnly": True, "path": "/learn"},
+            {"name": "domain", "value": "2", "domain": ".example.edu", "hostOnly": False, "path": "/"},
+        ]), domains=("https://blackboard.example.edu",))
+
+        self.assertIn("host=1", store.cookie_header("https://blackboard.example.edu/learn/api"))
+        self.assertIn("domain=2", store.cookie_header("https://blackboard.example.edu/learn/api"))
+        # A host-only cookie never matches a sibling subdomain, nor a path outside its own.
+        self.assertNotIn("host=1", store.cookie_header("https://blackboard.example.edu/ultra"))
+        self.assertNotIn("host=1", store.cookie_header("https://other.example.edu/learn/api"))
+        self.assertIn("domain=2", store.cookie_header("https://other.example.edu/learn/api"))
 
     def test_cookie_header_skips_expired_and_keeps_session_cookies(self) -> None:
         now = 1_700_000_000.0
@@ -295,7 +319,7 @@ class CookieStoreTests(unittest.TestCase):
             refreshed = refresh_future.result(timeout=5)
             reader_headers = [f.result(timeout=5) for f in reader_futures]
 
-        self.assertEqual(refreshed, "BbRouter=v2")
+        self.assertIsNone(refreshed)
         self.assertEqual(reader_headers, ["BbRouter=v2"] * 4)
         self.assertEqual(len(browser.fetched_urls), 2)
         self.assertEqual(browser.max_concurrent, 1)
@@ -309,12 +333,12 @@ class CookieStoreTests(unittest.TestCase):
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
 
         with self.assertRaises(BrowserUnavailable):
-            store.cookie_header()
+            store.warm()
         self.assertIsNone(store._cached)
 
         # Clear the transient error and confirm the next call retries and populates cache.
         browser._error = None
-        self.assertEqual(store.cookie_header(), "BbRouter=ok")
+        self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=ok")
         self.assertEqual(len(browser.fetched_urls), 2)
 
         # Also verify refresh() releases the lock and leaves _cached=None on failure.
@@ -324,8 +348,71 @@ class CookieStoreTests(unittest.TestCase):
         self.assertIsNone(store._cached)
 
         browser._error = None
-        self.assertEqual(store.cookie_header(), "BbRouter=ok")
+        self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=ok")
         self.assertEqual(len(browser.fetched_urls), 4)
+
+
+class CookieStoreUpdateTests(unittest.TestCase):
+    def test_update_injects_cookies_without_browser_subprocess(self) -> None:
+        browser = MagicMock()
+        browser.cookies.side_effect = AssertionError("update() must not call browser.cookies()")
+        store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
+
+        panopto_url = pan.delivery_info_url(EXAMPLE_SITE)
+        self.assertIsNone(store.cached_cookie_header(panopto_url))
+
+        self.assertIsNone(store.update([
+            {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "example.au.panopto.com", "path": "/", "secure": True},
+            {"name": "leganto_sid", "value": "fresh-leg", "domain": "example.leganto.exlibrisgroup.com", "path": "/", "secure": True},
+            {"name": "empty", "value": ""},
+            {"value": "no-name"},
+        ]))
+
+        # The snapshot is injected whole, yet each origin still reads only its own cookies.
+        self.assertEqual(store.cached_cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
+        self.assertEqual(store.cached_cookie_header(LEGANTO_RIS), "leganto_sid=fresh-leg")
+        self.assertEqual(store.cached_cookie_header(LEARN_API), "")
+        self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
+        self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=fresh-leg")
+        browser.cookies.assert_not_called()
+
+    def test_no_read_path_concatenates_cookies_across_origins(self) -> None:
+        """Every read is origin-scoped: no API returns a merged all-origins header."""
+        browser = FakeBrowser([
+            {"name": "BbRouter", "value": "bb", "domain": "learn.example.edu"},
+            {"name": "leganto_sid", "value": "leg", "domain": "example.leganto.exlibrisgroup.com"},
+            {"name": ".ASPXAUTH", "value": "pan", "domain": "example.au.panopto.com"},
+        ])
+        store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
+        panopto_url = pan.delivery_info_url(EXAMPLE_SITE)
+
+        self.assertIsNone(store.warm())
+        self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=bb")
+        self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=leg")
+        self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=pan")
+        self.assertEqual(store.cached_cookie_header(LEARN_API), "BbRouter=bb")
+        self.assertIsNone(store.refresh())
+        self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=leg")
+        self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=pan")
+        self.assertEqual(len(browser.fetched_urls), 2)
+
+
+class CookieStoreWarmTests(unittest.TestCase):
+    def test_warm_fills_the_cache_once_within_the_max_age(self) -> None:
+        browser = FakeBrowser([{"name": "BbRouter", "value": "v", "domain": "learn.example.edu"}])
+        store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
+        clock = {"now": 1000.0}
+        with patch("blackboard.cookie_store.time.time", side_effect=lambda: clock["now"]):
+            self.assertIsNone(store.cached_cookie_header(LEARN_API))
+            self.assertIsNone(store.warm())
+            self.assertIsNone(store.warm())  # fresh cache: no second browser read
+            self.assertEqual(len(browser.fetched_urls), 1)
+            self.assertEqual(store.cached_cookie_header(LEARN_API), "BbRouter=v")
+            self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=v")
+            self.assertEqual(len(browser.fetched_urls), 1)
+            clock["now"] = 1400.0  # older than max_age_seconds: the next warm re-reads
+            self.assertIsNone(store.warm())
+        self.assertEqual(len(browser.fetched_urls), 2)
 
 
 class PrefetchProbesPrewarmTests(unittest.TestCase):
@@ -411,11 +498,13 @@ class SameBackendInvariantTests(unittest.TestCase):
         session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE)
         self.assertIs(session.cookies._browser, session.browser)
         self.assertEqual(session.browser.backend, "ego")
-        with patch.object(browser_backend._EgoImpl, "cookies",
-                          return_value=[{"name": "BbRouter", "value": "x"}]) as ego_cookies, \
-                patch.object(browser_backend._EgoImpl, "open",
+        with patch.object(BrowserSession, "cookies",
+                          return_value=[{"name": "BbRouter", "value": "x", "domain": "learn.example.edu"}]) as ego_cookies, \
+                patch.object(BrowserSession, "open_and_poll_cookies",
+                             side_effect=AssertionError("reading cookies must not navigate")), \
+                patch.object(BrowserSession, "open_and_poll_json",
                              side_effect=AssertionError("reading cookies must not navigate")):
-            header = session.cookies.cookie_header()
+            header = session.cookies.cookie_header(LEARN_API)
         self.assertIn("BbRouter=x", header)
         ego_cookies.assert_called_once()
 
