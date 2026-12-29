@@ -1,15 +1,7 @@
-"""Parse Blackboard BBML content bodies returned by the REST contents API.
+"""Parse Blackboard BBML content bodies returned by the REST contents API into ``ParsedBody``.
 
-The REST ``GET /learn/api/public/v1/courses/{courseId}/contents`` response puts
-Ultra document bodies in a ``body`` field as BBML (Blackboard Markup Language).
-In practice BBML is HTML with a few Blackboard-specific attributes; the
-attachment download URLs live in ordinary ``<a href=".../bbcswebdav/...">``
-anchors. This module converts a BBML body string into the
-:class:`ParsedBody` (visible text, attachments, off-platform links) that
-:class:`sync_models.Page` consumes.
-
-The parser uses only the Python standard library and mirrors the
-``_EmbeddedHtmlDownloadParser`` pattern in ``content_rules.py``.
+BBML is HTML with a few Blackboard-specific attributes; attachment download URLs
+live in ordinary ``<a href=".../bbcswebdav/...">`` anchors.
 """
 
 from __future__ import annotations
@@ -65,8 +57,7 @@ def _filename_from_href_or_label(href: str, label: str) -> str:
 def _external_link(href: str, attrs: dict[str, str], *, site_config: SiteConfig) -> dict[str, Any] | None:
     """The ``external_links`` row for an off-platform anchor, or None.
 
-    Only non-Blackboard, non-trusted-attachment-source ``http://``/``https://``
-    links qualify; the recorded label is the anchor's ``aria-label``.
+    Label comes from the anchor's ``aria-label``.
     """
     if is_blackboard_url(href, site_config=site_config):
         return None
@@ -88,8 +79,7 @@ class _BbmlBodyParser(HTMLParser):
         self._text_parts: list[str] = []
         self._attachment_hrefs: set[str] = set()
         self._external_hrefs: set[str] = set()
-        # Track the anchor currently being traversed so its visible text can be
-        # used as the attachment label.
+        # Current anchor state: its visible text becomes the attachment label.
         self._anchor_depth = 0
         self._anchor_href: str | None = None
         self._anchor_text: list[str] = []
@@ -136,8 +126,7 @@ class _BbmlBodyParser(HTMLParser):
         self._anchor_depth = 0
         self._anchor_href = None
         self._anchor_text = []
-        # Dedup attachments by href while preserving order; BBML sometimes repeats
-        # the same signed href in a preview control and a download link.
+        # BBML repeats the same signed href in a preview control and a download link.
         if href and href not in self._attachment_hrefs and _looks_like_attachment_href(href, site_config=self.site):
             filename = _filename_from_href_or_label(href, label)
             self._attachment_hrefs.add(href)
@@ -157,13 +146,9 @@ class _BbmlBodyParser(HTMLParser):
 
 
 def parse_body(body: str | None, *, site_config: SiteConfig) -> ParsedBody:
-    """Convert a BBML ``body`` string into text, attachments and external links in one pass.
+    """Convert a BBML ``body`` string into ``ParsedBody`` (href-deduped, in document order).
 
-    Returns empty collections for empty/None bodies. Attachments and external
-    links keep document order and are deduplicated by href. The body text
-    preserves visible content with whitespace normalized via
-    :func:`content_rules.normalize_block`. A malformed BBML fragment must not
-    abort the crawl: whatever was gathered before the failure is returned.
+    A malformed fragment never aborts the crawl: whatever was gathered is returned.
     """
     if not body:
         return ParsedBody("", [], [])
@@ -177,11 +162,7 @@ def parse_body(body: str | None, *, site_config: SiteConfig) -> ParsedBody:
 
 
 def classify_content_handler(handler_id: str | None) -> str:
-    """Map a Blackboard ``contentHandler.id`` to a skill ``node_type`` hint.
-
-    Used by the REST crawler so content nodes carry a consistent node_type
-    vocabulary across all handler types.
-    """
+    """Map a Blackboard ``contentHandler.id`` to a skill ``node_type`` hint."""
     handler = (handler_id or "").lower()
     if not handler:
         return "page"

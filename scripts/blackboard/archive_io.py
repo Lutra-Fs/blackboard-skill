@@ -13,9 +13,8 @@ from typing import Any, Literal, overload
 class AcquisitionError(RuntimeError):
     """Recoverable acquisition, transport, or integrity failure.
 
-    The base of every failure ``Store.acquisition`` turns into a failed
-    attempt instead of propagating. ``requires_user_action`` marks the
-    subset that only the user can clear (signing in, for instance).
+    Failures ``Store.acquisition`` turns into a failed attempt rather than propagating.
+    ``requires_user_action`` marks the subset only the user can clear (e.g. signing in).
     """
 
     @property
@@ -35,22 +34,14 @@ class ArchiveIntegrityError(AcquisitionError):
     """Raised when persisted archive state cannot be trusted safely."""
 
 
-# C0 controls (NUL through US), DEL, and the Unicode BiDi control characters
-# (LRM/RLM, LRE/RLE/LRO/RLO/PDF, and the LRI/RLI/FSI/PDI isolates). None of
-# these may ever reach a path: NUL makes the OS reject ``open()`` with
-# ``ValueError: embedded null byte``, CR/LF/TAB never belong in a name, and
-# BiDi controls let a server-supplied name disguise its extension.
+# C0 controls, DEL and Unicode BiDi controls: NUL breaks ``open()`` and BiDi controls
+# let a server-supplied name disguise its extension.
 _UNSAFE_FILENAME_CHARS = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-def strip_unsafe_filename_chars(text: str) -> str:
-    """Remove control characters and BiDi controls from a server-supplied name.
-
-    Shared by :func:`safe_artifact_name` and
-    :func:`content_rules.safe_filename` so every upstream string that becomes a
-    path component is sanitised through one definition.
-    """
-    return _UNSAFE_FILENAME_CHARS.sub("", str(text or ""))
+def strip_unsafe_filename_chars(text: str | None) -> str:
+    """Remove control and BiDi characters from a server-supplied name (shared by all path-component builders)."""
+    return _UNSAFE_FILENAME_CHARS.sub("", text or "")
 
 
 def utc_now_iso() -> str:
@@ -58,12 +49,10 @@ def utc_now_iso() -> str:
 
 
 def fsync_directory(path: Path) -> None:
-    """Durably flush one directory entry (a rename, link, or unlink) to disk.
+    """Durably flush one directory entry to disk.
 
-    Directory fsync needs ``O_DIRECTORY`` on POSIX and has no portable Windows
-    equivalent, so both cases are a no-op instead of an error. Any other failure
-    propagates: an unflushed rename is never silently accepted on a platform
-    that does support it.
+    Needs ``O_DIRECTORY`` on POSIX and has no portable Windows equivalent (no-op
+    there). Any other failure propagates: an unflushed rename is never accepted on a platform that supports it.
     """
     directory_flag = getattr(os, "O_DIRECTORY", 0)
     if os.name == "nt" or not directory_flag:
@@ -76,7 +65,7 @@ def fsync_directory(path: Path) -> None:
 
 
 def safe_artifact_name(text: str, *, fallback: str = "artifact") -> str:
-    value = strip_unsafe_filename_chars(str(text or ""))
+    value = strip_unsafe_filename_chars(text or "")
     value = re.sub(r"[\\/:*?\"<>|]+", " - ", value)
     value = re.sub(r"\s+", " ", value).strip().strip(".")
     return value or fallback
@@ -160,11 +149,6 @@ def load_json_object(path: Path, *, required: bool = False) -> dict[str, Any] | 
 
 
 def load_json_object(path: Path, *, required: bool = False) -> dict[str, Any] | None:
-    """Load an object-valued JSON file through the shared archive boundary.
-
-    With ``required=True`` the result is always a dict; the missing-file case
-    raises instead of returning ``None``.
-    """
     value = load_json_value(path, required=required)
     if value is None:
         return None
@@ -240,7 +224,7 @@ def is_dataless(path: Path) -> bool:
 
 
 def safe_path_component(value: str, *, label: str) -> str:
-    value = str(value or "").strip()
+    value = (value or "").strip()
     if not value or value in {".", ".."} or "/" in value or "\\" in value or "\x00" in value:
         raise ArchiveIntegrityError(f"Invalid {label}: {value!r}")
     return value

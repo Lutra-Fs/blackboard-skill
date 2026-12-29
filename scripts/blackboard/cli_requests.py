@@ -1,13 +1,8 @@
 """Typed request objects and shared vocabulary for the CLI → service boundary.
 
-The CLI parses argv into these frozen values at the edge (one construction
-site per command) and hands them to :mod:`course_service`; the service reads
-only the fields it consumes and never sees argparse names. This module is
-deliberately dependency-free data plus the boundary's shared exceptions and
-constants, so the CLI and the service can share them without coupling to each
-other or pulling in optional runtime dependencies: ``cli`` maps these
-exceptions to exit codes with ``isinstance`` while staying importable on a
-stdlib-only interpreter.
+Frozen values built at the CLI edge from argv and read by ``course_service`` (which
+never sees argparse names). Deliberately dependency-free (stdlib plus data classes)
+so ``cli`` can map these exceptions with ``isinstance`` on a stdlib-only interpreter.
 """
 
 from __future__ import annotations
@@ -26,22 +21,14 @@ LOCK_CONFLICT_EXIT_CODE = 75
 
 
 class UsageError(ValueError):
-    """Invalid caller input: bad request-field values or combinations.
-
-    Raised by the CLI for argparse-level grammar and by the service for
-    request preconditions argparse cannot see; the CLI maps it to exit 2.
-    """
+    """Invalid caller input (CLI grammar or service preconditions); mapped to exit code 2."""
 
     code = "invalid-input"
 
 
 class LockBusyError(RuntimeError):
-    """Raised when another writer currently owns a course archive lock.
-
-    Defined here, beside :data:`LOCK_CONFLICT_EXIT_CODE`, so the CLI can
-    recognise it with ``isinstance`` without importing ``filelock`` through
-    :mod:`course_lock`. The CLI maps it to exit 75.
-    """
+    """Another writer holds the archive lock (exit code 75). Defined beside ``LOCK_CONFLICT_EXIT_CODE``
+    so the CLI recognises it via ``isinstance`` without importing ``filelock``."""
 
     def __init__(self, root: Path, owner: dict[str, Any] | None = None) -> None:
         self.root = Path(root)
@@ -75,12 +62,8 @@ class BrowserOptions:
 
 @dataclass(frozen=True)
 class FetchRequest:
-    """One fetch invocation; root-agnostic — the archive root is the caller's.
-
-    ``url``/``out`` select a single explicit attachment (mutually exclusive
-    with ``assets``); ``kinds``/``assets`` narrow scope; the rest steer the
-    acquisition providers.
-    """
+    """One fetch invocation. ``url``/``out`` select one explicit attachment (mutually exclusive
+    with ``assets``); ``kinds``/``assets`` narrow scope; the rest steer providers."""
 
     kinds: tuple[str, ...] | None = None
     assets: tuple[str, ...] | None = None

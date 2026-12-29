@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shlex
 import sys
+from typing import Any, TypedDict
 from pathlib import Path
 
 from . import providers
@@ -33,14 +34,14 @@ from .resource_store import (
 class ChangeStale(ArchiveIntegrityError):
     code = 'blackboard.change_stale'
 
-    def __init__(self, message, root):
+    def __init__(self, message: str, root: Path) -> None:
         super().__init__(message)
         cli = CLI_PATH
         command = shlex.join([sys.executable, str(cli), 'change', 'diff', '--root', str(root)])
         self.solution = f'Run {command}, review current files and resource facts, then update the plan.'
 
 
-def change_diff(root, *, verify_cloud: bool = False):
+def change_diff(root: Path, *, verify_cloud: bool = False) -> dict[str, Any]:
     state, pages = load_snapshot(root)
     tree = state.existing_tree
     previous = tree.get('previous_snapshot')
@@ -77,21 +78,26 @@ def change_diff(root, *, verify_cloud: bool = False):
             'excluded': inventory['excluded'], 'pending_file_cleanup': pending_cleanup}
 
 
-def _reason(entry):
+def _reason(entry: dict[str, Any]) -> str:
     value = entry.get('reason')
     if not isinstance(value, str) or not value.strip():
         raise UsageError('Every change requires a non-empty reason')
     return clean(value.strip())
 
 
+class FileRef(TypedDict):
+    path: str
+    sha256: str
+
+
 def _file_ref(
-    root,
-    ref,
-    registered,
+    root: Path,
+    ref: Any,
+    registered: dict[str, list[dict[str, Any]]],
     *,
-    removal_saved=False,
+    removal_saved: bool = False,
     verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None,
-):
+) -> FileRef:
     if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):
         raise UsageError('File references require a course-relative path and sha256')
     if not isinstance(ref.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', ref['sha256']):
@@ -113,7 +119,7 @@ def _file_ref(
     return {'path': str(relative), 'sha256': ref['sha256']}
 
 
-def apply_plan(root, plan, *, dry_run=False):
+def apply_plan(root: Path, plan: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
     if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan['version'] != 1:
         raise UsageError('Change plan must be an object with version: 1')
     resource_changes, file_changes = plan.get('resources', []), plan.get('files', [])

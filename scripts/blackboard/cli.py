@@ -124,7 +124,7 @@ def build_parser():
 EXIT_BY_OUTCOME = {'complete': 0, 'partial': 1, 'blocked': 3, 'needs-action': 4, 'failed': 1}
 
 
-def execute(args) -> tuple[dict[str, Any], int]:
+def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     command = args.command
     if getattr(args, 'youtube_cookies_browser', None) is not None:
         from .youtube_transcripts import validate_cookies_browser
@@ -144,8 +144,7 @@ def execute(args) -> tuple[dict[str, Any], int]:
             args.site = None
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
-    # argparse marks --root required for every remaining command, so root is
-    # always a concrete directory from here on.
+    # --root is argparse-required for every remaining command.
     root = args.root.expanduser().resolve()
     if command in ('fetch','sync') and bool(args.url) != bool(args.out):
         raise UsageError('--url and --out must be supplied together')
@@ -198,10 +197,8 @@ def execute(args) -> tuple[dict[str, Any], int]:
         from .archive_repository import ArchiveState
         archive = ArchiveState(root) if command in ('capture', 'sync', 'fetch') else None
         tree_context = archive.existing_tree if archive is not None else None
-        course = args.course if command in ('capture', 'sync') else (tree_context or {}).get('course_id')
-        # fetch lazily creates a session only when a default-scope provider needs
-        # authentication.  A decided-only fetch therefore does not open the
-        # browser at all, including in a live (non-dry-run) invocation.
+        course: str = args.course if command in ('capture', 'sync') else (tree_context or {}).get('course_id') or ''
+        # Fetch builds a session lazily, so a decided-only fetch never opens a browser.
         site = service.resolve_site(args.site, tree_context, course=course)
         options = BrowserOptions(browser_session=args.browser_session)
         session = None if command == 'fetch' else service.Session(service.resolve_course(course, site), options, site_config=site)
@@ -244,7 +241,7 @@ def execute(args) -> tuple[dict[str, Any], int]:
         return write()
 
 
-def recovery_invocation(args, recovery_command=None):
+def recovery_invocation(args: argparse.Namespace, recovery_command: str | None = None) -> str:
     """Reproduce the interrupted operation without forcing successful files to refresh."""
     command = recovery_command or args.command
     argv = [sys.executable, str(CLI_PATH), command]
@@ -278,14 +275,14 @@ def recovery_invocation(args, recovery_command=None):
     return shlex.join(argv)
 
 
-def auth_solution(args, recovery_command=None):
+def auth_solution(args: argparse.Namespace, recovery_command: str | None = None) -> str:
     """Keep recovery choices here so callers need not infer acquisition phases."""
     command = recovery_command or args.command
     reuse = ' Valid completed files will be reused; --refresh is intentionally omitted.' if command == 'fetch' else ' Interrupted metadata enumeration will restart.' if command in ('capture', 'sync') else ''
     return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, command)}\n{reuse.strip()}'
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     command = 'unknown'; args = None
     data: dict[str, Any] = {}
     try:

@@ -1,15 +1,9 @@
-"""One acquisition provider per resource kind.
+"""One acquisition provider per resource kind; ``course_service.fetch`` orchestrates.
 
-Each provider owns its kind's knowledge: how the published tree is scanned for
-candidates (``plan``), how one resource is downloaded into the per-attempt
-staging directory (``build``), which earlier success still stands in for a
-download (``reusable_entry``), how that success is confirmed against the
-remote (``check_revision``), and what runs once before the kind's first item
-(``prefetch``). Panopto additionally expands its recording list (``expand``).
-``course_service.fetch`` orchestrates: it sequences providers, filters by
-request scope and stored decisions, and runs every download through
-``Store.acquisition``. The ``--url``/``--out`` explicit attachment path is a
-one-off override in ``fetch`` and deliberately not a provider.
+Hooks: ``plan`` (scan tree), ``build`` (download to stage), ``reusable_entry``/
+``check_revision`` (earlier-success reuse and remote confirmation), ``prefetch``
+(once per kind before its first item) and, for Panopto, ``expand`` (complete recording list).
+The ``--url``/``--out`` explicit attachment path is a one-off override in ``fetch``, not a provider.
 """
 from __future__ import annotations
 
@@ -37,6 +31,7 @@ from . import reading_lists as rl
 from .redaction import redact_urls_for_error
 from .resource_store import (
     Store,
+    DecisionInfo,
     asset_id,
     file_evidence,
     file_stat_key,
@@ -54,7 +49,9 @@ from .url_policy import (
 from . import youtube_transcripts as yt
 
 if TYPE_CHECKING:
+    from .course_service import Session
     from .safe_fetch import HttpFetcher
+    from .runtime import CommandRunner
 
 
 _AUTH_TIMEOUT_SECONDS = 2.0
@@ -63,12 +60,8 @@ _PANOPTO_WORKERS = 3
 
 
 class StaticResource(TypedDict):
-    """One offline resource description plus its archived source object.
-
-    ``source`` is the kind-specific source object (an AttachmentPlan,
-    ReadingListTool, ExternalDoc, YouTubeLink or PanoptoLink); it never
-    leaves the in-process plan.
-    """
+    """One offline resource description plus its kind-specific source object (an AttachmentPlan,
+    ReadingListTool, ExternalDoc, YouTubeLink or PanoptoLink) that never leaves the in-process plan."""
     asset_id: str
     kind: str
     url: str
@@ -78,13 +71,8 @@ class StaticResource(TypedDict):
 
 @dataclass
 class WorkItem:
-    """One executable download: a resource identity plus its stage callback.
-
-    ``source`` is the kind-specific object the plan attached (an
-    AttachmentPlan, explicit Attachment, ReadingListTool, ExternalDoc,
-    YouTubeLink or PanoptoLink); providers read it for kind-specific facts
-    such as a recording's link. It never leaves the in-process plan.
-    """
+    """One executable download: a resource identity plus its stage callback. ``source`` is the kind-specific
+    object the plan attached (or an explicit ``Attachment``); it never leaves the in-process plan."""
 
     kind: str
     url: str
@@ -97,7 +85,7 @@ class WorkItem:
         return asset_id(self.kind, self.url)
 
 
-def _default_runner():
+def _default_runner() -> CommandRunner:
     from .runtime import CommandRunner
     return CommandRunner()
 
@@ -106,11 +94,9 @@ def _default_runner():
 class FetchContext:
     """Per-fetch context handed to the provider hooks.
 
-    ``session_factory`` lazily returns the (possibly caller-owned)
-    ``course_service.Session``; only browser-backed downloads and live
-    Panopto expansion use it. Offline planning never opens a browser. The
-    ``panopto_*`` and ``attachment_probes`` fields are provider-private
-    caches: only their owning provider reads or writes them.
+    ``session_factory`` lazily returns the (possibly caller-owned) ``Session``; only
+    browser-backed downloads and live Panopto expansion use it. Offline planning never opens a browser.
+    The ``panopto_*`` and ``attachment_probes`` fields are provider-private caches.
     """
     root: Path
     tree: dict[str, Any]
@@ -118,8 +104,8 @@ class FetchContext:
     site: SiteConfig
     request: FetchRequest
     snapshot: str
-    session_factory: Callable[[], Any]
-    runner: Any = field(default_factory=_default_runner)
+    session_factory: Callable[[], Session]
+    runner: CommandRunner = field(default_factory=_default_runner)
     reading_list_resolved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
     external_fetcher: HttpFetcher | None = None
     # Provider-private: PanoptoProvider hands prefetched payloads to build().
@@ -157,43 +143,38 @@ class Provider:
     has_dynamic_discovery: bool = False
 
     def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any],
-             pages: list, site: SiteConfig) -> list[StaticResource]:
+             pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         """Offline enumeration from the published tree; no browser or network."""
         raise NotImplementedError
 
     def configured(self, ctx: FetchContext) -> bool:
-        """Whether the site configuration enables this kind."""
         return True
 
     def unconfigured_notice(self, ctx: FetchContext) -> dict[str, Any]:
-        """Result row explaining an unavailable kind."""
         raise NotImplementedError  # only reached when configured() is False
 
-    def probe(self, ctx: FetchContext, url: str) -> Callable[[], dict[str, Any]] | None:
+    def probe(self, ctx: FetchContext, url: str) -> Callable[[], dict[str, Any] | None] | None:
         """Remote revision probe for the refresh-reuse check, or None."""
         return None
 
     def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
-        """Stage callback that downloads one planned resource."""
         raise NotImplementedError
 
     def work_item(self, ctx: FetchContext, resource: StaticResource) -> WorkItem:
-        """The executable item for one planned resource, in plan order."""
         return WorkItem(resource['kind'], resource['url'], resource['metadata'],
                          self.build(ctx, resource), source=resource['source'])
 
-    def expand(self, ctx: FetchContext, seeds: list[StaticResource], *, catalog, decisions,
-               db: Store | None = None) -> tuple[list[StaticResource], list[dict[str, Any]]]:
+    def expand(self, ctx: FetchContext, seeds: list[StaticResource], *, catalog: dict[str, dict[str, Any]],
+               decisions: dict[str, DecisionInfo], db: Store | None = None) -> tuple[list[StaticResource], list[dict[str, Any]]]:
         """Complete the kind's planned resources; static kinds have nothing to add."""
         return list(seeds), []
 
     def reusable_entry(self, db: Store, key: str, snapshot: str) -> dict[str, Any] | None:
-        """The earlier success that stands in for a download, or None to download again.
+        """The earlier success standing in for a download, or None to download again.
 
-        By default a success outlives the snapshot that produced it (attachments
-        and public documents). Kinds whose content changes within a term
-        restrict reuse to *snapshot*; an uncaptioned video is asked again per
-        snapshot until captions exist.
+        By default a success outlives the snapshot that produced it. Kinds whose
+        content changes within a term restrict reuse to *snapshot*; an uncaptioned
+        video is asked again per snapshot until captions exist.
         """
         return db.reusable(key)
 
@@ -203,18 +184,19 @@ class Provider:
         return reusable
 
     def prefetch(self, db: Store, ctx: FetchContext, items: list[WorkItem]) -> None:
-        """Run kind-wide work once, before the first item of the kind executes."""
+        """Run kind-wide work once, before the kind's first item executes."""
 
     def warm_transport(self, ctx: FetchContext) -> None:
         """Initialize shared transports once on the main thread before a fan-out."""
 
 
-def _is_html_wrapper(attachment: Any) -> bool:
+def _is_html_wrapper(attachment: Attachment) -> bool:
     """True for Blackboard's generated ``UNSAFE_HTML`` page that links the real document."""
     return is_unsafe_html_attachment_name(attachment.original_filename or attachment.text)
 
 
-def attachment_download(session, attachment, destination, stage, *, site_config: SiteConfig):
+def attachment_download(session: Session, attachment: Attachment, destination: Path, stage: Path, *,
+                        site_config: SiteConfig) -> dict[str, Any]:
     if not is_trusted_attachment_source_url(attachment.href, site_config=site_config):
         raise ArchiveIntegrityError('Attachment source is not authorized')
     _, fetcher = session.transport()
@@ -256,12 +238,12 @@ def attachment_download(session, attachment, destination, stage, *, site_config:
 class AttachmentFetcher:
     """Typed attachment download callback carrying the facts the revision probe needs.
 
-    ``html_wrapper`` marks a Blackboard ``UNSAFE_HTML`` page: the local file is the
-    document it links to, so the probed page length cannot be compared with it.
+    ``html_wrapper``: the local file is the document the ``UNSAFE_HTML`` page links
+    to, so the probed page length cannot be compared with it.
     """
 
-    session_factory: Callable[[], Any]
-    attachment: Any
+    session_factory: Callable[[], Session]
+    attachment: Attachment
     destination: Path
     site: SiteConfig
 
@@ -276,7 +258,7 @@ class AttachmentFetcher:
 
 @dataclass
 class AttachmentPlan:
-    attachment: Any
+    attachment: Attachment
     destination: Path
 
 
@@ -291,25 +273,19 @@ def destination_priority(path: Path) -> int:
     return 10
 
 
-def plan_unique_attachments(
-    pages: Iterable[Any],
-    bucket_for_page: Callable[[Any], str],
-) -> list[AttachmentPlan]:
+def plan_unique_attachments(pages: Iterable[Page], bucket_for_page: Callable[[Page], str]) -> list[AttachmentPlan]:
     """Choose one deterministic, hierarchy-preferred destination per source URL."""
     plans: dict[str, AttachmentPlan] = {}
     order: list[str] = []
     for page in pages:
         bucket = bucket_for_page(page)
         for attachment in page.attachments:
-            href = str(attachment.href or "")
+            href = attachment.href or ""
             if not href:
                 continue
-            # LTI launch and external-link handlers are not downloadable files.
-            # The crawler surfaces them as attachments so the URL is retained on
-            # the page, but routing them through the attachment downloader only
-            # produces ``attachment-host-not-allowed`` failures (their hosts are
-            # not trusted Blackboard sources). Books & Tools LTI placements
-            # remain discoverable via ``external_links`` downstream.
+            # LTI launch and external-link handlers are kept on the page for the URL but
+            # are not downloadable files; Books & Tools LTI placements stay discoverable
+            # via ``external_links`` downstream.
             if attachment.source_kind in {"rest-lti-launch", "rest-external-link"}:
                 continue
             destination = page.local_path_for_bucket(bucket, attachment)
@@ -335,8 +311,7 @@ def _local_size(db: Store, key: str, paths: list[str]) -> int | None:
 def _revision_changed(prior: dict[str, Any], head: dict[str, Any], local_size: int | None) -> bool:
     """True when the probe shows another CDN path, or another length on the same path.
 
-    ``local_size`` is None when the probed length cannot be compared with the
-    local file: an HTML wrapper's page length, or several registered files.
+    ``local_size`` is None when the probed length cannot be compared with the local file.
     """
     remote = cdn_path_key(head.get('effective_url') or '')
     if prior.get('cdn_path') != remote:
@@ -346,7 +321,6 @@ def _revision_changed(prior: dict[str, Any], head: dict[str, Any], local_size: i
 
 
 def _is_html_wrapper_item(item: WorkItem) -> bool:
-    """True when the item's callback downloads a Blackboard HTML wrapper page."""
     return isinstance(item.callback, AttachmentFetcher) and item.callback.html_wrapper
 
 
@@ -354,31 +328,31 @@ class AttachmentsProvider(Provider):
     kind = 'attachments'
     supports_concurrent_download = True
 
-    def plan(self, root, state, tree, pages, site):
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         planned = []
         for plan in plan_unique_attachments(pages, state.bucket_for_page):
             if is_trusted_attachment_source_url(plan.attachment.href, site_config=site):
                 planned.append(_record('attachments', plan.attachment.href, plan, {'destination': str(plan.destination)}))
         return planned
 
-    def probe(self, ctx, url):
-        def revision_probe():
+    def probe(self, ctx: FetchContext, url: str) -> Callable[[], dict[str, Any] | None]:
+        def revision_probe() -> dict[str, Any] | None:
             session = ctx.session_factory()
             _, fetcher = session.transport()
             return fetcher.probe(url, url_policy=is_safe_public_https_url)
         return revision_probe
 
-    def build(self, ctx, resource):
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         plan = resource['source']
         return AttachmentFetcher(ctx.session_factory, plan.attachment, plan.destination, ctx.site)
 
-    def check_revision(self, db, ctx, item, reusable, *, batch_save=False):
+    def check_revision(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
+                       batch_save: bool = False) -> dict[str, Any] | None:
         """Confirm a reusable attachment against the remote before keeping it.
 
-        A changed CDN path or length downloads again, an unreachable remote
-        keeps the local copy (``revision_check_skipped``), and a missing
-        sign-in is recorded as the run's action item. The probe comes from
-        ``prefetch`` when one ran, else runs live.
+        A changed CDN path or length downloads again, an unreachable remote keeps
+        the local copy (``revision_check_skipped``), and a missing sign-in is recorded
+        as the run's action item. The probe comes from ``prefetch`` when one ran, else runs live.
         """
         key = item.key
         prior = db.revision(key)
@@ -413,12 +387,11 @@ class AttachmentsProvider(Provider):
             return payload
         return self.probe(ctx, url)()
 
-    def prefetch(self, db, ctx, items):
+    def prefetch(self, db: Store, ctx: FetchContext, items: list[WorkItem]) -> None:
         """Probe reusable attachments concurrently over Keep-Alive connections.
 
-        The session (and its browser cookie read) is warmed once on the main
-        thread before the fan-out; an acquisition failure there ends the
-        prefetch cleanly and every check probes live instead.
+        The session's cookie cache is warmed on the main thread before the fan-out;
+        an acquisition failure there ends the prefetch so checks probe live instead.
         """
         if ctx.request.refresh:
             return
@@ -453,7 +426,7 @@ class AttachmentsProvider(Provider):
             return False
         return db.revision(key).get('checked_snapshot') != ctx.snapshot
 
-    def warm_transport(self, ctx):
+    def warm_transport(self, ctx: FetchContext) -> None:
         try:
             self._warm_cookies(ctx)
         except ACQUISITION_ERRORS:
@@ -471,7 +444,7 @@ class AttachmentsProvider(Provider):
 class ReadingListProvider(Provider):
     kind = 'reading-list'
 
-    def plan(self, root, state, tree, pages, site):
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         planned = []
         for tool in rl.iter_archived_reading_list_tools(root, tree=tree, pages=pages, site_config=site):
             for fmt in ('ris', 'xlsx'):
@@ -480,22 +453,22 @@ class ReadingListProvider(Provider):
                                        tool, {'format': fmt}))
         return planned
 
-    def configured(self, ctx):
+    def configured(self, ctx: FetchContext) -> bool:
         return bool(ctx.site.leganto_origin)
 
-    def unconfigured_notice(self, ctx):
+    def unconfigured_notice(self, ctx: FetchContext) -> dict[str, Any]:
         return {'asset_id': 'reading-list:unconfigured', 'kind': 'reading-list',
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-leganto-origin'}
 
-    def reusable_entry(self, db, key, snapshot):
+    def reusable_entry(self, db: Store, key: str, snapshot: str) -> dict[str, Any] | None:
         """Reading lists change within a term: only the same snapshot's success stands in."""
         return db.reusable(key, snapshot)
 
-    def build(self, ctx, resource):
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         tool = resource['source']
         fmt = resource['metadata']['format']
-        def export(stage):
+        def export(stage: Path) -> dict[str, Any]:
             session = ctx.session_factory()
             browser, fetcher = session.transport()
             return rl.export_reading_list(browser, fetcher, replace(tool, course_root=stage),
@@ -509,17 +482,17 @@ class ExternalDocsProvider(Provider):
     kind = 'external-docs'
     supports_concurrent_download = True
 
-    def plan(self, root, state, tree, pages, site):
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         return [_record('external-docs', doc.url, doc)
                 for doc in ext.iter_external_documents(root, tree=tree, pages=pages, site_config=site)]
 
-    def warm_transport(self, ctx):
+    def warm_transport(self, ctx: FetchContext) -> None:
         """Create the shared HTTP fetcher on the main thread before worker threads reuse it."""
         ctx.get_external_fetcher()
 
-    def build(self, ctx, resource):
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         doc = resource['source']
-        def download(stage):
+        def download(stage: Path) -> dict[str, Any]:
             return ext.download_document(
                 replace(doc, course_root=stage),
                 fetcher=ctx.get_external_fetcher(),
@@ -530,20 +503,20 @@ class ExternalDocsProvider(Provider):
 class YouTubeProvider(Provider):
     kind = 'youtube'
 
-    def plan(self, root, state, tree, pages, site):
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         return [_record('youtube', yt.canonical_viewer_url(link.url), link)
                 for link in yt.iter_youtube_links(root, pages=pages)]
 
-    def reusable_entry(self, db, key, snapshot):
+    def reusable_entry(self, db: Store, key: str, snapshot: str) -> dict[str, Any] | None:
         """A captured transcript outlives the snapshot; ``no-captions`` is asked again per snapshot."""
         reusable = db.reusable(key)
         if reusable and reusable['previous_status'] != 'complete':
             return db.reusable(key, snapshot)
         return reusable
 
-    def build(self, ctx, resource):
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         link = resource['source']
-        def video(stage):
+        def video(stage: Path) -> dict[str, Any]:
             canonical = yt.canonical_viewer_url(link.url)
             configured_browser = ctx.request.youtube_cookies_browser or None
             used_cookies_browser: str | None = None
@@ -571,22 +544,22 @@ class PanoptoProvider(Provider):
     kind = 'panopto'
     has_dynamic_discovery = True
 
-    def plan(self, root, state, tree, pages, site):
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         return [_record('panopto', pan.canonical_viewer_url(link.url, site_config=site), link)
                 for link in pan.iter_panopto_links(root, pages=pages, site_config=site)]
 
     @staticmethod
-    def discovery_resource(tree, pages, site):
+    def discovery_resource(tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> StaticResource:
         sources = [page.content_id for page in pages if any(
             link.get('kind') == 'lti_launch' and str(link.get('handle', '')).lower() == 'panopto'
             for link in page.external_links)]
         return _record('panopto-discovery', canonical_ultra_course_url(tree['course_id'], site_config=site),
                        None, {'source_ids': sources})
 
-    def configured(self, ctx):
+    def configured(self, ctx: FetchContext) -> bool:
         return bool(ctx.site.panopto_origin)
 
-    def unconfigured_notice(self, ctx):
+    def unconfigured_notice(self, ctx: FetchContext) -> dict[str, Any]:
         resource = self.discovery_resource(ctx.tree, ctx.pages, ctx.site)
         if resource['metadata']['source_ids']:
             return {'asset_id': resource['asset_id'], 'kind': resource['kind'],
@@ -596,18 +569,18 @@ class PanoptoProvider(Provider):
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-panopto-origin'}
 
-    def reusable_entry(self, db, key, snapshot):
+    def reusable_entry(self, db: Store, key: str, snapshot: str) -> dict[str, Any] | None:
         """Recordings change within a term: only the same snapshot's success stands in."""
         return db.reusable(key, snapshot)
 
-    def expand(self, ctx, seeds, *, catalog, decisions, db: Store | None = None):
+    def expand(self, ctx: FetchContext, seeds: list[StaticResource], *, catalog: dict[str, dict[str, Any]],
+               decisions: dict[str, DecisionInfo], db: Store | None = None) -> tuple[list[StaticResource], list[dict[str, Any]]]:
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
-        Planned links seed the recording set; a cached discovery run reuses
-        its recorded links, otherwise the Blackboard course menu is walked
-        live and the outcome persisted as its own ``panopto-discovery`` asset.
+        Reuses a cached discovery run's recorded links, otherwise walks the course
+        menu live and persists the outcome as its own ``panopto-discovery`` asset.
         """
-        results = []
+        results: list[dict[str, Any]] = []
         links = {item['url']: item['source'] for item in seeds}
         discovery = self.discovery_resource(ctx.tree, ctx.pages, ctx.site)
         discovery_url, discovery_key = discovery['url'], discovery['asset_id']
@@ -616,10 +589,8 @@ class PanoptoProvider(Provider):
         for key in sorted(selected_panopto - set(decisions)):
             url = catalog[key]['url']
             links.setdefault(url, pan.PanoptoLink(url, course_root=ctx.root))
-        # A selected attachment (or a recording with an acquisition decision) must not
-        # trigger dynamic menu discovery.  Discovery itself is a network
-        # operation and is therefore gated before it can create a state
-        # record or call the browser.
+        # A selected attachment (or a decided recording) must not trigger dynamic menu discovery:
+        # discovery is a network operation, gated before creating a state record or opening the browser.
         need_discovery = not selected or discovery_key in selected or bool(selected_panopto - set(decisions))
         discovery_decision = decisions.get(discovery_key)
         if discovery_decision:
@@ -670,11 +641,8 @@ class PanoptoProvider(Provider):
     def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
         """Open one Panopto recording or archived LTI tool once to mint Panopto cookies.
 
-        Navigation and cookie polling run inside one ego-browser subprocess:
-        cookies are re-read at short intervals until the navigation turns them
-        over, for at most ``_AUTH_TIMEOUT_SECONDS``, and the result is injected
-        into the session's cookie store, which every Panopto fetch needs: a
-        fetcher without one could not carry the minted cookies at all.
+        Polls cookies inside one ego-browser subprocess for at most
+        ``_AUTH_TIMEOUT_SECONDS`` and injects them into the session's cookie store.
         """
         if ctx.panopto_bootstrapped:
             return
@@ -714,14 +682,11 @@ class PanoptoProvider(Provider):
             except pan.PanoptoAuthError as retry_exc:
                 raise SessionRequired(f'Panopto session expired: {retry_exc}') from retry_exc
 
-    def prefetch(self, db, ctx, items):
+    def prefetch(self, db: Store, ctx: FetchContext, items: list[WorkItem]) -> None:
         """Prefetch delivery payloads concurrently over Keep-Alive connections.
 
-        The first pending recording goes through ``fetch_with_bootstrap`` (a
-        browser hop on the main thread when cookies are missing); the rest
-        fan out over the session's HTTP fetcher. A sign-in failure on that
-        first recording ends the prefetch there. Payloads reach ``build``
-        through ``ctx.panopto_prefetched``.
+        The first pending recording goes through ``fetch_with_bootstrap`` (a main-thread
+        browser hop when cookies are missing); the rest fan out over the HTTP fetcher.
         """
         pending = [item for item in items if self._download_pending(db, ctx, item)]
         if len(pending) < 2:
@@ -760,9 +725,9 @@ class PanoptoProvider(Provider):
         info = db.decision_info(key)
         if info and info['decision'] != 'fetch':
             return False
-        return bool(ctx.request.refresh) or not db.reusable(key, ctx.snapshot)
+        return ctx.request.refresh or not db.reusable(key, ctx.snapshot)
 
-    def build(self, ctx, resource):
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         link = resource['source']
         key = resource['asset_id']
         return _PanoptoRecordingFetcher(
@@ -775,8 +740,6 @@ class PanoptoProvider(Provider):
 
 @dataclass(frozen=True)
 class _PanoptoRecordingFetcher:
-    """Typed callable returned by :meth:`PanoptoProvider.build` with prefetch metadata."""
-
     provider: PanoptoProvider
     ctx: FetchContext
     key: str
@@ -798,7 +761,7 @@ class _PanoptoRecordingFetcher:
         )
 
 
-def explicit_attachment_work(request: FetchRequest, session_factory: Callable[[], Any], site: SiteConfig) -> list[WorkItem]:
+def explicit_attachment_work(request: FetchRequest, session_factory: Callable[[], Session], site: SiteConfig) -> list[WorkItem]:
     """The one-off ``--url``/``--out`` override; deliberately not a provider."""
     assert request.url is not None and request.out is not None  # enforced by the CLI boundary
     destination = request.out
@@ -817,12 +780,12 @@ REGISTRY: dict[str, Provider] = {
 }
 
 
-def resource_kind(key):
+def resource_kind(key: str) -> str:
     kind = key.split(':', 1)[0]
     return 'panopto' if kind == 'panopto-discovery' else kind
 
 
-def requested_kinds(request):
+def requested_kinds(request: FetchRequest) -> list[str]:
     kinds = list(request.kinds or REGISTRY)
     if request.assets:
         selected = {resource_kind(key) for key in request.assets}
@@ -830,7 +793,8 @@ def requested_kinds(request):
     return kinds
 
 
-def plan_resources(root, state, tree, pages, site, kinds=None) -> list[StaticResource]:
+def plan_resources(root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig,
+                  kinds: Iterable[str] | None = None) -> list[StaticResource]:
     """Deduplicated planned resources for *kinds*, in registry execution order."""
     selected = set(kinds) if kinds is not None else None
     records: list[StaticResource] = []
@@ -848,11 +812,12 @@ def plan_resources(root, state, tree, pages, site, kinds=None) -> list[StaticRes
     return unique
 
 
-def plan_catalog(root, state, tree, pages, site, kinds=None, *, resources=None) -> list[dict[str, Any]]:
+def plan_catalog(root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig,
+                kinds: Iterable[str] | None = None, *, resources: list[StaticResource] | None = None) -> list[dict[str, Any]]:
     """Enumerate archived resources without browser, authentication or network."""
     resources = resources if resources is not None else plan_resources(root, state, tree, pages, site, kinds)
-    catalog = [{'asset_id': item['asset_id'], 'kind': item['kind'], 'url': item['url'], 'metadata': item['metadata']}
-               for item in resources]
+    catalog: list[dict[str, Any]] = [{'asset_id': item['asset_id'], 'kind': item['kind'], 'url': item['url'], 'metadata': item['metadata']}
+                                    for item in resources]
     discovery = PANOPTO.discovery_resource(tree, pages, site)
     if discovery['metadata']['source_ids'] and (kinds is None or 'panopto' in kinds):
         catalog.append({key: value for key, value in discovery.items() if key != 'source'})

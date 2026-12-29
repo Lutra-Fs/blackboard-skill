@@ -1,13 +1,8 @@
 """Single subprocess boundary for every external command the skill runs.
 
-Both subprocess entry points live on :class:`CommandRunner`: the raising
-:meth:`CommandRunner.run` used by downloader/provider code (yt-dlp, ``file``,
-helpers in external_documents/youtube_transcripts) and the
-non-raising :meth:`CommandRunner.run_cli` used by the ego-browser backend in
-:mod:`browser_backend`. Launch and
-timeout failures become ordinary values or exceptions at this one boundary,
-and child environments are sanitized here once (:func:`_clean_child_env`) so
-external interpreters never inherit this project's ``PYTHONPATH``/``PYTHONHOME``.
+``CommandRunner.run`` raises; ``run_cli`` returns results (used by the ego-browser
+backend). Child environments are sanitized once here so external interpreters
+never inherit this project's ``PYTHONPATH``/``PYTHONHOME``.
 """
 
 from __future__ import annotations
@@ -25,7 +20,7 @@ class CommandExecutionError(AcquisitionError):
 
 
 class CliResult(NamedTuple):
-    """One completed (or failed) CLI invocation; launch errors map to exit 127, timeouts to 124."""
+    """One completed (or failed) CLI invocation."""
 
     returncode: int
     stdout: str
@@ -35,12 +30,9 @@ class CliResult(NamedTuple):
 def _clean_child_env() -> dict[str, str]:
     """Environment for external binaries: drop interpreter-leaking variables.
 
-    yt-dlp (Homebrew Python 3.14) and other external tools must not inherit
-    this project's ``PYTHONPATH``/``PYTHONHOME``. When the sync runs inside a
-    virtualenv (e.g. an agent session exporting PYTHONPATH to a 3.11 venv),
-    the child Python loads the venv's pure-Python packages against the
-    system interpreter's compiled backends — the classic symptom is a cffi
-    version-mismatch crash inside yt-dlp's Cryptodome import.
+    A child Python that inherits this venv's ``PYTHONPATH`` (e.g. Homebrew's yt-dlp
+    Python 3.14 against a 3.11 venv) mixes pure-Python packages with incompatible
+    compiled backends — classically a cffi version-mismatch crash in Cryptodome.
     """
     env = dict(os.environ)
     for var in ("PYTHONPATH", "PYTHONHOME"):
@@ -77,12 +69,7 @@ class CommandRunner:
         return result
 
     def run_cli(self, cmd: list[str], *, timeout: float, input_text: str | None = None) -> CliResult:
-        """Run one CLI command without raising.
-
-        Launch failures and timeouts become result rows (returncode 127/124)
-        instead of exceptions, so the browser backend can report a
-        missing binary or a hung tool as an ordinary backend error.
-        """
+        """Run one CLI command without raising: launch failures map to returncode 127, timeouts to 124."""
         try:
             proc = subprocess.run(
                 cmd,

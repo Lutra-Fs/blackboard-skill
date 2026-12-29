@@ -10,12 +10,12 @@ import stat
 import uuid
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from .archive_io import (
     ACQUISITION_ERRORS,
@@ -28,15 +28,21 @@ from .archive_io import (
     safe_archive_path,
 )
 from .content_rules import sha256_file
-# Redaction of persisted values (key-name and query based) lives in
-# ``redaction`` with the single shared secret-key vocabulary; this module
-# re-exports the names its callers use.
+# Persisted-value redaction lives in ``redaction`` (one shared secret-key vocabulary); re-exported for callers.
 from .redaction import clean, redact_urls_for_error, stable_url
 
 
 _SHA256_RE = re.compile(r'[a-f0-9]{64}')
 FileStatKey = tuple[int, int, int, int]
 StageEvidence = dict[Path, tuple[FileStatKey, dict[str, Any]]]
+
+
+class DecisionInfo(TypedDict):
+    """A resource's stored acquisition decision (``fetch``/``unavailable``/``exclude``)."""
+    decision: str
+    reason: str
+    snapshot: str
+
 
 MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_COMPRESSION_RATIO = 100
@@ -56,9 +62,8 @@ def is_private_stage(root: Path) -> bool:
 def run_in_stage(stage: Path, callback: Callable[[Path], Any], *, verified_evidence: StageEvidence | None = None) -> Any:
     """Invoke *callback(stage)* with *stage* bound as the active private stage.
 
-    ``verified_evidence`` is the attempt's evidence dict: ``record_stage_evidence``
-    calls inside *callback* land there, so a worker thread records into its
-    own attempt without locking.
+    ``record_stage_evidence`` calls inside *callback* land in ``verified_evidence``,
+    so a worker thread records into its own attempt without locking.
     """
     token = _active_stage.set(stage)
     evidence_token = _active_stage_evidence.set(verified_evidence)
@@ -70,13 +75,8 @@ def run_in_stage(stage: Path, callback: Callable[[Path], Any], *, verified_evide
 
 
 def record_stage_evidence(path: Path, stat_key: FileStatKey, evidence: dict[str, Any]) -> None:
-    """Hand the digest already computed for a staged file to ``Store.prepare``.
-
-    Keyed by the resolved path with its stat key, so publication re-hashes
-    nothing that is unchanged since the provider verified it. A no-op when no
-    acquisition is active: a provider called directly keeps returning a pure
-    JSON-serializable dict.
-    """
+    """Hand the digest already computed for a staged file to ``Store.prepare``, keyed by path and stat key so
+    publication re-hashes nothing unchanged. A no-op outside an acquisition."""
     active = _active_stage_evidence.get()
     if active is not None:
         active[Path(path).resolve()] = (stat_key, evidence)
@@ -119,7 +119,7 @@ def _verify_file_sha256(
     return True
 
 
-def dumps(value):
+def dumps(value: Any) -> str:
     return json.dumps(clean(value), ensure_ascii=False, sort_keys=True)
 
 
@@ -304,24 +304,15 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
 
 
 def file_evidence(path: Path, expected_name: str | None = None) -> dict[str, Any]:
-    """Check signatures/containers rather than trusting a suffix or HTTP MIME."""
     size = validate_file_signature(path, expected_name=expected_name)
     return {'sha256': sha256_file(path), 'size': size, 'validation': 'signature-container'}
 
 
 class Acquisition:
-    """Handle for one in-flight provider download inside ``Store.acquisition``.
+    """Handle for one in-flight download inside ``Store.acquisition``: the provider writes into ``stage``
+    and stores its result dict in ``result``; ``outcome`` is the final fetch row once the context exits."""
 
-    ``stage`` is the empty per-attempt staging directory the provider writes
-    into; the caller stores the provider's outcome dict in ``result``.
-    ``verified_evidence`` collects what providers handed to
-    ``record_stage_evidence`` while running in this attempt, keyed by the
-    resolved staged path. When the context manager exits it fills ``outcome``
-    with the final fetch result row (published or failed) for the caller to
-    return.
-    """
-
-    def __init__(self, attempt: str, stage: Path, key: str = ''):
+    def __init__(self, attempt: str, stage: Path, key: str = '') -> None:
         self.attempt = attempt
         self.stage = stage
         self.key = key
@@ -332,7 +323,7 @@ class Acquisition:
 
 class Store:
     """One atomic course state. Writers hold CourseLock; reads never create files."""
-    def __init__(self, root: Path, *, create: bool = False, writable: bool | None = None):
+    def __init__(self, root: Path, *, create: bool = False, writable: bool | None = None) -> None:
         self.root = root.resolve()
         self.path = safe_archive_path(self.root, '_blackboard/state.json', label='course state')
         self.writable = create if writable is None else writable
@@ -354,9 +345,7 @@ class Store:
             if not create:
                 raise ArchiveIntegrityError('State missing; restore an initialized archive or capture a new course')
             data = {'schema_version': 1, 'resources': {}, 'runs': []}
-        # State is a validated JSON object; sub-structure is checked by
-        # check(). The raw document is private: callers use the query/command
-        # methods below instead of mutating the structure directly.
+        # The raw document is private: callers use the query/command methods instead of mutating it.
         self._data: dict[str, Any] = data
         resources = self._data.get('resources')
         if not isinstance(resources, dict):
@@ -412,13 +401,11 @@ class Store:
         return list(self._data['runs'])
 
     def registered_resources(self) -> dict[str, dict[str, Any]]:
-        """Catalog row (kind, url, revision metadata) per registered resource."""
         return {key: {'asset_id': key, 'kind': resource['kind'], 'url': resource['url'],
                       'metadata': resource.get('revision', {})}
                 for key, resource in self._data['resources'].items()}
 
     def registered_files(self, key: str) -> list[dict[str, Any]]:
-        """Registered file evidence rows for *key* without filesystem checks."""
         resource = self._data['resources'].get(key)
         if resource is None:
             return []
@@ -486,7 +473,7 @@ class Store:
             require(isinstance(info['reason'], str) and bool(info['reason'].strip()))
             require(isinstance(info['snapshot'], str))
 
-    def check(self, *, keys: set[str] | None = None):
+    def check(self, *, keys: set[str] | None = None) -> None:
         verified_dirs: set[str] = set()
         try:
             self._check_envelope(verified_dirs)
@@ -501,7 +488,7 @@ class Store:
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ArchiveIntegrityError('Invalid or unsupported course state; preserved without overwrite') from exc
 
-    def save(self):
+    def save(self) -> None:
         if not self.writable:
             raise ArchiveIntegrityError('Read-only course state')
         self.check(keys=self._dirty_keys)
@@ -517,7 +504,7 @@ class Store:
             self._rebuild_indexes()
             raise
 
-    def flush(self):
+    def flush(self) -> None:
         """Persist deferred in-memory metadata updates and any buffered batch commits."""
         if self._batch_queue:
             self._flush_batch()
@@ -531,11 +518,10 @@ class Store:
         self._batch_files_by_path.clear()
 
     @contextmanager
-    def batch(self, flush_every: int = 32) -> Iterator[Store]:
+    def batch(self, flush_every: int = 32) -> Generator[Store, None, None]:
         """Buffer prepared acquisitions and commit them in bounded two-phase chunks.
 
-        Reentrant: nested ``batch()`` blocks tighten ``flush_every`` if smaller
-        and defer the final flush until the outermost batch exits.
+        Reentrant: nested blocks tighten ``flush_every`` and defer the final flush to the outermost exit.
         """
         if flush_every < 1:
             raise ValueError('flush_every must be at least 1')
@@ -557,7 +543,6 @@ class Store:
                     self._last_batch_flush_exc = None
 
     def _flush_batch(self) -> None:
-        """Execute one two-phase commit (prepare save, link+fsync, final commit) for buffered attempts."""
         if not self._batch_queue:
             return
         self._last_batch_flush_exc = None
@@ -569,19 +554,11 @@ class Store:
             self._remove_stage(attempt)
 
     def _commit_prepared_attempts(self, chunk: list[str], *, save_before_link: bool) -> list[list[dict[str, Any]]]:
-        """Publish prepared attempts through the one two-phase commit.
+        """Publish prepared attempts via two-phase commit, returning prepared file rows per attempt.
 
-        ``save_before_link`` marks the batched flush: ``prepare()`` only
-        buffered those attempts in memory, so their intent is persisted to
-        state.json first (Phase A). A single ``publish()`` skips that save
-        because ``prepare()`` already persisted it. Phases B and C are then
-        identical: verify each staged source, hard-link it into the course and
-        fsync the new directory entries, register the files, settle every
-        attempt, and persist state.json once. A crash before that final save
-        leaves the attempts ``prepared`` on disk for ``recover()``; a failure
-        inside the commit reloads that durable state so nothing
-        half-registered survives in memory. Returns the prepared file rows
-        per attempt, in chunk order.
+        ``save_before_link`` (batched flush) persists in-memory intent first; single ``publish()``
+        skips that. A crash before the final save leaves attempts ``prepared`` for ``recover()``;
+        a failure inside the commit reloads durable state (no half-registered memory survives).
         """
         if save_before_link:
             # Phase A: persist all buffered prepared attempts to state.json in one atomic write.
@@ -667,13 +644,8 @@ class Store:
                 self._prepared_source_hashes.pop(attempt, None)
 
     def ensure_identity(self, origin: str, course_id: str) -> dict[str, str]:
-        """Bind this state file to one site origin and course id.
-
-        The state file remains the sole mutable acquisition authority. Existing
-        identity is never silently replaced; a mismatch is a cross-site or
-        cross-course integrity error.
-        """
-        identity = {"origin": str(origin).rstrip("/"), "course_id": str(course_id)}
+        """Bind this state file to one ``(origin, course_id)``; an existing identity is never silently replaced."""
+        identity = {"origin": origin.rstrip("/"), "course_id": course_id}
         current = self._data.get('archive_identity')
         if current is not None and current != identity:
             raise ArchiveIntegrityError(
@@ -684,16 +656,16 @@ class Store:
             self.save()
         return identity
 
-    def close(self):
+    def close(self) -> None:
         pass
 
-    def __enter__(self):
+    def __enter__(self) -> Store:
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: Any) -> None:
         self.close()
 
-    def asset(self, kind, url, metadata=None, *, save: bool = True):
+    def asset(self, kind: str, url: str, metadata: dict[str, Any] | None = None, *, save: bool = True) -> str:
         key = asset_id(kind, url)
         existed = key in self._data['resources']
         resource = self._data['resources'].setdefault(key, {'kind': kind, 'url': stable_url(url), 'files': []})
@@ -712,29 +684,29 @@ class Store:
                 self._dirty = True
         return key
 
-    def revision(self, key):
+    def revision(self, key: str) -> dict[str, Any]:
         return self._data['resources'][key].get('revision', {})
 
-    def decision_info(self, key):
+    def decision_info(self, key: str) -> DecisionInfo | None:
         return self._data['resources'].get(key, {}).get('decision')
 
-    def set_decision(self, key, decision, reason, snapshot, *, kind, url):
+    def set_decision(self, key: str, decision: str, reason: str, snapshot: str, *, kind: str, url: str) -> None:
         resource = self._data['resources'].setdefault(key, {'kind': kind, 'url': stable_url(url), 'files': []})
         resource['decision'] = {'decision': decision, 'reason': reason, 'snapshot': snapshot}
         self._dirty = True
         self._dirty_keys.add(key)
 
-    def failure(self, key):
+    def failure(self, key: str) -> dict[str, Any] | None:
         return self._data['resources'].get(key, {}).get('failure')
 
-    def cleanup_pending(self):
+    def cleanup_pending(self) -> list[dict[str, Any]]:
         return list(self._data.get('file_cleanup', []))
 
-    def begin_cleanup(self, entries):
+    def begin_cleanup(self, entries: Iterable[dict[str, Any]]) -> None:
         self._data['file_cleanup'] = list(entries)
         self.save()
 
-    def recover_cleanup(self, *, verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None):
+    def recover_cleanup(self, *, verified_hashes: dict[Path, tuple[FileStatKey, str]] | None = None) -> list[dict[str, Any]]:
         completed = []
         while self.cleanup_pending():
             entry = self.cleanup_pending()[0]
@@ -779,10 +751,10 @@ class Store:
             completed.append(entry)
         return completed
 
-    def success(self, key):
+    def success(self, key: str) -> dict[str, Any]:
         return self._data['resources'].get(key, {}).get('success', {})
 
-    def attempt(self, attempt):
+    def attempt(self, attempt: str) -> tuple[str, dict[str, Any]]:
         hit = self._attempt_index.get(attempt)
         if hit is not None:
             key, slot = hit
@@ -791,7 +763,7 @@ class Store:
                 return key, resource[slot]
         raise ArchiveIntegrityError('Unknown acquisition attempt: ' + attempt)
 
-    def start(self, key, snapshot, *, save: bool = True):
+    def start(self, key: str, snapshot: str, *, save: bool = True) -> str:
         if self._batch_depth > 0 and key in self._batch_keys:
             self._flush_batch()
         resource = self._data['resources'][key]
@@ -807,7 +779,7 @@ class Store:
             self._dirty = True
         return attempt
 
-    def finish(self, attempt, status, result, *, save: bool = True):
+    def finish(self, attempt: str, status: str, result: dict[str, Any], *, save: bool = True) -> None:
         key, pending = self.attempt(attempt)
         resource = self._data['resources'][key]
         outcome = {k: pending[k] for k in ('id', 'snapshot', 'started_at')}
@@ -834,7 +806,7 @@ class Store:
         else:
             self._dirty = True
 
-    def reusable(self, key, snapshot=None, *, _verified_dirs: set[str] | None = None):
+    def reusable(self, key: str, snapshot: str | None = None, *, _verified_dirs: set[str] | None = None) -> dict[str, Any] | None:
         if self._batch_depth > 0 and key in self._batch_keys:
             self._flush_batch()
         outcome = self.success(key)
@@ -856,13 +828,13 @@ class Store:
 
     def prepare(
         self,
-        attempt,
-        sources,
+        attempt: str,
+        sources: Iterable[tuple[Path | str, Path | str]],
         *,
-        status='complete',
-        result=None,
+        status: str = 'complete',
+        result: dict[str, Any] | None = None,
         verified_evidence: StageEvidence | None = None,
-    ):
+    ) -> list[dict[str, Any]]:
         """Persist exact publication and completion intent before touching targets."""
         key, pending = self.attempt(attempt)
         prepared = []
@@ -932,7 +904,7 @@ class Store:
             self.save()
         return prepared
 
-    def publish(self, attempt):
+    def publish(self, attempt: str) -> list[dict[str, Any]]:
         if self._batch_depth > 0 and attempt in self._batch_attempts:
             _, pending = self.attempt(attempt)
             if pending['status'] != 'prepared':
@@ -944,21 +916,16 @@ class Store:
         return self._commit_prepared_attempts([attempt], save_before_link=False)[0]
 
     def begin_acquisition(self, key: str, snapshot: str) -> Acquisition:
-        """Start an acquisition attempt and create its isolated staging directory.
-
-        Must be called on the main thread before any provider work begins.
-        """
+        """Start an acquisition attempt with its isolated staging directory; main thread only."""
         attempt = self.start(key, snapshot, save=False)
         stage = self._stage_path(attempt)
         stage.mkdir(parents=True, exist_ok=False)
         return Acquisition(attempt, stage, key=key)
 
     def finalize_acquisition(self, record: Acquisition, *, exc: BaseException | None = None) -> dict[str, Any]:
-        """Collect, prepare, publish/finish, and clean up a started acquisition.
+        """Collect, prepare, publish/finish and clean up a started acquisition on the main thread.
 
-        Must be called on the main thread. When *exc* is provided it is handled
-        through the same error/cleanup path as exceptions raised during
-        preparation or publication.
+        *exc* takes the same error/cleanup path as an exception raised during preparation or publication.
         """
         attempt = record.attempt
         stage = record.stage
@@ -1007,22 +974,11 @@ class Store:
         return record.outcome
 
     @contextmanager
-    def acquisition(self, key: str, snapshot: str) -> Iterator[Acquisition]:
-        """Run one provider download as a prepare/publish transaction.
+    def acquisition(self, key: str, snapshot: str) -> Generator[Acquisition, None, None]:
+        """Run one download as a prepare/publish transaction yielding an ``Acquisition``.
 
-        Creates a fresh per-attempt staging directory and yields an
-        :class:`Acquisition`. The caller writes provider files into
-        ``acquisition.stage`` and stores the provider's result dict in
-        ``acquisition.result``. On clean exit the staged files are collected
-        (provider-embedded staging paths rewritten to course-relative
-        finals; evidence recorded through ``record_stage_evidence`` lets
-        ``prepare()`` skip re-hashing unchanged files), the exact publication
-        intent is persisted with ``prepare()``, and ``publish()`` links the
-        files into the course. A failed provider
-        status, a provider error, or a file-less success finishes the attempt
-        'failed'; an unexpected exception propagates after cleanup, leaving
-        the running attempt to ``recover()``. A prepared attempt keeps its
-        staging directory so ``recover()`` can settle it.
+        Provider error/failed status/file-less success finishes 'failed'; unexpected exceptions
+        propagate (running attempt left to ``recover()``). Prepared attempts keep their staging.
         """
         record = self.begin_acquisition(key, snapshot)
         exc: BaseException | None = None
@@ -1051,12 +1007,9 @@ class Store:
         *,
         verified_evidence: dict[Path, tuple[FileStatKey, dict[str, Any]]] | None = None,
     ) -> list[tuple[Path, Path]]:
-        """Gather provider output files, rewriting embedded staging paths.
+        """Gather provider output files, rewriting embedded absolute staging paths to course-relative ones.
 
-        Provider metadata may embed temporary absolute staging paths; those
-        are rewritten to final course-relative paths before registration.
-        Partial downloads (``.part``/``.tmp``) and reading-list manifests are
-        deliberately never published.
+        Partial downloads (``.part``/``.tmp``) and reading-list manifests are deliberately never published.
         """
         sources = []
         for path in sorted(stage.rglob('*')):
@@ -1084,7 +1037,7 @@ class Store:
                     verified_evidence.pop(path.resolve(), None)
         return sources
 
-    def recover(self):
+    def recover(self) -> list[str]:
         self.recover_cleanup()
         recovered = []
         for resource in list(self._data['resources'].values()):
@@ -1145,7 +1098,7 @@ class Store:
         except OSError:
             pass
 
-    def run(self, command, data, *, run_id=None, status='complete'):
+    def run(self, command: str, data: dict[str, Any], *, run_id: str | None = None, status: str = 'complete') -> str:
         key = run_id or uuid.uuid4().hex
         previous = next((r for r in self._data['runs'] if r['id'] == key), {})
         run = {'id': key, 'command': command, 'started_at': previous.get('started_at', datetime.now(timezone.utc).isoformat()),
@@ -1161,7 +1114,7 @@ class Store:
         self.save()
         return key
 
-    def attempts(self):
+    def attempts(self) -> list[dict[str, Any]]:
         rows = []
         for key, resource in self._data['resources'].items():
             for slot in ('pending', 'success', 'failure'):

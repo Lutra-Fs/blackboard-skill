@@ -4,6 +4,7 @@ import contextlib
 import shlex
 import sys
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from .cookie_store import CookieStore
 from .redaction import clean, stable_url
 from .resource_store import (
     Acquisition,
+    DecisionInfo,
     Store,
     asset_id,
     run_in_stage,
@@ -34,12 +36,13 @@ from .resource_store import (
 from .rest_crawler import RestCrawler
 from .safe_fetch import HttpFetcher, RateLimitedError
 from .site_config import SiteConfig
+from .sync_models import Page
 from .url_policy import parse_course_id, require_blackboard_id
 from .cli_requests import CLI_PATH, FetchRequest, BrowserOptions, UsageError
 
-def resolve_course(value, site_config: SiteConfig):
+def resolve_course(value: str, site_config: SiteConfig) -> str:
     try:
-        if str(value).startswith('_'):
+        if value.startswith('_'):
             return require_blackboard_id(value)
         return parse_course_id(value, None, site_config=site_config)
     except (RuntimeError, ValueError) as exc:
@@ -47,26 +50,25 @@ def resolve_course(value, site_config: SiteConfig):
 
 
 class Session:
-    def __init__(self, course_id, options: BrowserOptions, *, site_config: SiteConfig):
+    def __init__(self, course_id: str, options: BrowserOptions, *, site_config: SiteConfig) -> None:
         self.site = site_config
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
         self.browser = BrowserSession(session=options.browser_session or default_session)
-        # Same-browser invariant by construction: the store reads cookies
-        # through the very session object that navigates.
+        # Same-browser invariant by construction: the store reads cookies through the session that navigates.
         self.cookies = CookieStore(self.browser, domains=self.site.cookie_origins())
         self.fetcher = HttpFetcher(cookie_store=self.cookies, auth_origin=self.site.origin,
                                    site_config=self.site)
 
-    def transport(self):
+    def transport(self) -> tuple[BrowserSession, HttpFetcher]:
         """Return business transports without navigating or checking login."""
         return self.browser, self.fetcher
 
-    def refresh_credentials(self):
+    def refresh_credentials(self) -> None:
         """Re-read browser cookies after an in-browser hop minted new ones."""
         self.cookies.refresh()
 
-    def close(self):
+    def close(self) -> None:
         try:
             if hasattr(self.fetcher, 'close'):
                 self.fetcher.close()
@@ -74,7 +76,7 @@ class Session:
             self.browser.close()
 
 
-def ensure_writable(root):
+def ensure_writable(root: Path) -> None:
     if not root.is_dir():
         raise ValueError('Course root must already exist')
     if (root / '_blackboard/course-tree.json').exists() and not (root / '_blackboard/state.json').exists():
@@ -83,8 +85,9 @@ def ensure_writable(root):
         )
 
 
-def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | None = None,
-            pages=None, source_status=None) -> dict[str, Any]:
+def capture(root: Path, course: str, session: Session | None, *, dry_run: bool = False,
+            site_config: SiteConfig | None = None, pages: list[Page] | None = None,
+            source_status: dict[str, Any] | None = None) -> dict[str, Any]:
     state = ArchiveState(root)
     site = resolve_site(site_config, state.existing_tree, course=course)
     course_id = resolve_course(course, site)
@@ -95,6 +98,7 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
     if state.existing_tree:
         state.validate_tree_structure(state.existing_tree)
     if pages is None:
+        assert session is not None
         _, fetcher = session.transport()
         crawler = RestCrawler(fetcher, course_id, site_config=site)
         pages = crawler.crawl()
@@ -125,7 +129,7 @@ def capture(root, course, session, *, dry_run=False, site_config: SiteConfig | N
         return result
 
 
-def status(root, *, site_config: SiteConfig | None = None):
+def status(root: Path, *, site_config: SiteConfig | None = None) -> dict[str, Any]:
     state = ArchiveState(root)
     if not state.existing_tree:
         state_path = safe_archive_path(root, '_blackboard/state.json')
@@ -194,17 +198,16 @@ def status(root, *, site_config: SiteConfig | None = None):
             'other_generations': generations}
 
 
-def request_get(root, path: str, *, site_config: SiteConfig | None = None):
+def request_get(root: Path, path: str, *, site_config: SiteConfig | None = None) -> dict[str, Any]:
     """Raw read-only GET of a site-relative JSON path through the cookie chain."""
     state = ArchiveState(root)
     if not state.existing_tree:
         raise ArchiveIntegrityError('No published course tree; capture first')
     site = resolve_site(site_config, state.existing_tree)
-    if not str(path).startswith('/'):
-        path = '/' + str(path)
+    if not path.startswith('/'):
+        path = '/' + path
     url = site.origin.rstrip('/') + path
-    # One short-lived session per call. This command cleans up its own task
-    # group afterward; cookies remain in the browser profile.
+    # One short-lived session per call; it cleans up its own task group afterward.
     browser = BrowserSession(session='blackboard-request')
     fetcher = None
     try:
@@ -219,14 +222,13 @@ def request_get(root, path: str, *, site_config: SiteConfig | None = None):
     return {'path': path, 'data': result}
 
 
-def _prepare_materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext, provider: providers.Provider,
-                         *, refresh: bool = False, batch_save: bool = False):
-    """Run the main-thread decision, reuse, and revision checks before downloading.
+def _prepare_materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext,
+                         provider: providers.Provider, *, refresh: bool = False,
+                         batch_save: bool = False) -> tuple[str, dict[str, Any] | None]:
+    """Main-thread decision, reuse and revision checks; ``early_row`` is None when a download is needed.
 
-    Returns ``(asset_key, early_row)`` where ``early_row`` is ``None`` when the
-    resource must be downloaded. Which earlier success stands in for the
-    download, and how it is confirmed against the remote, is the provider's
-    knowledge (``reusable_entry`` / ``check_revision``).
+    Which earlier success stands in for the download, and how it is confirmed
+    against the remote, is the provider's knowledge.
     """
     key = item.key
     info = db.decision_info(key)
@@ -242,14 +244,7 @@ def _prepare_materialize(db: Store, item: providers.WorkItem, ctx: providers.Fet
 
 def materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext, provider: providers.Provider,
                 *, refresh: bool = False, batch_save: bool = False) -> dict[str, Any]:
-    """Download one resource unless an earlier success still covers it.
-
-    The provider names the earlier success that stands in for the download
-    and confirms it is still current; an attachment found reusable is checked
-    against the remote first: a changed CDN path or length downloads again,
-    an unreachable remote keeps the local copy, and a missing sign-in is
-    recorded as the run's action item.
-    """
+    """Download one resource unless the provider's reusable earlier success still covers it."""
     key, early = _prepare_materialize(db, item, ctx, provider, refresh=refresh, batch_save=batch_save)
     if early is not None:
         return early
@@ -259,19 +254,20 @@ def materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext
     return acquisition.outcome
 
 
-def _decided_row(catalog, decided, key):
+def _decided_row(catalog: dict[str, dict[str, Any]], decided: dict[str, DecisionInfo], key: str) -> dict[str, Any]:
     row = catalog[key]
     return {'asset_id': key, 'kind': row['kind'], 'url': row['url'],
             'status': decided[key]['decision'], 'reason': decided[key]['reason']}
 
 
-def _decided_only_result(snapshot, request, results, *, recovered=None, pending_ids=None):
-    """Fetch payload for an answered-entirely-by-resource-decisions request.
+def _decided_only_result(snapshot: str, request: FetchRequest, results: list[dict[str, Any]], *,
+                         recovered: list[str] | None = None, pending_ids: list[str] | None = None) -> dict[str, Any]:
+    """Payload for a request answered entirely by resource decisions.
 
-    ``pending_ids is not None`` marks the settled variant returned after
-    recovery; the offline fast path (before recovery) omits the field.
+    ``pending_ids`` is set only on the settled (post-recovery) variant, so the
+    offline fast path omits the field.
     """
-    payload = {'snapshot': snapshot, 'dry_run': bool(request.dry_run), 'results': results,
+    payload = {'snapshot': snapshot, 'dry_run': request.dry_run, 'results': results,
                'recovered': recovered if recovered is not None else [],
                'complete': not pending_ids,
                'outcome': 'blocked' if pending_ids else 'complete',
@@ -281,12 +277,13 @@ def _decided_only_result(snapshot, request, results, *, recovered=None, pending_
     return payload
 
 
-def _offline_fetch_plan(root, state, tree, site, expected_identity, *, db: Store | None = None, pages=None):
-    """Verified pages plus the pre-recovery offline inventory.
-
-    Read before any recovery, discovery or session activity: this is what
-    makes a decided-only request a genuinely offline skip.
-    """
+def _offline_fetch_plan(root: Path, state: ArchiveState, tree: dict[str, Any], site: SiteConfig,
+                        expected_identity: dict[str, str], *, db: Store | None = None,
+                        pages: list[Page] | None = None) -> tuple[
+    list[Page], str, list[providers.StaticResource], list[dict[str, Any]],
+    dict[str, dict[str, Any]], dict[str, DecisionInfo], list[str]]:
+    """Verified pages plus the pre-recovery offline inventory, read before any recovery, discovery or
+    session activity so a decided-only request stays a genuinely offline skip."""
     if pages is None:
         pages = state.verify_snapshot(tree, verify_page_files=False)
     snapshot = snapshot_id(tree)
@@ -301,13 +298,13 @@ def _offline_fetch_plan(root, state, tree, site, expected_identity, *, db: Store
     return pages, snapshot, resources, planned, catalog, decided, pending_ids
 
 
-def _partition_selected(work: list[providers.WorkItem], selected_ids, decided, decided_row, answered_ids=()):
-    """Restrict work to an explicit selection and split off decided rows."""
+def _partition_selected(work: list[providers.WorkItem], selected_ids: list[str] | None, decided: dict[str, DecisionInfo],
+                        decided_row: Callable[[str], dict[str, Any]],
+                        answered_ids: Iterable[str] = ()) -> tuple[list[providers.WorkItem], list[dict[str, Any]]]:
     if selected_ids:
         selected = set(selected_ids)
         found = {item.key for item in work}
-        # Registered decided resources remain addressable even when a later
-        # snapshot no longer lists them.  They are reported as decided below.
+        # Registered decided resources stay addressable even when a later snapshot no longer lists them.
         missing_selected = selected - found - set(decided) - set(answered_ids)
         if missing_selected:
             raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(sorted(missing_selected)))
@@ -334,10 +331,8 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
                                 run: list[providers.WorkItem]) -> list[dict[str, Any]]:
     """Download a run of concurrent-capable resources while serializing Store writes.
 
-    Every kind in *run* opted in through ``supports_concurrent_download``;
-    its provider's ``warm_transport`` runs once on the main thread before the
-    first worker starts, and each worker records into its own attempt's
-    evidence dict, so no locking is needed.
+    ``warm_transport`` runs on the main thread before the first worker, and each
+    worker records into its own attempt's evidence dict, so no locking is needed.
     """
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
@@ -429,14 +424,11 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
 
 
 def _materialize_work(db: Store, ctx: providers.FetchContext, work: list[providers.WorkItem],
-                      prefix: list[dict[str, Any]]):
-    """Materialize until authentication fails; keep earlier resource outcomes.
+                      prefix: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, str]:
+    """Materialize until an action item or rate limit stops the run, keeping earlier outcomes.
 
-    A kind's ``prefetch`` runs the first time the loop reaches an item of that
-    kind, over the items still ahead: attachments (first in the registry)
-    probe up front, while Panopto is not touched until execution reaches its
-    recordings, so an earlier action item or rate limit still stops the run
-    before any Panopto request.
+    A kind's ``prefetch`` runs only when execution first reaches that kind, so an
+    earlier stop still precedes any Panopto request.
     """
     registry = providers.REGISTRY
     results = list(prefix)
@@ -477,7 +469,9 @@ def _materialize_work(db: Store, ctx: providers.FetchContext, work: list[provide
     return results, failed, outcome
 
 
-def _dry_run_result(snapshot, pending_ids, discovery_skips, decided_work, work, *, dynamic_discovery):
+def _dry_run_result(snapshot: str, pending_ids: list[str], discovery_skips: list[dict[str, Any]],
+                    decided_work: list[dict[str, Any]], work: list[providers.WorkItem], *,
+                    dynamic_discovery: bool) -> dict[str, Any]:
     results = discovery_skips + decided_work + [
         {'asset_id': item.key, 'kind': item.kind, 'url': stable_url(item.url)}
         for item in work
@@ -488,8 +482,8 @@ def _dry_run_result(snapshot, pending_ids, discovery_skips, decided_work, work, 
             'dynamic_discovery_pending': dynamic_discovery and not discovery_skips}
 
 
-def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | None = None,
-          archive: ArchiveState | None = None, db: Store | None = None):
+def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_config: SiteConfig | None = None,
+          archive: ArchiveState | None = None, db: Store | None = None) -> dict[str, Any]:
     root = root.resolve()
     state = archive if archive is not None else ArchiveState(root)
     tree = state.existing_tree
@@ -503,11 +497,11 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
     store_ctx = (contextlib.nullcontext(db) if db is not None
                  else Store(root, create=False, writable=not request.dry_run))
     with store_ctx as store:
-        # Check the mutable state identity before recovery or any provider/session
-        # work. A mismatched archive must never be allowed to settle pending files.
+        # Check the mutable state identity before recovery or any provider/session work:
+        # a mismatched archive must never settle pending files.
         pages, snapshot, resources, planned, catalog, decided, pending_ids = _offline_fetch_plan(
             root, state, tree, site, expected_identity, db=store, pages=pages)
-        def finish(result):
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
             inventory = compute_coverage(root, tree, pages, planned, db=store)
             if request.dry_run and inventory['pending_file_cleanup']:
                 result.update(complete=False, outcome='blocked')
@@ -516,7 +510,7 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
         unknown_selected = [key for key in selected_ids if key not in catalog]
         if unknown_selected:
             raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(unknown_selected))
-        def decided_row(key):
+        def decided_row(key: str) -> dict[str, Any]:
             return _decided_row(catalog, decided, key)
         # A decided-only request is answered before recovery or any session work;
         # with unrelated pending attempts it is deferred until after recovery.
@@ -527,7 +521,7 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
             return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only]))
         owns_session = False
 
-        def session_for():
+        def session_for() -> Session:
             """Construct browser/cookie transports only when a provider needs them."""
             nonlocal session, owns_session
             if session is None:
@@ -542,7 +536,7 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
         recovered = []
         if not request.dry_run:
             recovered = store.recover()
-            # ``recover`` settles every pending resource before any provider work.
+        # ``recover`` settles every pending resource before any provider work.
             pending_ids = []
         if decided_only:
             return finish(_decided_only_result(snapshot, request, [decided_row(key) for key in decided_only],
@@ -601,7 +595,7 @@ def fetch(root, request: FetchRequest, session, *, site_config: SiteConfig | Non
                     session.close()
 
 
-def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False):
+def validate(root: Path, *, site_config: SiteConfig | None = None, deep: bool = False) -> dict[str, Any]:
     state = ArchiveState(root)
     issues = []
     tree = state.existing_tree

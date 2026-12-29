@@ -8,9 +8,7 @@ from urllib.parse import urlparse
 from .site_config import SiteConfig
 
 
-# Video transcript hosts supported by the youtube_transcripts stage (yt-dlp
-# driven). TED talks use /talks/<slug> and are captured through the same
-# transcript pipeline as YouTube.
+# yt-dlp transcript hosts; TED uses /talks/<slug> through the same pipeline as YouTube.
 VIDEO_HOSTS = frozenset({
     "www.youtube.com",
     "youtube.com",
@@ -23,7 +21,7 @@ VIDEO_HOSTS = frozenset({
 
 
 def require_blackboard_id(value: str, *, label: str = "Blackboard id") -> str:
-    value = str(value or "").strip()
+    value = (value or "").strip()
     if not re.fullmatch(r"_[A-Za-z0-9-]+_\d+", value):
         raise ValueError(f"Invalid {label}: {value!r}")
     return value
@@ -117,13 +115,10 @@ def _resolve_host_ips(host: str, port: int) -> set[ipaddress.IPv4Address | ipadd
 
 
 def is_resolved_public_https_url(url: str) -> bool:
-    """``True`` only when *url* is a public HTTPS URL whose DNS answers are all public.
+    """``True`` only when *url* passes ``is_safe_public_https_url`` and all its DNS answers are public.
 
-    Extends :func:`is_safe_public_https_url` (syntax only) with a resolver
-    check, closing the SSRF/DNS-rebinding path where a public-looking hostname
-    answers with a loopback, private, or link-local address. IP literals are
-    checked directly, without the resolver. Fails closed: an empty answer set,
-    or any ``OSError``/``ValueError`` from the resolver, rejects the URL.
+    Closes the SSRF/DNS-rebinding path where a public-looking hostname resolves to a
+    loopback/private/link-local address. Fails closed on an empty answer set or resolver error.
     """
     host = _safe_https_host(url)
     if host is None:
@@ -170,11 +165,9 @@ def is_blackboard_url(
 
 
 def parse_course_id(course_url: str, explicit: str | None, *, site_config: SiteConfig) -> str:
-    """Infer, or confirm, the ``_NNNNN_1`` course id a Blackboard course URL names.
+    """Infer (or confirm ``explicit`` against) the course id in a Blackboard course URL on the configured site.
 
-    The URL must belong to the configured site. An explicit id has to agree
-    with the one the URL carries; otherwise the id is read from the
-    ``/courses/{id}`` path or the ``course_id`` query parameter.
+    Read from ``/courses/{id}`` or the ``course_id`` query parameter.
     """
     if not is_blackboard_url(course_url, site_config=site_config):
         raise RuntimeError(f"Course URL must use {site_config.origin}")

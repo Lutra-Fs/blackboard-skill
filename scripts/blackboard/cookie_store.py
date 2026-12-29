@@ -1,19 +1,7 @@
 """Blackboard cookie cache + RFC 6265 origin filtering over one browser session.
 
-``document.cookie`` cannot see ``HttpOnly`` cookies used by Blackboard REST
-and attachment sessions. :class:`CookieStore` therefore reads cookies through
-the :class:`browser_backend.BrowserSession` it was constructed with (the
-ego-browser page's CDP ``Network.getCookies``) and has no transport logic of
-its own. Navigation and cookies consequently always come from the same browser,
-and a fetch failure is a single-backend failure, never a silent switch to
-another browser's cookie jar.
-
-This module's single responsibility is cookie lifecycle: cache the raw
-CDP-style cookie set for ``max_age_seconds``, and filter it per request by
-RFC 6265 domain/path/secure matching so a Blackboard request only carries
-Blackboard cookies and a Leganto request only carries Leganto cookies. The
-resulting ``Cookie:`` header authorises :class:`safe_fetch.HttpFetcher` to
-call REST APIs and download attachments directly.
+``document.cookie`` misses ``HttpOnly`` cookies, so cookies come via CDP ``Network.getCookies``
+from the same ego-browser session that navigates (never a second browser's cookie jar).
 """
 
 from __future__ import annotations
@@ -38,15 +26,9 @@ def _is_expired(cookie: dict[str, Any], now: float) -> bool:
 
 
 class CookieStore:
-    """Cached cookie set from the session's browser backend, filtered per-request by origin.
+    """Cookie cache from the session's browser backend, filtered per request URL (no all-origins header).
 
-    Cookies are cached for ``max_age_seconds`` (default 5 minutes). Every read
-    is filtered against one request URL, so there is no all-origins header:
-    :meth:`warm` fills the cache ahead of a fan-out, :meth:`refresh` re-reads
-    the browser after a hop may have minted cookies, and :meth:`update`
-    injects a snapshot captured inside a compound browser script. ``domains``
-    names the origins whose cookies this store reads (the site's
-    ``cookie_origins()``); reads are scoped to the selected site and integrations.
+    ``domains`` names the origins whose cookies are read (the site's ``cookie_origins()``).
     """
 
     def __init__(self, browser: BrowserSession, *, domains: tuple[str, ...]) -> None:
@@ -59,9 +41,7 @@ class CookieStore:
     def cookie_header(self, url: str, *, max_age_seconds: float = 300.0) -> str:
         """Return the ``name=value; ...`` cookies RFC 6265 lets ``url`` carry.
 
-        The cache is re-read first when it is older than ``max_age_seconds``.
-        Cookies are domain/path/secure matched against ``url`` alone, so a
-        Blackboard request never carries Leganto or Panopto cookies.
+        Re-reads the cache when older than ``max_age_seconds``.
         """
         if not url:
             raise ValueError("cookie_header requires the request URL")
@@ -75,8 +55,7 @@ class CookieStore:
     def refresh(self) -> None:
         """Drop the cache and re-read the browser after a hop may have minted cookies.
 
-        A failed re-read leaves the cache empty: the next read retries rather
-        than serving the cookies this refresh was meant to replace.
+        A failed re-read leaves the cache empty so the next read retries rather than serving stale cookies.
         """
         with self._lock:
             self._cached = None
@@ -103,7 +82,6 @@ class CookieStore:
             self._cache_at = time.time()
 
     def _snapshot(self, now: float, max_age_seconds: float) -> list[dict[str, Any]]:
-        """Return the cached cookie set, fetching it once when cold or stale."""
         cached = self._cached
         if cached is not None and (now - self._cache_at) <= max_age_seconds:
             return cached
@@ -165,11 +143,7 @@ class CookieStore:
         return "; ".join(pairs)
 
     def _fetch_raw(self) -> list[dict[str, Any]]:
-        """Fetch raw CDP-style cookies through the session's ego-browser backend.
-
-        An empty cookie set is a valid read result; transport failures surface
-        as browser dependencies, not authentication failures.
-        """
+        """Fetch raw CDP-style cookies through the ego-browser backend: an empty set is a valid read result."""
         try:
             return self._browser.cookies(list(self.domains))
         except RuntimeError as exc:

@@ -45,9 +45,8 @@ def evaluate_crawl_completeness(pages: list[Page], source_status: dict, existing
     id_set = {p.content_id for p in pages}
     if len(id_set) != len(pages):
         reasons.append('duplicate-node-id')
-    # Some recursive REST responses omit the enclosing course container. A top-level
-    # record represents that boundary explicitly with depth 0, one breadcrumb,
-    # and the unresolved parent ID as parent_title. Do not invent a page for it.
+    # Recursive REST responses sometimes omit the course container: a depth-0 record
+    # marks that boundary (unresolved parent in parent_title). Do not invent a page.
     boundaries = {p.parent_id for p in pages if p.parent_id and p.parent_id not in id_set
                   and p.depth == 0 and len(p.breadcrumbs) == 1 and p.parent_title == p.parent_id}
     if any(p.parent_id and p.parent_id not in id_set and p.parent_id not in boundaries for p in pages):

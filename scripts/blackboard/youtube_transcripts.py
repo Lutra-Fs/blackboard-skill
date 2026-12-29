@@ -27,15 +27,13 @@ from .sync_models import Page
 if TYPE_CHECKING:
     from .runtime import CommandRunner
 
-# Default English includes regional tags and the original automatic track.
-# Select one available track per requested language, preferring manual captions;
-# do not fetch every translation or infer absence from an exact-tag mismatch.
+# Default English includes regional tags and the original automatic track: select one
+# track per language (manual first) rather than inferring absence from an exact-tag miss.
 DEFAULT_LANGUAGES = ("en",)
 
-# yt-dlp is the single subprocess boundary for YouTube capture. It reads the
-# browser cookie jar in-memory (no file is written) and exits with a non-zero
-# code on bot-detection or a missing video. YouTube changes often enough that a
-# failure on a public video usually means a stale yt-dlp.
+# yt-dlp reads the browser cookie jar in memory (no file written) and exits non-zero
+# on bot-detection or a missing video. YouTube changes often: a public-video failure
+# usually means a stale yt-dlp.
 YT_DLP_STALE_HINT = (
     "If the video is public, an outdated yt-dlp is the likely cause: re-run with "
     "`uv run --upgrade scripts/blackboard_cli.py ...` to refresh it."
@@ -43,13 +41,8 @@ YT_DLP_STALE_HINT = (
 
 
 def ytdlp_command() -> list[str]:
-    """Command prefix that runs yt-dlp out of process.
-
-    Prefers this interpreter's ``yt_dlp`` module (a PEP 723 ``uv run`` or
-    ``.venv`` install), so the subprocess uses the dependency the CLI declared;
-    otherwise falls back to a ``yt-dlp`` binary on ``PATH``. Resolved per
-    invocation, never at import, so offline commands pay no yt-dlp cost.
-    """
+    """Command prefix for yt-dlp: this interpreter's ``yt_dlp`` module when installed,
+    else ``yt-dlp`` on ``PATH``; resolved per invocation so offline commands pay no yt-dlp cost."""
     if importlib.util.find_spec("yt_dlp") is not None:
         return [sys.executable, "-m", "yt_dlp"]
     binary = shutil.which("yt-dlp")
@@ -168,20 +161,15 @@ def _ytdlp_base(cookies_browser: str | None, canonical_url: str) -> list[str]:
 COOKIES_BROWSERS: frozenset[str] = frozenset({
     "brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale",
 })
-# ``BROWSER`` or ``BROWSER:profile``. The profile is a bare name (letters,
-# digits, space, dot, underscore, hyphen) so it can never carry a path
-# separator or a yt-dlp flag; keyring/container syntax is not accepted.
+# ``BROWSER`` or ``BROWSER:profile``; the profile is a bare name so it can never carry
+# a path separator or yt-dlp flag (keyring/container syntax not accepted).
 _COOKIES_BROWSER = re.compile(r"(?P<browser>[A-Za-z]+)(?::(?P<profile>[A-Za-z0-9._ -]+))?")
 
 
 def validate_cookies_browser(value: str | None) -> str | None:
-    """Validate a ``--youtube-cookies-browser`` value, returning it unchanged.
+    """Validate ``--youtube-cookies-browser`` (allowlisted ``BROWSER[:profile]``) or raise ``ValueError``.
 
-    Accepts an allowlisted browser name, optionally ``:profile``. Raises
-    ``ValueError`` for an unknown browser, a profile containing ``..`` (path
-    traversal), a profile starting with ``-`` (flag-shaped), a profile with no
-    letters or digits, or any other character outside ``[A-Za-z0-9._ -]``.
-    ``None`` passes through as "not requested".
+    Profiles containing ``..`` or starting with ``-`` are rejected; ``None`` passes through.
     """
     if value is None:
         return None
@@ -199,11 +187,9 @@ def validate_cookies_browser(value: str | None) -> str | None:
 
 
 def fetch_video_metadata(canonical_url: str, *, cookies_browser: str | None, runner: CommandRunner | None = None) -> dict[str, Any]:
-    """Return yt-dlp's full --dump-json payload for a canonical video URL.
+    """Return yt-dlp's ``--dump-json`` payload for a canonical video URL.
 
-    The raw payload is the untrusted upstream response; callers consume it only
-    through :func:`safe_video_summary`, which projects it onto an allowlist.
-    yt-dlp selects the correct extractor (YouTube or TED) from the URL host.
+    Untrusted upstream data: project it through ``safe_video_summary`` before use.
     """
     from .runtime import CommandExecutionError, CommandRunner
 
@@ -234,12 +220,8 @@ def fetch_transcripts(
     cookies_browser: str | None,
     runner: CommandRunner | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Download one or more language tracks in a single yt-dlp invocation.
-
-    Writes ``<workdir>/transcript.<lang>.vtt`` and returns a mapping of
-    ``language -> ("vtt", body)`` for every non-empty VTT file produced,
-    preserving partial results even when yt-dlp exits non-zero.
-    """
+    """Download language tracks in one yt-dlp call (``<workdir>/transcript.<lang>.vtt``), returning
+    ``language -> ("vtt", body)`` and keeping partial results on a non-zero exit."""
     from .runtime import CommandRunner
 
     requested = list(dict.fromkeys(language for language in languages if language))
@@ -371,11 +353,8 @@ def safe_video_summary(meta: dict[str, Any], caption_languages: list[str] | None
 
 
 def select_caption_tracks(requested: list[str], manual: list[str], automatic: list[str]) -> list[dict[str, str]]:
-    """Choose one safe language tag per request, manual before automatic.
-
-    A base language such as en accepts its variants. An explicit regional tag
-    stays exact. Original automatic captions precede generic/translated ones.
-    """
+    """Choose one safe language tag per request: manual before automatic, base language
+    (``en``) accepts variants, explicit regional tags stay exact, original automatic before translated."""
     tracks: list[dict[str, str]] = []
     for language in requested:
         def candidates(available: list[str], language: str = language) -> list[str]:

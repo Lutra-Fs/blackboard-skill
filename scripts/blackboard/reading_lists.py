@@ -44,12 +44,9 @@ def leganto_ris_export_target(list_url: str, *, site_config: SiteConfig) -> tupl
 
 
 def leganto_excel_export_url(list_url: str, *, site_config: SiteConfig) -> str | None:
-    """Build Leganto's native Excel export URL for a reading list.
+    """Leganto's native Excel export URL: ``/rl/files/en/excel/list/{id}/true`` plus export options.
 
-    The URL pattern mirrors the RIS export but lives under
-    ``/rl/files/en/excel/list/{id}/true`` with query parameters controlling
-    permalink/availability/notes/tags export. The HTTP fetcher downloads it
-    directly with the Leganto session cookie — no DOM click needed.
+    Downloaded directly by the HTTP fetcher with the Leganto session cookie — no DOM click.
     """
     list_id = leganto_list_id(list_url, site_config=site_config)
     if not list_id:
@@ -146,13 +143,11 @@ def resolve_leganto_list(
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
 ) -> tuple[str, str, int] | None:
-    """Open the LTI launch and read the list once the browser has settled on it.
+    """Open the LTI launch and read the list once the browser settles, in one ego-browser subprocess.
 
-    Navigation and polling run inside one ego-browser subprocess; reads repeat
-    every ``POLL_INTERVAL_SECONDS`` within ``wait_seconds * retry_count`` and no
-    sleep follows the last read. When ``cookie_store`` is given, the Leganto
-    session cookie minted by the launch is captured in the same script and
-    injected into the store.
+    Polls every ``POLL_INTERVAL_SECONDS`` within ``wait_seconds * retry_count`` (no sleep
+    after the last read). With ``cookie_store``, the LTI-minted Leganto session cookie is
+    captured and injected in the same script.
     """
     budget = wait_seconds * max(1, retry_count)
     leganto_origin = json.dumps(site_config.leganto_origin or "")

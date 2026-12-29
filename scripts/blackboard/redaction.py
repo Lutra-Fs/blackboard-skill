@@ -1,21 +1,8 @@
-"""Single redaction module: one secret-key vocabulary, two scrubbing behaviors.
+"""One secret-key vocabulary shared by persisted-value scrubbing and error-text scrubbing.
 
-Two redaction behaviors share this module:
-
-* key-name based scrubbing of values persisted to archive state or printed in
-  CLI envelopes, and
-* URL/query based scrubbing of error text.
-
-Both use ONE vocabulary here, so a key considered secret in one context
-(OAuth ``code`` in a redirect URL) is considered secret in the other (an
-envelope field named ``code``). ``resource_store`` and ``browser_backend``
-import from this module instead of keeping private copies.
-
-Key matching normalizes like browser-backend errors always did: the key is
-URL-unquoted up to 6 times, NFKC-normalized, and stripped to alphanumeric
-compact form, then matched against :data:`SECRET_KEY_NAMES` (exact match),
-:data:`SECRET_KEY_MARKERS` (substring match), or :data:`SECRET_KEY_PREFIXES`
-(AWS/GCS signed-header prefixes).
+Shared so a secret in one context (OAuth ``code`` in a URL) is secret in the other (a
+``code`` envelope field). Keys are unquoted (6x), NFKC-normalized and compacted before
+matching ``SECRET_KEY_NAMES`` / ``SECRET_KEY_MARKERS`` / ``SECRET_KEY_PREFIXES``.
 """
 
 from __future__ import annotations
@@ -25,13 +12,9 @@ import re
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-# ---------------------------------------------------------------------------
 # Shared secret-key vocabulary
-# ---------------------------------------------------------------------------
 
-#: Exact compact-match key names that always denote a secret bearer value:
-#: OAuth/SAML grant parameters and cloud-signing key ids. These apply to
-#: envelope field names too (see module docs).
+#: OAuth/SAML grant parameters and cloud-signing key ids (exact compact match).
 SECRET_KEY_NAMES = frozenset({
     "accesstoken", "apikey", "assertion", "auth", "authorization",
     "awsaccesskeyid", "clientsecret", "code", "credential",
@@ -42,10 +25,8 @@ SECRET_KEY_NAMES = frozenset({
     "sigalg", "signature", "state", "subscriptionkey", "ticket", "token",
 })
 
-#: Substring markers: any key whose compact form contains one of these is
-#: treated as secret-bearing. Persister scrubbing contributes ``tabid`` and
-#: URL-canonicalization contributes ``sign``/``auth``/``policy``/``key``
-#: beyond the error-redaction markers, so both contexts stay equally strict.
+#: Substring markers. Persister scrubbing contributes ``tabid`` and URL
+#: canonicalization ``sign``/``auth``/``policy``/``key`` so both contexts stay equally strict.
 SECRET_KEY_MARKERS = frozenset({
     "accesstoken", "apikey", "assertion", "auth", "authcode", "authorization",
     "clientsecret", "codeverifier", "cookie", "credential", "csrf",
@@ -61,7 +42,7 @@ SECRET_KEY_PREFIXES = ("xamz", "xgoog")
 
 
 def _bounded_decode(value: str) -> str:
-    decoded = str(value)
+    decoded = value
     for _ in range(6):
         next_value = unquote(decoded)
         if next_value == decoded:
@@ -72,23 +53,15 @@ def _bounded_decode(value: str) -> str:
 
 @functools.lru_cache(maxsize=4096)
 def is_secret_key(value: str) -> bool:
-    """True when a field/query key name marks its value as a secret.
-
-    The key is unquoted (bounded), NFKC-normalized, and compacted to
-    alphanumerics before matching, so ``Key-Pair-Id``, ``key_pair_id``, and
-    ``keypairid`` all behave identically.
-    """
     compact = re.sub(r"[^a-z0-9]", "", _bounded_decode(value).casefold())
-    return bool(
+    return (
         compact in SECRET_KEY_NAMES
         or compact.startswith(SECRET_KEY_PREFIXES)
         or any(marker in compact for marker in SECRET_KEY_MARKERS)
     )
 
 
-# ---------------------------------------------------------------------------
 # URL/query redaction for error text
-# ---------------------------------------------------------------------------
 
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
 _NETWORK_PATH_REF_IN_TEXT = re.compile(
@@ -183,13 +156,11 @@ def redact_url_for_error(url: str) -> str:
 
 
 def redact_urls_for_error(text: str) -> str:
-    """Scrub URLs, auth/cookie headers, and secret assignments from error text.
+    """Scrub URLs, auth/cookie headers and secret assignments from error text.
 
-    Absolute URLs keep scheme/host/path but drop queries and auth-bearing path
-    segments; relative URLs strip queries and matrix parameters; auth/cookie
-    headers, Bearer tokens, and bare ``key=value`` assignments whose key is in
-    the shared vocabulary are masked. Used for backend and CLI error messages
-    (never for archived course content).
+    Absolute URLs keep scheme/host/path, dropping queries and auth-bearing segments;
+    relative URLs drop queries/matrix params; auth/cookie headers, Bearer tokens and
+    secret ``key=value`` pairs are masked. For error messages only, never course content.
     """
     normalized = text.replace("\\/", "/")
     redacted = _URL_IN_TEXT.sub(
@@ -211,9 +182,7 @@ def redact_urls_for_error(text: str) -> str:
     return _redact_secret_assignments(redacted)
 
 
-# ---------------------------------------------------------------------------
 # Key-name based scrubbing for persisted values
-# ---------------------------------------------------------------------------
 
 _URL_IN_VALUE = re.compile(r'https?://[^\s<>"\x27)]+')
 _NETWORK_PATH_REF_IN_VALUE = re.compile(
@@ -254,14 +223,10 @@ def stable_url(value: str) -> str:
 
 
 def clean(value):
-    """Recursively drop credential-bearing keys and scrub URLs from a value.
+    """Recursively drop secret keys, canonicalize URLs via ``stable_url`` and mask Bearer tokens.
 
-    Dict keys are checked against the shared secret-key vocabulary; strings
-    have their absolute URLs, protocol-relative URLs, and parameterized
-    relative URLs canonicalized through :func:`stable_url`, and Bearer tokens
-    masked. Used before values or archived course text are persisted to archive
-    state or printed in CLI envelopes (error strings should also pass through
-    :func:`redact_urls_for_error`).
+    For values and course text persisted or printed in envelopes; error strings
+    should also pass through ``redact_urls_for_error``.
     """
     if isinstance(value, dict):
         return {k: clean(v) for k, v in value.items() if not is_secret_key(str(k))}

@@ -152,10 +152,8 @@ class ArchiveState:
     ) -> list[Page]:
         """Rehydrate pages selected by one tree payload.
 
-        When ``verify_page_files`` is False and a node carries an embedded
-        ``links`` index, the page is reconstructed directly from ``course-tree.json``
-        without opening per-page ``source.json``/``links.json``/``page.md`` files
-        (avoiding hundreds of iCloud Drive dataless materializations).
+        With ``verify_page_files`` False and an embedded ``links`` index, pages come
+        from ``course-tree.json`` alone — avoiding hundreds of iCloud dataless materializations.
         """
         generation_id, entries = self.validate_tree_structure(tree, expected_run_id=expected_run_id)
         tree_course_id = str(tree.get("course_id") or "")
@@ -253,13 +251,11 @@ class ArchiveState:
         return pages
 
     def verify_snapshot(self, tree: dict[str, Any] | None, *, verify_page_files: bool = True) -> list[Page]:
-        """Verify one published course tree and return its rehydrated pages.
+        """Verify one published tree and return its pages.
 
-        Every node must agree with the page artifacts it was published from:
-        attachment inventory and URL identity, text and description hashes,
-        due date and parent identity. With ``verify_page_files`` False a node
-        carrying an embedded ``links`` index is checked against that index
-        alone, so no page file is opened.
+        Nodes must agree with published attachment inventory/URLs, text/description
+        hashes, due date and parent. With ``verify_page_files`` False, embedded ``links``
+        nodes are checked against that index alone (no page file opened).
         """
         if not tree or not isinstance(tree.get("nodes"), list):
             raise ArchiveIntegrityError("Published course tree is missing or invalid")

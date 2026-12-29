@@ -36,9 +36,9 @@ class CourseLock(AbstractContextManager["CourseLock"]):
         poll_interval: float = 0.05,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
-        self.operation = str(operation or "write")
-        self.course_id = str(course_id or "") or None
-        self.run_id = str(run_id or "") or None
+        self.operation = operation or "write"
+        self.course_id = course_id or None
+        self.run_id = run_id or None
         self.timeout = max(0.0, float(timeout))
         self.poll_interval = max(0.01, float(poll_interval))
         self._lock: filelock.BaseFileLock | None = None

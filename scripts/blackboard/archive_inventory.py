@@ -46,7 +46,6 @@ def resolve_site(explicit: SiteConfig | None, tree: dict[str, Any] | None, *, co
 
 
 def site_origin_mismatch(tree: dict[str, Any], site: SiteConfig) -> bool:
-    """True when a published tree's origin disagrees with the effective site."""
     origin = str(tree.get('site_origin') or '')
     return bool(origin) and origin != site.origin
 
@@ -62,12 +61,9 @@ def identity_state_issue(
     identity: dict[str, str] | None,
     site_config: SiteConfig | None,
 ) -> str | None:
-    """Classify archive-identity readiness shared by status and validate.
-
-    Returns 'identity-mismatch', 'identity-missing', 'site-config-required',
-    or None (healthy). status maps the verdict to readiness ladders or a hard
-    ArchiveIntegrityError; validate records it as an issue string.
-    """
+    """Classify archive-identity readiness: 'identity-mismatch', 'identity-missing',
+    'site-config-required', or None (healthy). Callers map verdicts differently (``status`` raises
+    on mismatch, ``validate`` records issue strings)."""
     if not identity:
         return 'identity-missing'
     expected_course_id = str(existing_tree.get('course_id') or '')
@@ -171,8 +167,7 @@ def compute_coverage(
 def dataless_size(path: Path) -> int | None:
     """``lstat`` size of an iCloud dataless placeholder, or None for a local file.
 
-    Neither check opens the file, so inspecting an evicted placeholder never
-    triggers a download; the size alone reveals a replaced or rewritten file.
+    Never opens the file (no iCloud download); size alone reveals a replaced file.
     """
     if not is_dataless(path):
         return None
@@ -180,11 +175,10 @@ def dataless_size(path: Path) -> int | None:
 
 
 def load_snapshot(root: Path, *, verify_page_files: bool = False) -> tuple[ArchiveState, list[Page]]:
-    """Open the published archive and verify its tree before any mutable state.
+    """Open the published archive and verify its tree before touching mutable state.
 
-    Page files are read only for legacy trees whose nodes lack an embedded
-    ``links`` index. Verifying the tree first keeps a corrupt or missing
-    course tree ahead of any state-file error.
+    Page files are read only for legacy trees lacking an embedded ``links`` index.
+    Tree-first ordering keeps a corrupt/missing tree error ahead of state-file errors.
     """
     state = ArchiveState(root)
     return state, state.verify_snapshot(state.existing_tree, verify_page_files=verify_page_files)

@@ -8,7 +8,7 @@ from urllib.parse import urlparse, urlunparse
 
 
 def _normalise_origin(value: str, *, label: str = "site origin") -> str:
-    value = str(value or "").strip()
+    value = (value or "").strip()
     parsed = urlparse(value)
     if (
         parsed.scheme.lower() not in {"http", "https"}
@@ -39,7 +39,7 @@ def _normalise_origin(value: str, *, label: str = "site origin") -> str:
 
 
 def _host(value: str, *, label: str) -> str:
-    text = str(value or "").strip().lower().rstrip(".")
+    text = (value or "").strip().lower().rstrip(".")
     if not text or "://" in text or "/" in text or "@" in text:
         raise ValueError(f"{label} must be a hostname, not a URL")
     return text
@@ -93,7 +93,7 @@ class SiteConfig:
         return (urlparse(self.origin).hostname or "").lower()
 
     def url(self, path: str = "") -> str:
-        return self.origin.rstrip("/") + "/" + str(path).lstrip("/") if path else self.origin
+        return self.origin.rstrip("/") + "/" + path.lstrip("/") if path else self.origin
 
     def is_blackboard_host(self, host: str | None) -> bool:
         return bool(host and host.lower().rstrip(".") == self.blackboard_host)
@@ -102,13 +102,12 @@ class SiteConfig:
         """Return whether *url* has the exact configured HTTP(S) origin.
 
         Host-only checks are suitable for cookie domain and attachment
-        allowlists, but a Blackboard API/course/login target is origin scoped.
-        Preserve non-default ports so ``https://host`` and
-        ``https://host:8443`` cannot be confused.
+        allowlists, but a Blackboard API/login target is origin scoped.
+        Non-default ports are preserved (``host`` != ``host:8443``).
         """
         expected = urlparse(origin or self.origin)
         try:
-            actual = urlparse(str(url or ""))
+            actual = urlparse(url)
             actual_port = actual.port
         except ValueError:
             return False

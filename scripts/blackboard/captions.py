@@ -1,9 +1,6 @@
-"""Shared caption projection and formatting.
+"""Shared caption projection and formatting for Panopto and YouTube.
 
-Panopto and YouTube transcripts project onto the same caption schema
-(``{Caption, Time, CaptionDuration}``) and produce the same SRT/Markdown
-output. This module owns that shared logic so both stages — and any future
-video-transcript stage — use one definition instead of two parallel copies.
+One caption schema (``{Caption, Time, CaptionDuration}``) and one SRT/Markdown renderer.
 """
 from __future__ import annotations
 
@@ -92,12 +89,8 @@ def captions_to_markdown(title: str, source_url: str, language: str, captions: l
 
 
 def safe_caption_items(captions: Any) -> list[dict[str, Any]]:
-    """Project untrusted caption data onto the allowlisted schema.
-
-    Drops malformed rows (non-dict, empty caption, non-numeric, non-finite,
-    negative, or overflowing time/duration) so the persisted rows contain only
-    Caption, Time, and CaptionDuration with finite non-negative timestamps.
-    """
+    """Project untrusted caption rows onto ``{Caption, Time, CaptionDuration}``, dropping rows with
+    empty text or non-finite/negative/overflowing timestamps."""
     safe: list[dict[str, Any]] = []
     if not isinstance(captions, list):
         return safe

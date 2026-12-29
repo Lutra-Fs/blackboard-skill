@@ -1,11 +1,8 @@
-"""Browser automation through ego-browser.
+"""Browser automation through ego-browser (the sole browser backend).
 
-ego-browser is the sole backend: :class:`BrowserSession` drives one task space
-with one ``ego-browser nodejs`` subprocess per operation, through the single
-subprocess boundary in :mod:`runtime`. Transport errors are scrubbed before
-reaching logs. Navigation and polling compound into a single script per
-workflow (``open_and_poll_json``, ``open_and_poll_cookies``), so integration
-callers need no tab plumbing and never sleep between subprocesses.
+``BrowserSession`` drives one task space with one ``ego-browser nodejs`` subprocess
+per operation. Navigation and polling compound into one script per workflow
+(``open_and_poll_json``, ``open_and_poll_cookies``) so callers never sleep between subprocesses.
 """
 
 from __future__ import annotations
@@ -22,19 +19,15 @@ from .runtime import CliResult, CommandRunner
 
 
 class BrowserUnavailable(AcquisitionError):
-    """No usable browser backend: the ego-browser CLI is missing or failed.
-
-    The CLI maps this to exit 4 (dependency action needed) rather than a
-    generic failure."""
+    """No usable browser backend: the ego-browser CLI is missing or failed (mapped to CLI exit 4)."""
 
     code = "browser.unavailable"
 
 
 class SessionRequired(AcquisitionError):
-    """The browser session is not signed in to the site.
+    """The browser session is not signed in to the site; sign in externally in the same profile, then re-run.
 
-    Sign in externally in the same browser cookie profile, then re-run. ``retryable``
-    marks it as a needs-action condition rather than a hard failure.
+    ``retryable`` marks it as a needs-action condition rather than a hard failure.
     """
 
     solution: str | None = None
@@ -54,23 +47,20 @@ class SessionRequired(AcquisitionError):
 
     @property
     def requires_user_action(self) -> bool:
-        return bool(self.retryable)
+        return self.retryable
 
 
-# ---------------------------------------------------------------------------
 # Subprocess plumbing
-# ---------------------------------------------------------------------------
 
 _COMMAND_RUNNER = CommandRunner()
 
 
 def _run_cli(cmd: list[str], *, timeout: float, input_text: str | None = None) -> CliResult:
-    """Run one CLI command without raising; launch/timeout failures become results."""
     return _COMMAND_RUNNER.run_cli(cmd, timeout=timeout, input_text=input_text)
 
 
 def _excerpt(text: str | None, limit: int = 400) -> str:
-    cleaned = " ".join(str(text or "").split())
+    cleaned = " ".join((text or "").split())
     return cleaned[:limit]
 
 
@@ -88,8 +78,7 @@ def _extract_marker(stdout: str, marker: str) -> tuple[bool, Any]:
 
 
 def _combined_output(result: CliResult) -> str:
-    """ego-browser's nodejs mode routes script ``console.log`` to stderr, so
-    marker/result scanning always covers both streams."""
+    """Both streams: ego-browser's nodejs mode routes script ``console.log`` to stderr."""
     return (result.stdout or "") + "\n" + (result.stderr or "")
 
 
@@ -117,12 +106,9 @@ _EGO_PAGE_LABEL = "p1"
 class BrowserSession:
     """One ego-browser task space, driven by one subprocess per operation.
 
-    Each script re-acquires ``taskSpace(<session>)`` and the tracked page
-    label; results are printed as a ``__BB_RESULT__ `` JSON marker line.
-    ego-browser's nodejs mode routes script ``console.log`` to stderr, so
-    markers are scanned across both output streams and unrelated noise cannot
-    corrupt them. Construction never probes or launches a browser: the first
-    operation is the first subprocess.
+    Each script re-acquires ``taskSpace(<session>)`` and the tracked page label; results
+    are printed as a ``__BB_RESULT__ `` JSON marker line. Construction never probes or
+    launches a browser: the first operation is the first subprocess.
     """
 
     backend = "ego"

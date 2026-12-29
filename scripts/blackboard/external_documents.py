@@ -67,7 +67,6 @@ def is_external_document_url(url: str, *, site_config: SiteConfig) -> bool:
     """An HTTPS document URL on a host no other stage handles."""
     if not is_safe_public_https_url(url):
         return False
-    # Exclude hosts owned by other stages / internal Blackboard.
     if (
         is_trusted_attachment_source_url(url, site_config=site_config)
         or is_blackboard_url(url, site_config=site_config)
@@ -81,7 +80,6 @@ def is_external_document_url(url: str, *, site_config: SiteConfig) -> bool:
 
 
 def filename_from_url(url: str, link_text: str | None) -> str:
-    """Derive a filename from the URL path, falling back to the link text."""
     path = urlparse(url).path
     name = unquote(path.rsplit("/", 1)[-1]) if path else ""
     name = safe_artifact_name(name, fallback="")
@@ -95,7 +93,6 @@ def filename_from_url(url: str, link_text: str | None) -> str:
 
 
 def bucket_for_doc(doc: ExternalDoc) -> str:
-    """Reuse the published normalized_bucket when available, else infer."""
     if doc.normalized_bucket:
         return doc.normalized_bucket
     return bucket_for_hierarchy(
@@ -110,10 +107,8 @@ def _node_lookup(tree: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _bucket_priority(bucket: str) -> int:
-    """Assessment > earliest week > admin. Lower week number = higher priority
-    because a cross-referenced reading is most canonically the week it first
-    appears in."""
-    text = str(bucket).casefold()
+    """Assessment > earliest week > admin; lower week = higher priority (a reading is canonical to its first week)."""
+    text = bucket.casefold()
     if "assessment" in text:
         return 100
     week = re.search(r"(?:^|/)(\d+)_week", text)
@@ -150,7 +145,6 @@ def iter_external_documents(
                 source_type="archived-page-link",
             )
             existing = docs.get(href)
-            # Keep the highest-priority bucket (assessment > earliest week).
             if existing is None or _bucket_priority(candidate.normalized_bucket or "") > _bucket_priority(existing.normalized_bucket or ""):
                 docs[href] = candidate
     return list(docs.values())

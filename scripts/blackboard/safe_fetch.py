@@ -41,9 +41,7 @@ class FetchError(AcquisitionError):
     """Raised when a bounded HTTP(S) transfer cannot be validated.
 
     ``http_status`` carries the response status when one was received and
-    ``code`` names the structured reason for the failures callers branch on
-    (``redirect_rejected`` for a redirect target the policy refused,
-    ``non_json`` for a body that is not JSON).
+    ``code`` the structured reason callers branch on (``redirect_rejected``, ``non_json``).
     """
 
     def __init__(
@@ -100,21 +98,18 @@ def _login_target(url: str, origin: str | None) -> bool:
 def cdn_path_key(effective_url: str) -> str:
     """Strip query parameters from a CDN URL to get a stable dedup key.
 
-    Blackboard CDN URLs carry S3 signature/AWS params in the query string
-    that change per request, but the path identifies the file stably.
+    Blackboard CDN URLs carry S3 signature/AWS params that change per request.
     """
     return effective_url.split("?", 1)[0] if effective_url else ""
 
 
 @dataclass(frozen=True)
 class DownloadOutcome:
-    """Result of a bounded download: the effective URL plus optional headers.
+    """Result of a bounded download: the effective URL plus the final ``Content-Disposition`` header.
 
-    ``content_disposition`` carries the final response's ``Content-Disposition``
-    header verbatim (or ``None`` when absent). Blackboard's CDN sets
-    ``inline; filename*=UTF-8''<real name>`` for every attachment, so this is
-    the authoritative source of a file's real name — far more reliable than a
-    BBML body anchor (which degrades to a signed ``xid-`` token).
+    Blackboard's CDN sets ``inline; filename*=UTF-8''<real name>`` on every
+    attachment, so ``content_disposition`` is the authoritative source of a file's
+    real name — far more reliable than a BBML body anchor (a signed ``xid-`` token).
     """
 
     effective_url: str
@@ -124,9 +119,7 @@ class DownloadOutcome:
         return self.effective_url
 
 
-# Parse a ``Content-Disposition`` header into a filename. Handles both the
-# legacy ``filename="..."`` and the RFC 5987 ``filename*=UTF-8''<pct-encoded>``
-# forms. Blackboard's CDN uses the RFC 5987 form with percent-encoded UTF-8.
+# RFC 5987 filename*= form (used by Blackboard's CDN) plus legacy quoted/bare filename=.
 _DISPOSITION_FILENAME = re.compile(
     r"filename\*\s*=\s*([^''\s]+)''(?P<ext>.*?)"
     r"(?:;|$)",
@@ -143,20 +136,14 @@ _DISPOSITION_FILENAME_BARE = re.compile(
 
 
 def filename_from_content_disposition(disposition: str | None) -> str | None:
-    """Extract a decoded filename from a ``Content-Disposition`` header value.
-
-    Returns ``None`` when the header is absent or carries no filename. Handles
-    the RFC 5987 ``filename*=UTF-8''<pct-encoded>`` form (URL-decoded) used by
-    the Blackboard CDN, plus the quoted/bare ``filename="..."`` fallbacks.
-    """
+    """Decode the filename from a ``Content-Disposition`` header, or None."""
     if not disposition:
         return None
     text = disposition.strip()
-    # RFC 5987 extended form takes precedence: filename*=charset''<pct-encoded>
+        # RFC 5987 filename*= takes precedence over filename=.
     match = _DISPOSITION_FILENAME.search(text)
     if match:
         encoded = match.group("ext").strip().strip('"')
-        # The value is percent-encoded UTF-8; unquote decodes %20 etc.
         decoded = unquote(encoded)
         if decoded:
             return decoded
@@ -176,15 +163,12 @@ def filename_from_content_disposition(disposition: str | None) -> str | None:
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 # 301/302/303 invite the client to rewrite a non-GET/HEAD request as GET.
 _METHOD_REWRITE_STATUSES = frozenset({301, 302, 303})
-# Never forwarded verbatim across a redirect: credentials are recomputed for
-# the new origin below, and the Host header belongs to the new URL.
+# Stripped across a redirect: credentials are recomputed per origin; Host belongs to the new URL.
 _HOP_STRIPPED_HEADERS = ("cookie", "authorization", "host")
 _BODY_STRIPPED_HEADERS = ("content-type", "content-length")
-# Redirect hops followed before giving up; the cap bounds cookie re-sending and
-# policy checks to a fixed number of hops.
+# Redirect cap bounds cookie re-sending and policy checks to a fixed number of hops.
 _MAX_REDIRECT_HOPS = 10
-# A redirect or error body up to this size is drained so its pooled connection
-# stays reusable.
+# Draining up to this size keeps a redirect/error response's pooled connection reusable.
 _DRAIN_LIMIT = 65536
 # Parsed JSON never legitimately approaches this size.
 _JSON_LIMIT = 32 * 1024 * 1024
@@ -192,8 +176,7 @@ _JSON_LIMIT = 32 * 1024 * 1024
 # before any response bytes arrived. If that wording ever changes the retry
 # below simply stops happening; nothing else depends on it.
 _STALE_CONNECTION_MESSAGE = "Server disconnected without sending a response."
-# httpx raises this while computing `response.next_request` (never used here)
-# for a Location header it cannot parse at all.
+# Raised by httpx computing `response.next_request` (never used here) for an unparseable Location.
 _INVALID_LOCATION_PREFIX = "Invalid URL in location header"
 # Shared rate-limit (HTTP 429 / Retry-After) guardrails across worker threads so
 # institutional WAFs are never hammered after a throttle response.
@@ -201,8 +184,7 @@ _RATE_LIMIT_MAX_RETRIES = 2
 _RATE_LIMIT_BASE_DELAY_SECONDS = 1.0
 _RATE_LIMIT_MAX_DELAY_SECONDS = 30.0
 _RATE_LIMIT_TRIP_THRESHOLD = 2
-# Per-fetcher DNS validation cache so repeated downloads/probes to the same CDN
-# host do not repeat blocking getaddrinfo calls on every hop.
+# Per-fetcher DNS validation cache so repeated hops to the same CDN host skip getaddrinfo.
 _DNS_CACHE_TTL_SECONDS = 60.0
 _DNS_CACHE_MAX_ENTRIES = 256
 
@@ -230,23 +212,11 @@ def _parse_retry_after(header_value: str | None) -> float | None:
 
 
 class HttpFetcher:
-    """Bounded HTTP(S) client backed by ``httpx``, cookie-authorised.
+    """Bounded HTTP(S) client backed by ``httpx``, carrying ``cookie_store`` cookies (incl. ``HttpOnly`` ``BbRouter``).
 
-    When ``cookie_store`` is provided (a :class:`cookie_store.CookieStore`),
-    every request carries the full Blackboard cookie set (including the
-    ``HttpOnly`` ``BbRouter`` that ``document.cookie`` cannot see), so requests
-    can call REST APIs and download bbcswebdav attachments directly — without
-    routing through browser navigation + download events.
-
-    The redirect chain (bbcswebdav signed URL → alt CDN → xythos CDN) is
-    followed hop by hop here, never by httpx: each target passes the URL policy
-    before dispatch and gets a Cookie header scoped to its own origin, so a
-    Blackboard session cookie never reaches a CDN host. The final response's
-    ``Content-Disposition`` header is the authoritative source of each
-    attachment's real filename.
-
-    ``transport`` replaces the network (e.g. ``httpx.MockTransport``) for
-    offline tests; production code leaves it as ``None``.
+    The redirect chain (bbcswebdav signed URL → alt CDN → xythos CDN) is followed hop by hop
+    here, never by httpx: each hop passes ``url_policy`` and gets origin-scoped cookies so a
+    Blackboard session cookie never reaches a CDN host.
     """
 
     # Stream chunk size for downloads — large enough to amortise syscall overhead,
@@ -267,9 +237,8 @@ class HttpFetcher:
         self.cookie_store = cookie_store
         self.auth_origin = auth_origin
         self.site = site_config
-        # Requests are built directly rather than through Client.build_request()
-        # so httpx's own cookie jar can never replay a Set-Cookie value: the only
-        # Cookie header ever sent is the one scoped per hop below.
+        # Built directly rather than via Client.build_request() so httpx's cookie
+        # jar never replays Set-Cookie: only the per-hop scoped Cookie header is sent.
         self._client = httpx.Client(transport=transport, follow_redirects=False)
         self._rate_limit_lock = threading.Lock()
         self._rate_limit_until: float = 0.0
@@ -279,7 +248,6 @@ class HttpFetcher:
         self._dns_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 
     def close(self) -> None:
-        """Close all idle Keep-Alive connections held by this fetcher."""
         self._client.close()
 
     def _is_resolved_public_cached(self, url: str) -> bool:
@@ -395,7 +363,6 @@ class HttpFetcher:
         data: bytes | None = None,
         timeout: float = 30,
     ) -> httpx.Request:
-        """Merge the User-Agent, origin-scoped cookies, and caller headers for *url*."""
         merged = httpx.Headers({"User-Agent": self._USER_AGENT})
         if self.cookie_store is not None:
             cookie = self.cookie_store.cookie_header(url)
@@ -478,11 +445,7 @@ class HttpFetcher:
         url_policy: Callable[[str], bool],
         validated: bool = False,
     ) -> tuple[httpx.Response, str]:
-        """Send *request* for *url*, following redirects hop by hop under policy.
-
-        Returns the final streaming response and its effective URL. The caller
-        owns closing the response.
-        """
+        """Follow redirects hop by hop under policy; returns the final streaming response (caller closes)."""
         if not validated and not self._is_allowed_target(url, url_policy):
             raise FetchError("Request URL rejected before dispatch")
         current_url, current = url, request
@@ -549,13 +512,10 @@ class HttpFetcher:
         incomplete: str,
         http_status: int | None = None,
     ) -> int:
-        """Stream *response* into *sink*, enforcing *limit* on wire and decoded bytes.
+        """Stream *response* into *sink* under *limit* on wire and decoded bytes; returns the wire byte count.
 
-        The single bounded reader behind both ``download()`` and JSON reads.
-        Raw (still compressed) bytes come from ``iter_raw`` so decompression
-        stays ours: httpx's own decoder has no per-step output bound, and a highly
-        compressible gzip payload must never be inflated in one step. Returns the
-        wire byte count.
+        Decompresses ``iter_raw`` ourselves because httpx's decoder has no per-step
+        output bound and a highly compressible gzip payload must never inflate in one step.
         """
         content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower() or "identity"
         if content_encoding not in {"identity", "gzip"}:
@@ -604,14 +564,9 @@ class HttpFetcher:
         timeout: int = 180,
         max_bytes: int | None = None,
     ) -> DownloadOutcome:
-        """Download once, streaming to ``destination``, returning the outcome.
+        """Stream a download to ``destination`` under ``max_bytes``, capturing ``Content-Disposition``.
 
-        Streams the body in fixed chunks (never holding it fully in memory),
-        enforces ``max_bytes``, and captures the final response's
-        ``Content-Disposition`` header so callers can recover a file's real
-        name from the Blackboard CDN. Writes to a ``.<name>.tmp`` sibling and
-        atomically renames on success so a crash never leaves a half-file at
-        the target path.
+        Writes to a ``.<name>.tmp`` sibling and renames atomically so a crash never leaves a half-file.
         """
         if max_bytes is not None and max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
@@ -649,8 +604,6 @@ class HttpFetcher:
             )
         finally:
             response.close()
-            # Only clean up the temp file if the rename did not consume it;
-            # after a successful rename the temp path no longer exists.
             if not renamed:
                 temporary.unlink(missing_ok=True)
 
@@ -661,12 +614,11 @@ class HttpFetcher:
         url_policy: Callable[[str], bool] = is_safe_public_https_url,
         timeout: int = 15,
     ) -> dict[str, Any] | None:
-        """Check revision with a one-byte GET instead of transferring a file.
+        """Check revision with a one-byte GET instead of a HEAD.
 
-        Some Blackboard deployments reject the HEAD probe with an unredirected
-        302 while an authenticated Range GET succeeds.  For a 206 response the
-        full object size comes from ``Content-Range``; its one-byte
-        ``Content-Length`` is never mistaken for the object size.
+        Some Blackboard deployments reject HEAD with an unredirected 302 while an
+        authenticated Range GET succeeds. For 206 the object size comes from
+        ``Content-Range``, never its one-byte ``Content-Length``.
         """
         if not self._is_allowed_target(url, url_policy):
             return None
@@ -710,7 +662,6 @@ class HttpFetcher:
             response.close()
 
     def _read_json_response(self, response: httpx.Response) -> Any:
-        """Parse one JSON body through the shared bounded reader (32 MiB cap)."""
         http_status = response.status_code
         limit = min(self.max_bytes, _JSON_LIMIT)
         chunks: list[bytes] = []
@@ -739,12 +690,10 @@ class HttpFetcher:
         headers: dict[str, str] | None = None,
         timeout: int = 30,
     ) -> Any:
-        """GET a JSON endpoint with cookie auth. Returns the parsed object.
+        """GET a JSON endpoint with cookie auth.
 
-        Raises :class:`FetchError` on non-2xx, policy rejection, or a non-JSON body.
-        The ``http_status`` attribute on :class:`FetchError` carries the HTTP
-        response code so callers can distinguish 404 (resource absent) from
-        401 (cookie expired) from 500 (server).
+        Raises ``FetchError`` on non-2xx, policy rejection or non-JSON; its ``http_status``
+        distinguishes 404 (absent), 401 (cookie expired) and 500.
         """
         if not self._is_allowed_target(url, url_policy):
             raise FetchError("URL rejected by HTTPS origin policy")
@@ -763,15 +712,10 @@ class HttpFetcher:
         headers: dict[str, str] | None = None,
         timeout: int = 30,
     ) -> Any:
-        """POST a form-encoded body with cookie auth and return parsed JSON.
-
-        Enforces *url_policy* on the initial target and every redirect hop,
-        attaches origin-scoped cookies from ``cookie_store``, and applies the
-        same 32 MiB JSON response limit as :meth:`fetch_json`.
-        """
+        """POST a form-encoded body with cookie auth and return JSON under ``fetch_json``'s policy and size cap."""
         if not self._is_allowed_target(url, url_policy):
             raise FetchError("URL rejected by HTTPS origin policy")
-        payload = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+        payload = body.encode("utf-8") if isinstance(body, str) else body
         merged = httpx.Headers({
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Accept-Encoding": "gzip",

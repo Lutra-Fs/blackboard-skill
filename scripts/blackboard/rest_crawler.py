@@ -1,18 +1,8 @@
-"""REST API course crawler for Blackboard Ultra.
+"""REST API course crawler for Blackboard Ultra (the sole content source for the crawl stage).
 
-The sole content source for the crawl stage. Enumerates the course content tree
-through the Blackboard REST API (``/learn/api/public/v1/courses/{courseId}/contents``
-with ``?recursive=true``) in a single call, plus announcements, calendar items,
-LTI placements, and per-file attachments via their dedicated endpoints.
-
-Authentication reuses the authenticated browser session: every REST call goes
-through :class:`safe_fetch.HttpFetcher` with a :class:`cookie_store.CookieStore`
-backed by that session, so the full Blackboard cookie set (including the
-``HttpOnly`` ``BbRouter``) authorises each request. No Bearer token or
-admin integration is required.
-
-The crawler returns :class:`sync_models.Page` objects using Blackboard's native
-``_NNNNN_1`` content ids.
+Enumerates the course content tree via ``/learn/api/public/v1/courses/{courseId}/contents``
+plus announcements, calendar items, LTI placements and per-file attachment endpoints,
+returning ``Page`` objects with native ``_NNNNN_1`` content ids.
 """
 
 from __future__ import annotations
@@ -32,11 +22,8 @@ from .site_config import SiteConfig
 from .url_policy import canonical_ultra_course_url, is_blackboard_url, require_blackboard_id
 
 
-# Fixed Ultra route shells. These are UI navigation entries, not content nodes,
-# so the REST contents endpoint does not return them. We synthesise route Pages
-# so downstream consumers find the expected top-level navigation nodes.
-# The (route, path, content_id_suffix) tuples mirror the route ids the archive
-# expects (ultra-outline, ultra-calendar, ...).
+# Ultra UI route shells are navigation entries, not content nodes, so the REST
+# contents endpoint omits them; synthesise them for the expected route ids.
 _ROUTE_SHELLS: tuple[tuple[str, str, str], ...] = (
     ("outline", "outline", "ultra-outline"),
     ("calendar", "calendar", "ultra-calendar"),
@@ -45,40 +32,26 @@ _ROUTE_SHELLS: tuple[tuple[str, str, str], ...] = (
     ("booksAndTools", "outline/booksAndTools", "ultra-books-and-tools"),
 )
 
-# Maximum nesting depth for recursive discussion reply fetches. Top-level forum
-# messages start at depth 2 (route shell = 0, forum = 1, message = 2). When a
-# message reaches this depth its page is still recorded, but further reply
-# fetches are skipped so deeply nested threads degrade gracefully instead of
-# hitting RecursionError.
+# Max reply nesting depth (route shell = 0, forum = 1, message = 2): deeper threads
+# still record the message page but skip further fetches rather than RecursionError.
 _MAX_DISCUSSION_REPLY_DEPTH = 32
 
-# Optional minimum interval between REST calls. Disabled by default so crawls
-# do not pay a fixed per-request sleep; set BB_REST_DELAY (seconds) to opt into
-# rate limiting. When > 0, only the remaining fraction of the interval is slept.
+# Optional minimum interval between REST calls (set BB_REST_DELAY in seconds to opt in).
 _REST_CALL_DELAY_SECONDS = float(os.environ.get("BB_REST_DELAY", "0"))
 
-# Bounded adaptive backoff for transient rate-limit / overload responses.
-# Only HTTP 429 and 503 are retried; 401/403/404, SessionRequired, and other
-# non-transient failures propagate immediately.
+# Bounded backoff for HTTP 429/503 only; 401/403/404 and SessionRequired propagate immediately.
 _REST_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 503})
 _REST_MAX_RETRIES: int = 2
 _REST_RETRY_BASE_DELAY_SECONDS: float = 0.5
 
-# Conservative pagination caps for _fetch_collection to stop runaway or
-# malicious paging.nextPage loops from causing unbounded HTTP requests or
-# memory growth while still accommodating large Blackboard courses.
+# Pagination caps bound runaway ``paging.nextPage`` loops while fitting large courses.
 _MAX_COLLECTION_PAGES: int = 500
 _MAX_COLLECTION_ITEMS: int = 50_000
 
 
 class RestCrawler:
-    """Enumerate a Blackboard Ultra course tree via the REST contents API.
-
-    All REST calls go through :class:`safe_fetch.HttpFetcher` with a
-    :class:`cookie_store.CookieStore`, so the full Blackboard cookie
-    set (including the ``HttpOnly`` ``BbRouter``) authorises each request
-    without routing through browser navigation or in-page XHR.
-    """
+    """Enumerate a course via Blackboard's REST API using the session's ``HttpFetcher``/``CookieStore``
+    (the full cookie set, including ``HttpOnly`` ``BbRouter``, with no Bearer token or browser tab)."""
 
     def __init__(self, fetcher: Any, course_id: str, *, site_config: SiteConfig) -> None:
         self.fetcher = fetcher
@@ -95,10 +68,8 @@ class RestCrawler:
     def crawl(self) -> list[Page]:
         """Return the full course content tree as ``Page`` objects.
 
-        Performs a breadth-first traversal of ``contents`` → ``children``,
-        synthesises route-shell pages. Authentication interruptions propagate; a per-node failure is
-        recorded in ``rest_status.errors`` and the node is skipped, so one bad
-        node can never abort the whole crawl.
+        Authentication interruptions propagate; a per-node failure is recorded in
+        ``rest_status.errors`` and skipped, never aborting the whole crawl.
         """
         self.rest_status["attempted"] = True
         pages: list[Page] = []
@@ -108,9 +79,6 @@ class RestCrawler:
             # Route shells first, so they appear at the top of the merged tree.
             pages.extend(self._route_shell_pages())
 
-            # Route content (announcements, calendar) via dedicated endpoints.
-            # These are not content-tree nodes; each item becomes a child Page
-            # under its route shell, with a clean body from the API.
             try:
                 pages.extend(self._announcement_pages(errors))
             except SessionRequired:
@@ -130,7 +98,6 @@ class RestCrawler:
             except Exception as exc:  # pragma: no cover - defensive
                 errors.append({"phase": "books_and_tools", "error": redact_urls_for_error(str(exc))})
 
-        # BFS the content tree.
         try:
             self._crawl_contents_recursive(pages, errors)
         except SessionRequired:
@@ -138,10 +105,8 @@ class RestCrawler:
         except Exception as exc:  # pragma: no cover - defensive, see errors list
             errors.append({"phase": "bfs", "error": redact_urls_for_error(str(exc))})
 
-        # Discussion boards are discovered from content-tree courselink/forumlink
-        # nodes (after the BFS), not from a standalone endpoint. The forum list
-        # endpoint returns 403 for students, so forum IDs must be extracted from
-        # the contentDetailUrl of forumlink nodes reached via courselink targets.
+        # The forum list endpoint returns 403 for students, so forum IDs must come
+        # from forumlink ``contentDetailUrl`` values reached via courselink targets.
         if self.site.ultra_supported:
             try:
                 pages.extend(self._discussion_pages(errors))
@@ -180,12 +145,7 @@ class RestCrawler:
     def _announcement_pages(
         self, errors: list[dict[str, Any]]
     ) -> list[Page]:
-        """Fetch course announcements via the announcements REST endpoint.
-
-        Each announcement becomes a child Page under the ``ultra-announcements``
-        route shell. The API returns a clean HTML body (no page-chrome noise),
-        which is far better than scraping the announcements route DOM.
-        """
+        """Fetch announcements as child Pages of ``ultra-announcements`` (clean HTML from the API)."""
         path = f"/learn/api/public/v1/courses/{self.course_id}/announcements"
         results = self._fetch_collection(path, phase="announcements", errors=errors)
         pages: list[Page] = []
@@ -218,10 +178,7 @@ class RestCrawler:
     def _calendar_pages(
         self, errors: list[dict[str, Any]]
     ) -> list[Page]:
-        """Fetch course calendar items via the calendars REST endpoint.
-
-        Each item becomes a child Page under the ``ultra-calendar`` route shell.
-        """
+        """Fetch calendar items as child Pages under the ``ultra-calendar`` route shell."""
         path = f"/learn/api/public/v1/calendars/items?courseId={self.course_id}"
         results = self._fetch_collection(path, phase="calendar", errors=errors)
         pages: list[Page] = []
@@ -256,20 +213,14 @@ class RestCrawler:
     ) -> list[Page]:
         """Discover and capture discussion forums and messages.
 
-        Ultra exposes discussion forums under the ``INTERACTIVE`` content node —
-        a virtual container whose children are ``resource/x-bb-forumlink`` nodes.
-        Each forumlink's ``contentDetailUrl`` contains the internal forum ID:
-
-            /learn/api/v1/courses/{cid}/discussionboards/{confId}/forums/{forumId}
-
-        With the forum ID, messages and replies are fetched from the internal
-        ``/learn/api/v1/`` API (cookie-only, no XSRF header needed). A message
-        body is ``{rawText, displayText}``; replies carry ``givenName``/``familyName``.
+        Forums live under the ``INTERACTIVE`` container as ``resource/x-bb-forumlink``
+        nodes whose ``contentDetailUrl`` is ``/learn/api/v1/courses/{cid}/discussionboards/{confId}/forums/{forumId}``.
+        Messages come from internal ``/learn/api/v1/`` (cookie-only, no XSRF header);
+        bodies are ``{rawText, displayText}``.
         """
         route_title = _route_title("discussions")
         pages: list[Page] = []
 
-        # 1. Discover forums from INTERACTIVE children (one call, forum ID + title).
         interactive = self._fetch_collection(
             f"/learn/api/v1/courses/{self.course_id}/contents/INTERACTIVE/children",
             phase="discussion-forums", errors=errors, optional_404=True,
@@ -301,7 +252,6 @@ class RestCrawler:
                     node_type_hint="discussion_forum",
                 )
             )
-            # 2. Fetch messages for this forum.
             messages = self._fetch_collection(
                 f"/learn/api/v1/courses/{self.course_id}/discussionboards/default/forums/{forum_id}/messages",
                 phase=f"discussion-messages-{forum_id}", errors=errors, optional_404=True,
@@ -379,7 +329,6 @@ class RestCrawler:
                 node_type_hint="discussion_message",
             )
         )
-        # Recurse into replies if the message has children.
         status = message.get("messageStatus")
         num_children = 0
         if isinstance(status, dict):
@@ -403,19 +352,10 @@ class RestCrawler:
     def _books_and_tools_pages(
         self, errors: list[dict[str, Any]]
     ) -> list[Page]:
-        """Fetch course Books & Tools via the LTI placements REST endpoint.
+        """Fetch student-visible LTI placements into ``lti_tool`` Pages.
 
-        Replaces the dedicated ``booksAndTools`` DOM browser session. Calls
-        ``/learn/api/public/v1/lti/placements?courseId=...&type=Application``
-        (the same endpoint the DOM path read via ``network_body``) and emits
-        one ``lti_tool`` Page per student-visible placement. Each Page carries
-        the ``external_links`` block that downstream Panopto/Reading List
-        integrations select on (``handle``/``kind="lti_launch"``/launch URL).
-
-        The DOM Books & Tools capture is fragile in practice (tool cards are
-        lazy-loaded behind an LTI storage iframe and the tab can auto-redirect
-        into a launched tool); this REST path is both more complete and more
-        stable.
+        Each carries the ``external_links`` block (``handle``/``kind="lti_launch"``) Panopto/
+        Reading List select on. REST avoids the DOM tab's lazy LTI iframe and auto-redirect.
         """
         path = (
             f"/learn/api/public/v1/lti/placements"
@@ -425,9 +365,7 @@ class RestCrawler:
         pages: list[Page] = []
         route_title = _route_title("booksAndTools")
         for placement in results:
-            # Student-visibility gate: keep only placements Blackboard would
-            # surface to this user. ``allowStudents`` is the REST equivalent
-            # of the UI visibility filter.
+            # ``allowStudents`` is the REST equivalent of the UI visibility filter.
             if placement.get("allowStudents") is not True:
                 continue
             availability = placement.get("availability")
@@ -480,14 +418,11 @@ class RestCrawler:
         pages: list[Page],
         errors: list[dict[str, Any]],
     ) -> None:
-        """Fetch the entire content tree via paginated recursive API calls.
+        """Fetch the content tree via paginated ``?recursive=true`` calls (up to 200 nodes/page,
+        ``paging.nextPage`` cursor) and rebuild breadcrumbs/depth from ``parentId``.
 
-        The ``?recursive=true`` endpoint returns up to 200 nodes per page with a
-        ``paging.nextPage`` cursor. This method follows all pages until exhausted,
-        then rebuilds breadcrumbs/depth from the ``parentId`` chain.
-        ``resource/x-bb-file`` nodes have an empty body; their file attachments
-        are fetched in a batch pass from the ``/attachments`` endpoint so the
-        pages carry downloadable URLs without needing DOM hydration.
+        ``resource/x-bb-file`` nodes have an empty body, so their file attachments come
+        from a batch pass over the ``/attachments`` endpoint.
         """
         results = self._fetch_collection(
             f"/learn/api/public/v1/courses/{self.course_id}/contents?recursive=true",
@@ -503,13 +438,9 @@ class RestCrawler:
             if node.get("id")
         }
 
-        # Batch-fetch file attachments for x-bb-file nodes (empty body, file
-        # metadata only available via the attachments endpoint). One call per
-        # file node — typically a handful, not hundreds. The public attachments
-        # endpoint returns HTTP 400 for Ultra document nodes on this Blackboard
-        # instance, so it is intentionally not queried for other handlers; the
-        # real filename for document attachments is recovered from the CDN's
-        # Content-Disposition header at download time instead.
+        # The attachments endpoint returns HTTP 400 for Ultra document nodes on this
+        # Blackboard instance, so it is queried only for x-bb-file nodes; document
+        # filenames come from the CDN's Content-Disposition at download time instead.
         file_attachments: dict[str, list[Attachment]] = {}
         file_node_ids = [
             nid
@@ -526,7 +457,6 @@ class RestCrawler:
             except Exception as exc:
                 errors.append({"phase": "file-attachments", "content_id": nid, "error": str(exc)})
 
-        # Rebuild breadcrumbs/depth from parentId chain.
         id_to_title = {
             nid: str(node.get("title") or nid).strip()
             for nid, node in id_to_node.items()
@@ -582,14 +512,7 @@ class RestCrawler:
     def _fetch_file_attachments(
         self, content_id: str, errors: list[dict[str, Any]]
     ) -> list[Attachment]:
-        """Fetch the ``/contents/{id}/attachments`` list for a file node.
-
-        Returns ``Attachment`` objects with the standard Blackboard download
-        URL pattern so the downstream downloader can fetch them directly
-        without DOM hydration. Collection fetch (pagination + envelope
-        validation) is delegated to :meth:`_fetch_collection`; per-page errors
-        are recorded in ``errors`` rather than raised.
-        """
+        """Fetch a file node's ``/attachments`` list into ``Attachment`` rows; per-page errors go to *errors*."""
         content_id = require_blackboard_id(content_id, label="Blackboard content id")
         path = f"/learn/api/public/v1/courses/{self.course_id}/contents/{content_id}/attachments"
         results = self._fetch_collection(
@@ -624,11 +547,9 @@ class RestCrawler:
     def _validate_rest_path(
         self, path: Any, *, allow_same_origin_url: bool = False
     ) -> str | None:
-        """Validate a Blackboard REST path (or same-origin REST URL) and return a normalized relative path.
+        """Validate a REST path (or same-origin REST URL) and normalize it to a relative ``/learn/api/`` path.
 
-        Rejects non-strings, whitespace/control characters, backslashes, protocol-relative
-        ``//`` paths, non-``/learn/api/`` paths, ``..`` traversal segments, fragments, and
-        any target that leaves ``self.site.origin`` (including alternate ports).
+        Rejects whitespace/backslashes, ``//`` paths, ``..`` segments, fragments, and any other origin/port.
         """
         if not isinstance(path, str) or not path:
             return None
@@ -668,15 +589,7 @@ class RestCrawler:
         self._last_request_monotonic = time.monotonic()
 
     def _rest_get(self, path: str) -> Any:
-        """Issue an authenticated GET to a Blackboard REST path.
-
-        The :class:`safe_fetch.HttpFetcher` carries the full Blackboard cookie
-        set (including the ``HttpOnly`` ``BbRouter`` that ``document.cookie``
-        cannot see) via the session's CDP cookie store, so the request
-        authorises directly — no browser tab or in-page XHR is involved.
-        Transient HTTP 429/503 failures get a bounded exponential backoff;
-        other HTTP errors and ``SessionRequired`` are never retried.
-        """
+        """Issue an authenticated REST GET: HTTP 429/503 get bounded backoff; other HTTP errors and ``SessionRequired`` never retry."""
         validated_path = self._validate_rest_path(path, allow_same_origin_url=False)
         if validated_path is None:
             safe_raw = redact_urls_for_error(path) if isinstance(path, str) else path
@@ -714,24 +627,10 @@ class RestCrawler:
         errors: list[dict[str, Any]],
         optional_404: bool = False,
     ) -> list[dict[str, Any]]:
-        """Follow ``paging.nextPage`` through a Blackboard REST collection.
+        """Follow ``paging.nextPage`` and return the concatenated ``results`` (never aborting on one bad collection).
 
-        Used by the announcements / calendar / discussion / Books & Tools /
-        file-attachments endpoints. Returns the concatenated ``results`` list
-        across all pages. A non-dict payload or a missing/non-list ``results``
-        field is recorded as an integration error and returns what was
-        accumulated so far (possibly empty) — the crawl never aborts on a
-        single malformed collection.
-
-        When ``optional_404`` is True, a page-1 HTTP 404 is treated as an empty
-        collection (the resource simply does not exist for this course) rather
-        than an error. This is used by discussion boards: a course with no
-        discussion forums returns 404, which is a normal outcome, not a failure.
-        A page-2+ failure marks ``pagination_truncated`` on ``rest_status`` so
-        :mod:`crawl_policy` refuses to publish the partial enumeration,
-        mirroring the recursive contents path. A page-1 failure leaves
-        ``results`` empty and is caught by the ``no-pages`` / per-endpoint
-        error surfacing instead.
+        With ``optional_404`` (discussions: courses without forums 404), page-1 404 is empty.
+        Page-2+ failure sets ``pagination_truncated`` so ``crawl_policy`` refuses partial publish.
         """
         results: list[dict[str, Any]] = []
         next_path: Any = path
@@ -756,8 +655,7 @@ class RestCrawler:
             try:
                 payload = self._rest_get(normalized_path)
             except RestError as exc:
-                # A 404 on an optional collection (e.g. a course with no
-                # discussion forums) is an empty collection, not an error.
+                # A 404 on an optional collection (e.g. no discussion forums) is an empty result.
                 if optional_404 and page == 1 and exc.http_status == 404:
                     break
                 errors.append({
@@ -833,14 +731,10 @@ class RestCrawler:
         handler_id: str | None,
         extra_attachments: list[Attachment] | None = None,
     ) -> Page | None:
-        """Build a ``Page`` from a REST content node and preserve its evidence.
+        """Build a ``Page`` from a REST content node (pure: no network calls).
 
-        ``extra_attachments`` carries pre-fetched file attachments (e.g. from the
-        ``/contents/{id}/attachments`` endpoint for ``resource/x-bb-file`` nodes
-        whose body is empty). This keeps the method pure — no network calls —
-        while still surfacing file attachments the recursive contents payload
-        does not include.  Ultra descriptions and current grading due dates are
-        retained separately because LTI nodes often have no body.
+        ``extra_attachments`` supplies pre-fetched file attachments the recursive
+        contents payload does not include.
         """
         body_raw = node.get("body")
         body = parse_body(body_raw if isinstance(body_raw, str) else None, site_config=self.site)
@@ -857,9 +751,7 @@ class RestCrawler:
         )
         description_text, description_attachments = description.text, description.attachments
 
-        # LTI / external-link handlers carry their launch URL in contentHandler
-        # rather than in the body; expose it as an attachment-equivalent so the
-        # downstream LTI/Leganto/Panopto integrations can still discover it.
+        # Launch URLs live in contentHandler rather than the body; expose them for discovery.
         handler_attachments = _attachments_from_handler(node, handler_id)
         seen_hrefs = {a.href for a in attachments}
         description_only_attachments = [
@@ -932,7 +824,6 @@ def _route_title(route_name: str) -> str:
 
 
 def _calendar_body_text(title: str, cal_type: str, start: str, end: str) -> str:
-    """Render a calendar item as a small plain-text body for ``page.md``."""
     parts = [f"Title: {title}" if title else "", f"Type: {cal_type}" if cal_type else ""]
     if start:
         parts.append(f"Start: {start}")
@@ -948,12 +839,7 @@ def _content_url(
     *,
     site_config: SiteConfig,
 ) -> str:
-    """Best-effort canonical URL for a content node.
-
-    The REST API does not return a per-node URL; reconstruct the Ultra outline
-    deep link so the archived ``fetched_url`` stays meaningful. LTI/external
-    nodes use their launch URL (added as an attachment) rather than this value.
-    """
+    """Canonical Ultra outline deep link: the REST API returns no per-node URL."""
     return f"{canonical_ultra_course_url(course_id, site_config=site_config)}/document/{content_id}"
 
 
@@ -963,14 +849,8 @@ def build_lti_launch_url(
     *,
     site_config: SiteConfig,
 ) -> str | None:
-    """Resolve a placement ``launchLink`` to a canonical launch URL.
-
-    Joins the (often site-relative) ``launchLink`` to the Blackboard origin,
-    requires it to be on the ``/webapps/blackboard/execute/blti/launchPlacement``
-    path, and augments its query with ``course_id`` and ``from_ultra=true``.
-    Returns ``None`` when the link is missing or not a valid Blackboard launch
-    placement URL. Used by the REST Books & Tools crawl.
-    """
+    """Join a placement ``launchLink`` to the origin, require the ``launchPlacement`` path and add
+    ``course_id``/``from_ultra=true`` (None when missing or not a launch placement URL)."""
     if not launch_link:
         return None
     launch_url = urljoin(site_config.origin, launch_link)
@@ -987,12 +867,11 @@ def build_lti_launch_url(
 
 
 def _due_at_from_node(node: dict[str, Any]) -> str | None:
-    """Return a current due timestamp from a REST content representation.
+    """Return a current due timestamp from a REST content node.
 
-    Blackboard places grading information inside ``contentHandler`` for LTI
-    items and may place it at the content root for native assessments.  The
-    ``customParameters.default_duedate`` value is intentionally ignored: it is
-    a tool default and can be stale (or refer to a different copy of an item).
+    Grading sits inside ``contentHandler`` for LTI items and at the root for native
+    assessments. ``customParameters.default_duedate`` is ignored: it is a tool default
+    that can be stale or refer to another copy of the item.
     """
     candidates: list[Any] = [node.get("grading")]
     handler = node.get("contentHandler")

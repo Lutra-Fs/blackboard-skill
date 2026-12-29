@@ -271,11 +271,9 @@ def resolve_panopto_tool_links(
     retry_count: int,
     site_config: SiteConfig,
 ) -> list[PanoptoLink]:
-    """Open one LTI tool and read its recording links once the page has settled.
+    """Open one LTI tool and read its recording links in one ego-browser subprocess.
 
-    Navigation and polling run inside one ego-browser subprocess; reads repeat
-    within ``wait_seconds * retry_count`` until the page answers, and no sleep
-    follows the last read.
+    Reads repeat within ``wait_seconds * retry_count``; no sleep follows the last read.
     """
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
@@ -327,9 +325,7 @@ def discover_course_menu_panopto_links(
     links: dict[str, PanoptoLink] = {}
     tools = archived_panopto_tools(pages, site_config=site)
     if not tools:
-        # The Ultra outline settles after navigation. Its menu was read once
-        # after ``wait_seconds``; it is polled within that same budget inside
-        # one ego-browser subprocess.
+        # The Ultra outline menu settles after navigation; poll within the same budget.
         outline_url = canonical_ultra_course_url(course_id, site_config=site)
         menu_script = blackboard_course_menu_script(course_id)
         menu_info, _ = browser.open_and_poll_json(
@@ -446,11 +442,10 @@ def fetch_delivery_info(
     site_config: SiteConfig,
     max_caption_workers: int = _CAPTION_WORKERS,
 ) -> dict[str, Any]:
-    """Fetch Panopto delivery metadata and captions directly via HTTP POST.
+    """Fetch Panopto delivery metadata and captions via HTTP POST into ``{ok, delivery, captions}``.
 
-    Returns a ``{ok, delivery, captions}`` payload matching :func:`save_transcripts`.
-    Raises :class:`PanoptoAuthError` when Panopto cookies are rejected or redirected
-    to authentication so callers can run a one-time browser auth bootstrap.
+    Raises ``PanoptoAuthError`` on rejected cookies or a sign-in redirect so callers
+    can run a one-time browser auth bootstrap.
     """
     endpoint = delivery_info_url(site_config)
     policy = lambda url: is_panopto_url(url, site_config=site_config)
@@ -602,6 +597,6 @@ def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: Si
         md_path = out_dir / f"transcript_{language}.md"
         atomic_write_text(srt_path, captions_to_srt(captions))
         atomic_write_json(json_path, captions)
-        atomic_write_text(md_path, captions_to_markdown(str(title), canonical_url, language, captions))
+        atomic_write_text(md_path, captions_to_markdown(title, canonical_url, language, captions))
         written.extend([str(srt_path), str(json_path), str(md_path)])
     return {"url": canonical_url, "status": "downloaded" if written else "no-captions", "out_dir": str(out_dir), "files": written}
