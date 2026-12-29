@@ -252,7 +252,7 @@ class ArchiveState:
             ))
         return pages
 
-    def verify_snapshot(self, tree: dict[str, Any], *, verify_page_files: bool = True) -> list[Page]:
+    def verify_snapshot(self, tree: dict[str, Any] | None, *, verify_page_files: bool = True) -> list[Page]:
         """Verify one published course tree and return its rehydrated pages.
 
         Every node must agree with the page artifacts it was published from:

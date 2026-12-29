@@ -800,7 +800,7 @@ class _PanoptoRecordingFetcher:
 
 def explicit_attachment_work(request: FetchRequest, session_factory: Callable[[], Any], site: SiteConfig) -> list[WorkItem]:
     """The one-off ``--url``/``--out`` override; deliberately not a provider."""
-    assert request.out is not None  # enforced by the CLI boundary
+    assert request.url is not None and request.out is not None  # enforced by the CLI boundary
     destination = request.out
     attachment = Attachment(destination.name, request.url, original_filename=destination.name)
     return [WorkItem('attachments', request.url, {'destination': str(destination)},

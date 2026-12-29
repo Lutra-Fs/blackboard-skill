@@ -414,6 +414,31 @@ class SiteGeneralizationTests(unittest.TestCase):
                 finally:
                     fetcher.close()
 
+    def test_validate_reports_missing_site_issue_instead_of_raising_usage_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            svc.capture(
+                root,
+                "_1_1",
+                None,
+                site_config=EXAMPLE_SITE,
+                pages=[_page(EXAMPLE_SITE, attachment=False)],
+                source_status={"rest": {}},
+            )
+            tree_path = root / "_blackboard/course-tree.json"
+            tree = json.loads(tree_path.read_text())
+            tree.pop("site_config", None)
+            tree.pop("site_origin", None)
+            tree_path.write_text(json.dumps(tree))
+
+            result = svc.validate(root)
+            self.assertFalse(result["ok"])
+            self.assertIn(
+                "Archive site is missing; pass --site URL or --site-config PATH",
+                result["issues"],
+            )
+            self.assertEqual(result["site_origin"], EXAMPLE_SITE.origin)
+
 
 if __name__ == "__main__":
     unittest.main()

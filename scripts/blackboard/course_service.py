@@ -255,6 +255,7 @@ def materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext
         return early
     with db.acquisition(key, ctx.snapshot) as acquisition:
         acquisition.result = item.callback(acquisition.stage)
+    assert acquisition.outcome is not None
     return acquisition.outcome
 
 
@@ -660,8 +661,14 @@ def validate(root, *, site_config: SiteConfig | None = None, deep: bool = False)
                 issues.append(f['path'] + ': ' + str(exc))
         pending_ids = db.pending_ids()
         prepared_attempts = db.prepared_attempt_count()
-        site = resolve_site(site_config, state.existing_tree)
-        planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
+        try:
+            site = resolve_site(site_config, state.existing_tree)
+        except UsageError:
+            if verdict != 'site-config-required':
+                issues.append('Archive site is missing; pass --site URL or --site-config PATH')
+            planned = []
+        else:
+            planned = providers.plan_catalog(root, state, state.existing_tree, pages, site)
         inventory = compute_coverage(root, state.existing_tree, pages, planned, db=db)
     if site_config and site_origin_mismatch(state.existing_tree, site_config):
         issues.append('Site config does not match the published course tree')
