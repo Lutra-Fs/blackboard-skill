@@ -10,7 +10,28 @@ from pathlib import Path
 from typing import Any, Literal, overload
 
 
-class ArchiveIntegrityError(RuntimeError):
+class AcquisitionError(RuntimeError):
+    """Recoverable acquisition, transport, or integrity failure.
+
+    The base of every failure ``Store.acquisition`` turns into a failed
+    attempt instead of propagating. ``requires_user_action`` marks the
+    subset that only the user can clear (signing in, for instance).
+    """
+
+    @property
+    def requires_user_action(self) -> bool:
+        return False
+
+
+ACQUISITION_ERRORS: tuple[type[BaseException], ...] = (AcquisitionError, OSError)
+
+
+def needs_action(exc: BaseException) -> bool:
+    """Whether clearing *exc* needs the user rather than another run."""
+    return isinstance(exc, AcquisitionError) and exc.requires_user_action
+
+
+class ArchiveIntegrityError(AcquisitionError):
     """Raised when persisted archive state cannot be trusted safely."""
 
 

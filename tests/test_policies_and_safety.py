@@ -44,11 +44,11 @@ from blackboard.providers import attachment_download
 from blackboard.safe_fetch import HttpFetcher, filename_from_content_disposition
 from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Attachment, Page
-from blackboard.ultra_content import parse_course_id
 from blackboard.url_policy import (
     _resolve_host_ips,
     is_resolved_public_https_url,
     is_safe_public_https_url,
+    parse_course_id,
 )
 from http_fixture import ScriptedTransport, mock_response
 from site_fixture import EXAMPLE_SITE

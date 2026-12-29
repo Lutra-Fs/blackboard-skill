@@ -20,21 +20,16 @@ from __future__ import annotations
 import os
 import time
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse, urlsplit
 
-from .bbml import (
-    classify_content_handler,
-    external_links_from_body,
-    parse_body,
-)
+from .bbml import classify_content_handler, parse_body
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
 from .redaction import redact_urls_for_error, stable_url
 from .safe_fetch import FetchError, RateLimitedError
 from .sync_models import Attachment, Page
 from .site_config import SiteConfig
-from .ultra_content import build_lti_launch_url
-from .url_policy import require_blackboard_id
+from .url_policy import canonical_ultra_course_url, is_blackboard_url, require_blackboard_id
 
 
 # Fixed Ultra route shells. These are UI navigation entries, not content nodes,
@@ -201,7 +196,7 @@ class RestCrawler:
                 continue
             title = str(item.get("title") or ann_id).strip()
             body_html = item.get("body") if isinstance(item.get("body"), str) else ""
-            body_text, attachments = parse_body(body_html, site_config=self.site)
+            body = parse_body(body_html, site_config=self.site)
             created = str(item.get("created") or "").strip()
             display_title = f"{title} ({created[:10]})" if created else title
             pages.append(
@@ -213,8 +208,8 @@ class RestCrawler:
                     depth=1,
                     breadcrumbs=[route_title, display_title],
                     url=f"{self.site.origin}/ultra/courses/{self.course_id}/announcements",
-                    body_text=body_text,
-                    attachments=attachments,
+                    body_text=body.text,
+                    attachments=body.attachments,
                     node_type_hint="announcement",
                 )
             )
@@ -354,7 +349,7 @@ class RestCrawler:
             msg_body_html = str(raw_body.get("rawText") or raw_body.get("displayText") or "")
         elif isinstance(raw_body, str):
             msg_body_html = raw_body
-        msg_body_text, msg_attachments = parse_body(msg_body_html, site_config=self.site)
+        msg_body = parse_body(msg_body_html, site_config=self.site)
         # Author: replies carry givenName/familyName; top-level posts carry userId.
         given = str(message.get("givenName") or "").strip()
         family = str(message.get("familyName") or "").strip()
@@ -366,7 +361,7 @@ class RestCrawler:
                 f"Posted: {created[:10]}" if created else "",
             ) if part
         ]
-        full_body = ("\n".join(meta_parts) + "\n\n" + msg_body_text).strip() if meta_parts else msg_body_text
+        full_body = ("\n".join(meta_parts) + "\n\n" + msg_body.text).strip() if meta_parts else msg_body.text
         msg_display = f"{msg_subject} ({created[:10]})" if created else msg_subject
         crumbs = (breadcrumbs_prefix or [route_title, parent_title]) + [msg_display]
         msg_page_id = f"{parent_page_id}-{msg_id}"
@@ -380,7 +375,7 @@ class RestCrawler:
                 breadcrumbs=crumbs,
                 url=f"{self.site.origin}/ultra/courses/{self.course_id}/engagement/discussion",
                 body_text=full_body,
-                attachments=msg_attachments,
+                attachments=msg_body.attachments,
                 node_type_hint="discussion_message",
             )
         )
@@ -848,22 +843,19 @@ class RestCrawler:
         retained separately because LTI nodes often have no body.
         """
         body_raw = node.get("body")
-        body_text, attachments = parse_body(body_raw if isinstance(body_raw, str) else None, site_config=self.site)
-        external_links = external_links_from_body(body_raw if isinstance(body_raw, str) else None, site_config=self.site)
+        body = parse_body(body_raw if isinstance(body_raw, str) else None, site_config=self.site)
+        body_text, attachments = body.text, body.attachments
+        external_links: list[dict[str, Any]] = list(body.external_links)
 
         # Ultra stores the text shown beneath an item title in ``description``;
         # LTI assessment nodes commonly have no ``body`` at all.  Keep this
         # separate from the BBML body so the archive preserves the API's two
         # fields without inventing a synthetic body.
         description_raw = node.get("description")
-        description_text, description_attachments = parse_body(
-            description_raw if isinstance(description_raw, str) else None,
-            site_config=self.site,
+        description = parse_body(
+            description_raw if isinstance(description_raw, str) else None, site_config=self.site
         )
-        description_links = external_links_from_body(
-            description_raw if isinstance(description_raw, str) else None,
-            site_config=self.site,
-        )
+        description_text, description_attachments = description.text, description.attachments
 
         # LTI / external-link handlers carry their launch URL in contentHandler
         # rather than in the body; expose it as an attachment-equivalent so the
@@ -887,7 +879,7 @@ class RestCrawler:
         ]
 
         seen_links = {str(link.get("href") or "") for link in external_links}
-        for link in description_links:
+        for link in description.external_links:
             href = str(link.get("href") or "")
             if href and href not in seen_links:
                 external_links.append(link)
@@ -962,7 +954,36 @@ def _content_url(
     deep link so the archived ``fetched_url`` stays meaningful. LTI/external
     nodes use their launch URL (added as an attachment) rather than this value.
     """
-    return f"{site_config.origin}/ultra/courses/{course_id}/outline/document/{content_id}"
+    return f"{canonical_ultra_course_url(course_id, site_config=site_config)}/document/{content_id}"
+
+
+def build_lti_launch_url(
+    launch_link: str,
+    course_id: str,
+    *,
+    site_config: SiteConfig,
+) -> str | None:
+    """Resolve a placement ``launchLink`` to a canonical launch URL.
+
+    Joins the (often site-relative) ``launchLink`` to the Blackboard origin,
+    requires it to be on the ``/webapps/blackboard/execute/blti/launchPlacement``
+    path, and augments its query with ``course_id`` and ``from_ultra=true``.
+    Returns ``None`` when the link is missing or not a valid Blackboard launch
+    placement URL. Used by the REST Books & Tools crawl.
+    """
+    if not launch_link:
+        return None
+    launch_url = urljoin(site_config.origin, launch_link)
+    if not is_blackboard_url(
+        launch_url,
+        prefixes=("/webapps/blackboard/execute/blti/launchPlacement",),
+        site_config=site_config,
+    ):
+        return None
+    launch = urlparse(launch_url)
+    query = dict(parse_qsl(launch.query, keep_blank_values=True))
+    query.update({"course_id": course_id, "from_ultra": "true"})
+    return urlunparse(launch._replace(query=urlencode(query)))
 
 
 def _due_at_from_node(node: dict[str, Any]) -> str | None:

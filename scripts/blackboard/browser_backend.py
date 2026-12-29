@@ -16,11 +16,12 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from .archive_io import AcquisitionError
 from .redaction import redact_urls_for_error
 from .runtime import CliResult, CommandRunner
 
 
-class BrowserUnavailable(RuntimeError):
+class BrowserUnavailable(AcquisitionError):
     """No usable browser backend: the ego-browser CLI is missing or failed.
 
     The CLI maps this to exit 4 (dependency action needed) rather than a
@@ -29,7 +30,7 @@ class BrowserUnavailable(RuntimeError):
     code = "browser.unavailable"
 
 
-class SessionRequired(RuntimeError):
+class SessionRequired(AcquisitionError):
     """The browser session is not signed in to the site.
 
     Sign in externally in the same browser cookie profile, then re-run. ``retryable``
@@ -50,6 +51,10 @@ class SessionRequired(RuntimeError):
         self.code = code
         self.retryable = retryable
         self.solution = solution
+
+    @property
+    def requires_user_action(self) -> bool:
+        return bool(self.retryable)
 
 
 # ---------------------------------------------------------------------------

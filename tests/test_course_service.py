@@ -16,7 +16,7 @@ from dataclasses import replace
 from unittest.mock import patch, MagicMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import course_service as svc
-from blackboard.attachment_plan import plan_unique_attachments
+from blackboard.providers import AttachmentPlan, plan_unique_attachments
 from site_fixture import EXAMPLE_SITE
 from blackboard import providers
 from blackboard.cli_requests import FetchRequest  # noqa: E402
@@ -48,14 +48,40 @@ class CourseTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(); self.root=Path(self.temp.name)
     def tearDown(self): self.temp.cleanup()
     def test_materialize_outcome_requires_actual_failures_for_needs_action(self):
-        for rows, expected in [([], 'complete'),
-                               ([{'status': 'downloaded'}, {'status': 'skipped'}], 'complete'),
-                               ([{'status': 'failed', 'needs_action': True}], 'needs-action'),
-                               ([{'status': 'failed', 'needs_action': False}], 'partial')]:
-            with self.subTest(expected=expected, rows=rows):
-                _, failed, outcome = svc._materialize_work(None, None, [], rows)
-                self.assertEqual(outcome, expected)
-                self.assertEqual(failed, expected != 'complete')
+        from blackboard.browser_backend import SessionRequired
+
+        def downloaded(stage):
+            (stage / 'ok.pdf').write_bytes(PDF)
+            return {'status': 'downloaded'}
+
+        def failed(_stage):
+            return {'status': 'failed', 'reason': 'nope'}
+
+        def sign_in(_stage):
+            raise SessionRequired('sign in required')
+
+        cases = [([], 'complete'),
+                 ([downloaded], 'complete'),
+                 ([failed], 'partial'),
+                 ([failed, sign_in], 'needs-action')]
+        original_root = self.root
+        for callbacks, expected in cases:
+            with self.subTest(expected=expected, callbacks=len(callbacks)):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.root = Path(temp.name)
+                urls = [URL.replace('123_1', f'{i}_1') for i in range(len(callbacks))]
+                attachments = [Attachment(f'doc_{i}.pdf', url, original_filename=f'doc_{i}.pdf')
+                               for i, url in enumerate(urls)]
+                self.capture([replace(page(), attachments=attachments)])
+                by_url = dict(zip(urls, callbacks, strict=True))
+                session = SimpleNamespace(transport=lambda: (None, None))
+                with patch.object(providers.AttachmentsProvider, 'build',
+                                  lambda self, ctx, resource, _by_url=by_url: _by_url[resource['url']]):
+                    result = svc.fetch(self.root, args(), session)
+                self.assertEqual(result['outcome'], expected)
+                self.assertEqual(result['complete'], expected == 'complete')
+        self.root = original_root
 
     def test_external_command_failure_finishes_asset_instead_of_aborting(self):
         from blackboard.runtime import CommandExecutionError
@@ -1121,7 +1147,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
     def test_ignored_panopto_discovery_stays_offline(self):
         self.capture()
-        from blackboard.ultra_content import canonical_ultra_course_url
+        from blackboard.url_policy import canonical_ultra_course_url
         discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
         with Store(self.root, create=True) as db:
             discovery_key = db.asset('panopto-discovery', discovery_url)
@@ -1184,7 +1210,9 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         self.assertEqual(sha_calls, 1)
         self.assertEqual(zip_validate_calls, 1)
         state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
-        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+        self.assertNotIn('_verified_evidence', state_text)
+        self.assertEqual(len(acq.verified_evidence), 1)
+        self.assertEqual(json.loads(json.dumps(acq.result)), acq.result)
         self.assertTrue((self.root / 'Week_1/slides.pptx').is_file())
 
     def test_publish_detects_staged_file_modified_or_symlinked_after_prepare(self):
@@ -1226,10 +1254,8 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 target.write_text(json.dumps({'path': str(acq.stage / 'item.pdf')}), encoding='utf-8')
                 ev = file_evidence(target)
                 stat_key = resource_store.file_stat_key(target)
-                acq.result = {
-                    'status': 'downloaded',
-                    resource_store.VERIFIED_EVIDENCE_KEY: {target.resolve(): (stat_key, ev)},
-                }
+                resource_store.record_stage_evidence(target, stat_key, ev)
+                acq.result = {'status': 'downloaded'}
             self.assertEqual(acq.outcome['status'], 'downloaded')
             published_path = self.root / 'meta.json'
             registered_sha = db.files(key=key)[0]['sha256']
@@ -1504,7 +1530,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertEqual(len(doc_sha_calls), 1, f'Expected 1 sha256_file call for {suffix}, got {doc_sha_calls}')
 
         state_text = (self.root / '_blackboard/state.json').read_text(encoding='utf-8')
-        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+        self.assertNotIn('_verified_evidence', state_text)
 
     def test_validate_skips_sha256_and_preserves_signature_checks(self):
 
@@ -1773,7 +1799,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
     def test_fetch_reuses_single_store_across_modes(self):
         from blackboard import panopto_transcripts as pan
-        from blackboard.ultra_content import canonical_ultra_course_url
+        from blackboard.url_policy import canonical_ultra_course_url
 
         self.capture()
         discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
@@ -1954,9 +1980,14 @@ class MaterializeReuseTests(unittest.TestCase):
             (stage / 'again.txt').write_text('again')
             return {'status': 'downloaded'}
 
+        ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=EXAMPLE_SITE, request=args(),
+                                     snapshot='snap-1', session_factory=lambda: None)
+
         def statuses(snapshot, **options):
+            ctx.snapshot = snapshot
             with Store(self.root, create=True) as db:
-                rows = [svc.materialize(db, kind, url, {}, snapshot, self.root, refetched, **options)
+                rows = [svc.materialize(db, providers.WorkItem(kind, url, {}, refetched), ctx,
+                                        providers.REGISTRY[kind], **options)
                         for kind, url in previous]
             return [row['status'] for row in rows]
 
@@ -2141,7 +2172,13 @@ class MaterializeReuseTests(unittest.TestCase):
                 return providers.AttachmentFetcher(lambda: None, attachment, Path('Week 1') / published[name], EXAMPLE_SITE)
 
             def confirm(name, head, callback):
-                return svc.materialize(db, 'attachments', urls[name], {}, 'snap-2', self.root, callback, probe=lambda: head)
+                fetcher = SimpleNamespace(probe=MagicMock(return_value=head))
+                ctx = providers.FetchContext(
+                    root=self.root, tree={}, pages=[], site=EXAMPLE_SITE, request=args(), snapshot='snap-2',
+                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, fetcher)),
+                )
+                item = providers.WorkItem('attachments', urls[name], {}, callback)
+                return svc.materialize(db, item, ctx, providers.AttachmentsProvider())
 
             longer = {'effective_url': 'https://cdn.example.com/' + wrapped, 'content_length': len(PDF) + 500}
             # The wrapper page is longer than the slides it links to; that is not a new revision.
@@ -2155,8 +2192,6 @@ class MaterializeReuseTests(unittest.TestCase):
             self.assertEqual(refetched, [plain])
 
     def test_attachment_callbacks_report_html_wrapper(self):
-        from blackboard.attachment_plan import AttachmentPlan
-
         ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=EXAMPLE_SITE, request=args(),
                                      snapshot='snap', session_factory=lambda: None)
 
@@ -2166,8 +2201,8 @@ class MaterializeReuseTests(unittest.TestCase):
 
         self.assertFalse(planned('reading.pdf').html_wrapper)
         self.assertTrue(planned('UNSAFE_HTML_7.html').html_wrapper)
-        explicit = svc._explicit_attachment_work(args(url=URL, out=Path('UNSAFE_HTML_7.html')), lambda: None, EXAMPLE_SITE)
-        self.assertTrue(callable(explicit[0][3]) and explicit[0][3].html_wrapper)
+        explicit = providers.explicit_attachment_work(args(url=URL, out=Path('UNSAFE_HTML_7.html')), lambda: None, EXAMPLE_SITE)
+        self.assertTrue(callable(explicit[0].callback) and explicit[0].callback.html_wrapper)
 
 
 class ConcurrentDownloadTests(unittest.TestCase):
@@ -2225,8 +2260,9 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertEqual(len(db.files()), count)
 
     def test_external_docs_download_concurrently_with_private_stage(self):
+        from blackboard import external_documents as ed
 
-        snap = self.capture()['snapshot']
+        self.capture()
         count = 3
         barrier = threading.Barrier(count, timeout=5)
         private_stage_flags: list[bool] = []
@@ -2234,43 +2270,38 @@ class ConcurrentDownloadTests(unittest.TestCase):
         lock = threading.Lock()
         main_tid = threading.get_ident()
 
-        class FakeCtx:
-            def __init__(self, root: Path):
-                self.root = root
-                self.snapshot = snap
-                self.request = args(kind=['external-docs'])
-                self.external_fetcher = None
-
-            def get_external_fetcher(self):
-                if self.external_fetcher is None:
-                    fetcher_created_on.append(threading.get_ident())
-                    self.external_fetcher = object()
-                return self.external_fetcher
-
-        ctx = FakeCtx(self.root)
-
-        def make_cb(idx: int):
-            def cb(stage: Path) -> dict:
+        class FakeFetcher:
+            def download(self, url, dest, *, headers=None):
                 barrier.wait()
-                is_priv = resource_store.is_private_stage(stage)
-                _ = ctx.get_external_fetcher()
                 with lock:
-                    private_stage_flags.append(is_priv)
-                out = stage / 'Week 1' / f'ext_{idx}.pdf'
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(PDF + f'ext-{idx}'.encode())
-                return {'status': 'downloaded'}
-            return cb
+                    private_stage_flags.append(resource_store.is_private_stage(Path(dest).parent.parent))
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(PDF + url.encode())
 
-        work = [
-            ('external-docs', f'https://docs.example.org/file_{i}.pdf', {}, make_cb(i))
-            for i in range(count)
+            def close(self):
+                pass
+
+        def get_external_fetcher(ctx):
+            if ctx.external_fetcher is None:
+                fetcher_created_on.append(threading.get_ident())
+                ctx.external_fetcher = FakeFetcher()
+            return ctx.external_fetcher
+
+        urls = [f'https://docs.example.org/file_{i}.pdf' for i in range(count)]
+        resources = [
+            {'asset_id': asset_id('external-docs', url), 'kind': 'external-docs', 'url': url, 'metadata': {},
+             'source': ed.ExternalDoc(url, course_root=self.root, normalized_bucket='10_Week_01')}
+            for url in urls
         ]
-        with Store(self.root, create=True) as db:
-            results, failed, outcome = svc._materialize_work(db, ctx, work, [])
-        self.assertFalse(failed)
-        self.assertEqual(outcome, 'complete')
-        self.assertEqual(len(results), count)
+        catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
+        session = SimpleNamespace(transport=lambda: (None, None))
+        with patch.object(providers, 'plan_resources', return_value=resources), \
+                patch.object(providers, 'plan_catalog', return_value=catalog), \
+                patch.object(providers.FetchContext, 'get_external_fetcher', get_external_fetcher):
+            result = svc.fetch(self.root, args(kind=['external-docs']), session)
+        self.assertTrue(result['complete'], result)
+        self.assertEqual(len(result['results']), count)
+        self.assertTrue(all(row['status'] == 'downloaded' for row in result['results']))
         self.assertEqual(private_stage_flags, [True] * count)
         self.assertEqual(fetcher_created_on, [main_tid])
 
@@ -2370,7 +2401,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
     def test_concurrent_unexpected_error_drains_active_futures_without_leaking_staging(self):
 
         count = svc._DOWNLOAD_WORKERS
-        snap, urls = self._capture_attachments(count)
+        _snap, urls = self._capture_attachments(count)
         barrier = threading.Barrier(count, timeout=5)
         completed_siblings: list[int] = []
         lock = threading.Lock()
@@ -2387,16 +2418,12 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 return {'status': 'downloaded'}
             return cb
 
-        ctx = SimpleNamespace(
-            root=self.root,
-            snapshot=snap,
-            request=args(),
-            session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
-        )
-        work = [('attachments', u, {}, make_cb(i)) for i, u in enumerate(urls)]
-        with Store(self.root, create=True) as db:
+        callbacks = {u: make_cb(i) for i, u in enumerate(urls)}
+        session = SimpleNamespace(transport=lambda: (None, None))
+        with patch.object(providers.AttachmentsProvider, 'build',
+                          lambda self, ctx, resource: callbacks[resource['url']]):
             with self.assertRaisesRegex(RuntimeError, 'unexpected worker crash'):
-                svc._materialize_work(db, ctx, work, [])
+                svc.fetch(self.root, args(), session)
         # All sibling futures finished and were finalized; staging dirs were cleaned up.
         self.assertEqual(sorted(completed_siblings), [i for i in range(count) if i != 1])
         staging_root = self.root / '_blackboard/staging'
@@ -2439,7 +2466,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertEqual(db.pending_ids(), [])
 
     def test_concurrent_duplicate_asset_id_never_runs_simultaneously(self):
-        snap, urls = self._capture_attachments(2)
+        _snap, urls = self._capture_attachments(2)
         dup_url = urls[0]
         calls = 0
 
@@ -2450,26 +2477,21 @@ class ConcurrentDownloadTests(unittest.TestCase):
             out.write_bytes(PDF)
             return {'status': 'downloaded', 'cdn_path': 'https://cdn.example.com/dup'}
 
-        ctx = SimpleNamespace(
-            root=self.root,
-            snapshot=snap,
-            request=args(),
-            session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
-        )
-        work = [
-            ('attachments', dup_url, {}, cb),
-            ('attachments', dup_url, {}, cb),
-        ]
-        with Store(self.root, create=True) as db:
-            results, failed, outcome = svc._materialize_work(db, ctx, work, [])
-        self.assertFalse(failed)
-        self.assertEqual(outcome, 'complete')
+        resource = {'asset_id': asset_id('attachments', dup_url), 'kind': 'attachments', 'url': dup_url,
+                    'metadata': {}, 'source': None}
+        catalog = [{key: value for key, value in resource.items() if key != 'source'}]
+        session = SimpleNamespace(transport=lambda: (None, None))
+        with patch.object(providers, 'plan_resources', return_value=[resource, dict(resource)]), \
+                patch.object(providers, 'plan_catalog', return_value=catalog), \
+                patch.object(providers.AttachmentsProvider, 'build', lambda self, ctx, item: cb):
+            result = svc.fetch(self.root, args(), session)
+        self.assertTrue(result['complete'], result)
         self.assertEqual(calls, 1)
-        self.assertEqual([r['status'] for r in results], ['downloaded', 'skipped'])
+        self.assertEqual([r['status'] for r in result['results']], ['downloaded', 'skipped'])
 
     def test_browser_backed_providers_stay_sequential(self):
 
-        snap = self.capture()['snapshot']
+        self.capture()
         main_tid = threading.get_ident()
         for kind in ('reading-list', 'panopto', 'youtube'):
             with self.subTest(kind=kind):
@@ -2491,29 +2513,27 @@ class ConcurrentDownloadTests(unittest.TestCase):
                             active -= 1
                     return cb
 
-                ctx = SimpleNamespace(
-                    root=self.root,
-                    snapshot=snap,
-                    request=args(kind=[kind]),
-                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, None)),
-                    panopto_prefetched={},
-                )
-                work = [
-                    (kind, f'https://example.org/{kind}/{i}', {}, make_cb(i))
-                    for i in range(3)
-                ]
-                with Store(self.root, create=True) as db:
-                    results, failed, outcome = svc._materialize_work(db, ctx, work, [])
-                self.assertFalse(failed)
-                self.assertEqual(outcome, 'complete')
-                self.assertEqual(len(results), 3)
+                urls = [f'https://example.org/{kind}/{i}' for i in range(3)]
+                resources = [{'asset_id': asset_id(kind, url), 'kind': kind, 'url': url,
+                              'metadata': {}, 'source': None} for url in urls]
+                catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
+                callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
+                provider = providers.REGISTRY[kind]
+                session = SimpleNamespace(transport=lambda: (None, None))
+                with patch.object(providers, 'plan_resources', return_value=resources), \
+                        patch.object(providers, 'plan_catalog', return_value=catalog), \
+                        patch.object(type(provider), 'build',
+                                     lambda self, ctx, resource, _callbacks=callbacks: _callbacks[resource['url']]), \
+                        patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
+                        patch.object(providers.pan, 'fetch_delivery_info', return_value={}):
+                    result = svc.fetch(self.root, args(kind=[kind]), session)
+                self.assertTrue(result['complete'], result)
+                self.assertEqual(len(result['results']), 3)
                 self.assertEqual(max_active, 1)
                 self.assertEqual(threads_seen, {main_tid})
 
     def test_materialize_batches_checked_snapshot_and_runs_probes_concurrently(self):
-        from blackboard import providers
-
-        urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf' for i in range(svc._PROBE_WORKERS)]
+        urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf' for i in range(3)]
         p = Page(
             '_10_1', 'Week 1', 'Content', None, 1, ['Content', 'Week 1'],
             f'{EXAMPLE_SITE.origin}/ultra/courses/_10_1/outline', 'Notes',
@@ -2531,7 +2551,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 db.prepare(attempt, [(stage, rel)], result={'cdn_path': f'https://cdn.example/f{i}'})
                 db.publish(attempt)
         second = self.capture([p])
-        barrier = threading.Barrier(svc._PROBE_WORKERS, timeout=5)
+        barrier = threading.Barrier(3, timeout=5)
         probe_threads = set()
 
         def fake_probe(url, **_kwargs):
@@ -2541,26 +2561,17 @@ class ConcurrentDownloadTests(unittest.TestCase):
 
         fetcher = SimpleNamespace(probe=fake_probe)
         session = SimpleNamespace(transport=lambda: (None, fetcher), close=lambda: None)
-        ctx = providers.FetchContext(
-            root=self.root,
-            tree=json.loads((self.root / '_blackboard/course-tree.json').read_text()),
-            pages=[p],
-            site=EXAMPLE_SITE,
-            request=args(kind=['attachments']),
-            snapshot=second['snapshot'],
-            session_factory=lambda: session,
-        )
-        work = [('attachments', u, {}, lambda _s: {'status': 'downloaded'}) for u in urls]
         with Store(self.root, create=True) as db:
             with patch.object(db, 'save', wraps=db.save) as save_spy:
-                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
-            self.assertFalse(failed)
-            self.assertEqual(outcome, 'complete')
-            self.assertEqual(len(results), svc._PROBE_WORKERS)
-            self.assertTrue(all(r['status'] == 'skipped' for r in results))
-            # All probes met at the barrier concurrently, and state.json was saved once.
-            self.assertEqual(len(probe_threads), svc._PROBE_WORKERS)
-            self.assertEqual(save_spy.call_count, 1)
+                result = svc.fetch(self.root, args(kind=['attachments']), session, db=db)
+            self.assertTrue(result['complete'], result)
+            self.assertEqual(len(result['results']), 3)
+            self.assertTrue(all(r['status'] == 'skipped' for r in result['results']))
+            # All probes met at the barrier concurrently, and the three
+            # checked_snapshot updates shared one batched save: the running-run
+            # save, the batch flush, and the final run save.
+            self.assertEqual(len(probe_threads), 3)
+            self.assertEqual(save_spy.call_count, 3)
             for u in urls:
                 self.assertEqual(db.revision(asset_id('attachments', u))['checked_snapshot'], second['snapshot'])
 

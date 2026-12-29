@@ -4,8 +4,9 @@ The REST ``GET /learn/api/public/v1/courses/{courseId}/contents`` response puts
 Ultra document bodies in a ``body`` field as BBML (Blackboard Markup Language).
 In practice BBML is HTML with a few Blackboard-specific attributes; the
 attachment download URLs live in ordinary ``<a href=".../bbcswebdav/...">``
-anchors. This module converts a BBML body string into the ``(body_text,
-attachments)`` pair that :class:`sync_models.Page` consumes.
+anchors. This module converts a BBML body string into the
+:class:`ParsedBody` (visible text, attachments, off-platform links) that
+:class:`sync_models.Page` consumes.
 
 The parser uses only the Python standard library and mirrors the
 ``_EmbeddedHtmlDownloadParser`` pattern in ``content_rules.py``.
@@ -13,6 +14,7 @@ The parser uses only the Python standard library and mirrors the
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -21,6 +23,15 @@ from .content_rules import normalize_block, safe_filename
 from .sync_models import Attachment
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_trusted_attachment_source_url
+
+
+@dataclass(frozen=True)
+class ParsedBody:
+    """What one BBML body contributes to a :class:`sync_models.Page`."""
+
+    text: str
+    attachments: list[Attachment]
+    external_links: list[dict[str, Any]]
 
 
 # Anchors whose href signals a downloadable attachment rather than an internal
@@ -41,14 +52,42 @@ def _looks_like_attachment_href(href: str, *, site_config: SiteConfig) -> bool:
     return False
 
 
+def _filename_from_href_or_label(href: str, label: str) -> str:
+    """Derive a deterministic filename for a BBML attachment anchor."""
+    path_name = ""
+    parsed = urlparse(href)
+    if parsed.path:
+        path_name = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+    candidate = path_name or label
+    return safe_filename(candidate, href)
+
+
+def _external_link(href: str, attrs: dict[str, str], *, site_config: SiteConfig) -> dict[str, Any] | None:
+    """The ``external_links`` row for an off-platform anchor, or None.
+
+    Only non-Blackboard, non-trusted-attachment-source ``http://``/``https://``
+    links qualify; the recorded label is the anchor's ``aria-label``.
+    """
+    if is_blackboard_url(href, site_config=site_config):
+        return None
+    if is_trusted_attachment_source_url(href, site_config=site_config):
+        return None
+    if not href.startswith(("http://", "https://")):
+        return None
+    return {"text": attrs.get("aria-label", "") or "", "href": href}
+
+
 class _BbmlBodyParser(HTMLParser):
-    """Collect attachment anchors and visible text from a BBML body."""
+    """Collect text, attachment anchors and external links from a BBML body in one pass."""
 
     def __init__(self, *, site_config: SiteConfig) -> None:
         super().__init__()
         self.site = site_config
         self.attachments: list[Attachment] = []
+        self.external_links: list[dict[str, Any]] = []
         self._text_parts: list[str] = []
+        self._attachment_hrefs: set[str] = set()
+        self._external_hrefs: set[str] = set()
         # Track the anchor currently being traversed so its visible text can be
         # used as the attachment label.
         self._anchor_depth = 0
@@ -61,6 +100,7 @@ class _BbmlBodyParser(HTMLParser):
             values = {key.lower(): value or "" for key, value in attrs}
             href = values.get("href", "").strip()
             if href:
+                self._record_external_link(href, values)
                 self._anchor_depth = 1
                 self._anchor_href = href
                 self._anchor_text = []
@@ -82,14 +122,25 @@ class _BbmlBodyParser(HTMLParser):
             self._anchor_text.append(data)
         self._text_parts.append(data)
 
+    def _record_external_link(self, href: str, attrs: dict[str, str]) -> None:
+        if href in self._external_hrefs:
+            return
+        link = _external_link(href, attrs, site_config=self.site)
+        if link is not None:
+            self._external_hrefs.add(href)
+            self.external_links.append(link)
+
     def _finish_anchor(self) -> None:
         href = self._anchor_href
         label = " ".join(part.strip() for part in self._anchor_text if part.strip())
         self._anchor_depth = 0
         self._anchor_href = None
         self._anchor_text = []
-        if href and _looks_like_attachment_href(href, site_config=self.site):
+        # Dedup attachments by href while preserving order; BBML sometimes repeats
+        # the same signed href in a preview control and a download link.
+        if href and href not in self._attachment_hrefs and _looks_like_attachment_href(href, site_config=self.site):
             filename = _filename_from_href_or_label(href, label)
+            self._attachment_hrefs.add(href)
             self.attachments.append(
                 Attachment(
                     text=label or filename,
@@ -101,47 +152,28 @@ class _BbmlBodyParser(HTMLParser):
             )
 
     @property
-    def body_text(self) -> str:
+    def text(self) -> str:
         return normalize_block(" ".join(self._text_parts))
 
 
-def _filename_from_href_or_label(href: str, label: str) -> str:
-    """Derive a deterministic filename for a BBML attachment anchor."""
-    path_name = ""
-    parsed = urlparse(href)
-    if parsed.path:
-        path_name = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
-    candidate = path_name or label
-    return safe_filename(candidate, href)
+def parse_body(body: str | None, *, site_config: SiteConfig) -> ParsedBody:
+    """Convert a BBML ``body`` string into text, attachments and external links in one pass.
 
-
-def parse_body(body: str | None, *, site_config: SiteConfig) -> tuple[str, list[Attachment]]:
-    """Convert a BBML ``body`` string into ``(body_text, attachments)``.
-
-    Returns ``("", [])`` for empty/None bodies. Attachment anchors are kept in
-    document order and deduplicated by href. The body text preserves visible
-    content with whitespace normalized via :func:`content_rules.normalize_block`.
+    Returns empty collections for empty/None bodies. Attachments and external
+    links keep document order and are deduplicated by href. The body text
+    preserves visible content with whitespace normalized via
+    :func:`content_rules.normalize_block`. A malformed BBML fragment must not
+    abort the crawl: whatever was gathered before the failure is returned.
     """
     if not body:
-        return "", []
+        return ParsedBody("", [], [])
     parser = _BbmlBodyParser(site_config=site_config)
     try:
         parser.feed(body)
         parser.close()
     except Exception:
-        # A malformed BBML fragment must not abort the crawl; fall back to the
-        # text gathered so far.
         pass
-    # Dedup attachments by href while preserving order; BBML sometimes repeats
-    # the same signed href in a preview control and a download link.
-    seen: set[str] = set()
-    unique: list[Attachment] = []
-    for attachment in parser.attachments:
-        if attachment.href in seen:
-            continue
-        seen.add(attachment.href)
-        unique.append(attachment)
-    return parser.body_text, unique
+    return ParsedBody(parser.text, parser.attachments, parser.external_links)
 
 
 def classify_content_handler(handler_id: str | None) -> str:
@@ -172,41 +204,3 @@ def classify_content_handler(handler_id: str | None) -> str:
     if handler == "resource/x-bb-discussionboard" or handler == "resource/x-bb-forum":
         return "discussion_forum"
     return "page"
-
-
-def external_links_from_body(body: str | None, *, site_config: SiteConfig) -> list[dict[str, Any]]:
-    """Extract off-platform links from a BBML body for ``Page.external_links``.
-
-    Only non-Blackboard, non-attachment HTTPS links are returned.
-    """
-    if not body:
-        return []
-    links: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    class _LinkCollector(HTMLParser):
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            if tag.lower() != "a":
-                return
-            values = {key.lower(): value or "" for key, value in attrs}
-            href = values.get("href", "").strip()
-            if not href or href in seen:
-                return
-            # Skip Blackboard-internal and attachment links.
-            if is_blackboard_url(href, site_config=site_config):
-                return
-            if is_trusted_attachment_source_url(href, site_config=site_config):
-                return
-            if not href.startswith(("http://", "https://")):
-                return
-            seen.add(href)
-            label = values.get("aria-label", "") or ""
-            links.append({"text": label, "href": href})
-
-    collector = _LinkCollector()
-    try:
-        collector.feed(body)
-        collector.close()
-    except Exception:
-        pass
-    return links

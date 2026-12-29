@@ -516,12 +516,16 @@ def test_unmodified_stage_keeps_bytes_and_verified_evidence(tmp_path):
                 for suffix in ('json', 'md', 'srt', 'vtt'):
                     path = acq.stage / f'item.{suffix}'
                     path.write_bytes(b'{ "text": "hello" }\r\n')
-                    verified[path.resolve()] = (store.file_stat_key(path), store.file_evidence(path))
+                    stat_key = store.file_stat_key(path)
+                    row = store.file_evidence(path)
+                    verified[path.resolve()] = (stat_key, row)
+                    store.record_stage_evidence(path, stat_key, row)
                 evidence.reset_mock()
-                acq.result = {'status': 'downloaded', store.VERIFIED_EVIDENCE_KEY: verified}
+                acq.result = {'status': 'downloaded'}
             evidence.assert_not_called()
         assert acq.outcome['status'] == 'downloaded'
         assert len(verified) == 4
+        assert acq.verified_evidence == verified
         for source in verified:
             assert (tmp_path / source.name).read_bytes() == b'{ "text": "hello" }\r\n'
 
@@ -637,16 +641,21 @@ def test_files_page_uses_direct_lookup_for_single_key(tmp_path):
 
 
 def test_registered_files_and_local_size_avoid_scans_and_stats(tmp_path, monkeypatch):
+    from blackboard import providers
+    from blackboard.cli_requests import FetchRequest
+
     with store.Store(tmp_path, create=True) as db:
         key = db.asset('attachments', STORE_URL)
         with db.acquisition(key, 'snapshot') as acq:
             (acq.stage / 'guide.md').write_text('hello world')
-            acq.result = {'status': 'downloaded'}
+            acq.result = {'status': 'downloaded', 'cdn_path': STORE_URL}
         other = db.asset('attachments', 'https://example.com/other.pdf')
         with db.acquisition(other, 'snapshot') as acq:
             (acq.stage / 'other.md').write_text('other')
             acq.result = {'status': 'downloaded'}
 
+        reusable = db.reusable(key)
+        assert reusable is not None
         original = db._data['resources']
         db._data['resources'] = NoScanDict(original)
         stat_calls = []
@@ -661,11 +670,27 @@ def test_registered_files_and_local_size_avoid_scans_and_stats(tmp_path, monkeyp
             assert db.registered_files(key)[0]['size'] == len('hello world')
             assert db.registered_files('attachments:missing') == []
 
-            assert course_service._local_size(db, key, ['guide.md']) == len('hello world')
-            assert course_service._local_size(db, key, []) is None
-            assert course_service._local_size(db, key, ['guide.md', 'extra.md']) is None
-            assert course_service._local_size(db, key, ['wrong.md']) is None
-            assert course_service._local_size(db, 'attachments:missing', ['guide.md']) is None
+            # The revision check compares the remote length with the registered
+            # size, never with a filesystem stat.
+            provider = providers.AttachmentsProvider()
+            item = providers.WorkItem('attachments', STORE_URL, {}, lambda _stage: {'status': 'downloaded'})
+
+            def check(files, content_length, snapshot):
+                fetcher = SimpleNamespace(probe=lambda _url, **_kwargs: {
+                    'effective_url': STORE_URL, 'content_length': content_length,
+                })
+                ctx = providers.FetchContext(
+                    root=tmp_path, tree={}, pages=[], site=EXAMPLE_SITE, request=FetchRequest(),
+                    snapshot=snapshot,
+                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, fetcher)),
+                )
+                return provider.check_revision(db, ctx, item, {**reusable, 'files': files}, batch_save=True)
+
+            assert check(reusable['files'], len('hello world'), 'snap-1') is not None
+            assert check([], len('hello world'), 'snap-2') is not None
+            assert check(reusable['files'] + ['extra.md'], len('hello world'), 'snap-3') is not None
+            assert check(['wrong.md'], len('hello world'), 'snap-4') is not None
+            assert check(reusable['files'], len('hello world') + 1, 'snap-5') is None
             assert stat_calls == []
         finally:
             db._data['resources'] = original

@@ -416,23 +416,25 @@ class CookieStoreWarmTests(unittest.TestCase):
 
 
 class PrefetchProbesPrewarmTests(unittest.TestCase):
-    """_prefetch_probes pre-warms CookieStore on the main thread before fanning out."""
+    """AttachmentsProvider.prefetch pre-warms CookieStore on the main thread before fanning out."""
 
     def _make_prefetch_inputs(self, session, count=6):
+        from blackboard import providers
+        from blackboard.cli_requests import FetchRequest
+
         urls = [f"{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf" for i in range(count)]
-        work = [("attachments", u, {}, lambda _s: {"status": "downloaded"}) for u in urls]
+        items = [providers.WorkItem("attachments", u, {}, lambda _s: {"status": "downloaded"}) for u in urls]
         db = SimpleNamespace(
             decision_info=lambda _key: None,
-            reusable=lambda _key, _snap, _verified_dirs=None: True,
+            reusable=lambda _key, _snapshot=None: True,
             revision=lambda _key: {"checked_snapshot": "old-snap"},
         )
-        ctx = SimpleNamespace(
-            request=SimpleNamespace(refresh=False),
-            snapshot="new-snap",
+        ctx = providers.FetchContext(
+            root=Path.cwd(), tree={}, pages=[], site=EXAMPLE_SITE, request=FetchRequest(), snapshot="new-snap",
             session_factory=lambda: session,
         )
         probe_threads: set[int] = set()
-        barrier = threading.Barrier(min(svc._PROBE_WORKERS, count), timeout=5)
+        barrier = threading.Barrier(min(providers._PROBE_WORKERS, count), timeout=5)
 
         def make_probe(_ctx, url):
             def _probe():
@@ -446,8 +448,9 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
                 return {"effective_url": url, "cookie": hdr}
             return _probe
 
-        registry = {"attachments": SimpleNamespace(probe=make_probe)}
-        return db, ctx, work, registry, probe_threads
+        provider = providers.AttachmentsProvider()
+        provider.probe = make_probe
+        return db, ctx, items, provider, probe_threads
 
     def test_prefetch_probes_prewarms_cookies_on_main_thread(self) -> None:
         browser = FakeBrowser(
@@ -456,14 +459,14 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
         )
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
         session = SimpleNamespace(cookies=store)
-        db, ctx, work, registry, _probe_threads = self._make_prefetch_inputs(session, count=6)
+        db, ctx, items, provider, _probe_threads = self._make_prefetch_inputs(session, count=6)
 
         main_tid = threading.get_ident()
-        prefetched = svc._prefetch_probes(db, ctx, work, registry)
+        provider.prefetch(db, ctx, items)
 
-        self.assertEqual(len(prefetched), 6)
+        self.assertEqual(len(ctx.attachment_probes), 6)
         self.assertTrue(all(tag == "ok" and payload["cookie"] == "BbRouter=warm"
-                            for tag, payload in prefetched.values()))
+                            for tag, payload in ctx.attachment_probes.values()))
         self.assertEqual(len(browser.fetched_urls), 1)
         self.assertEqual(browser.max_concurrent, 1)
         self.assertEqual(browser.fetch_threads, [main_tid])
@@ -481,12 +484,14 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
                 return {}
             return _probe
 
-        db, ctx, work, _registry, _ = self._make_prefetch_inputs(session, count=4)
-        registry = {"attachments": SimpleNamespace(probe=unexpected_probe)}
+        db, ctx, items, _provider, _ = self._make_prefetch_inputs(session, count=4)
+        from blackboard import providers
+        provider = providers.AttachmentsProvider()
+        provider.probe = unexpected_probe
 
-        prefetched = svc._prefetch_probes(db, ctx, work, registry)
+        provider.prefetch(db, ctx, items)
 
-        self.assertEqual(prefetched, {})
+        self.assertEqual(ctx.attachment_probes, {})
         self.assertFalse(probe_called)
         self.assertEqual(len(browser.fetched_urls), 1)
         self.assertIsNone(store._cached)

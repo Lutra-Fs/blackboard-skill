@@ -14,11 +14,12 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from blackboard import course_service as service
 from blackboard import providers
+from blackboard.archive_repository import ArchiveState
 from blackboard.cli import main
 from blackboard.resource_store import Store
 from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Page, Attachment
-from blackboard.ultra_content import canonical_ultra_course_url
+from blackboard.url_policy import canonical_ultra_course_url
 
 
 class AgentRecoveryTests(unittest.TestCase):
@@ -252,11 +253,16 @@ class AgentRecoveryTests(unittest.TestCase):
         self.assertNotIn('--refresh', payload['errors'][0]['solution'])
 
     def test_fetch_reuses_verified_snapshot_and_static_inventory(self):
-        with patch.object(service, 'verify_snapshot', wraps=service.verify_snapshot) as verify, \
+        verified = []
+        original = ArchiveState.verify_snapshot
+        def spy(state, tree, **kwargs):
+            verified.append(tree)
+            return original(state, tree, **kwargs)
+        with patch.object(ArchiveState, 'verify_snapshot', spy), \
              patch.object(providers, 'plan_resources', wraps=providers.plan_resources) as plan:
             code, payload = self.invoke('fetch', '--kind', 'attachments', '--dry-run')
         self.assertEqual(code, 0, payload)
-        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(len(verified), 1)
         self.assertEqual(plan.call_count, 1)
 
     def test_inventory_uses_embedded_tree_links_and_falls_back_once_for_legacy(self):

@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from .archive_io import (
+    ACQUISITION_ERRORS,
     ArchiveIntegrityError,
     atomic_write_json,
     fsync_directory,
     is_dataless,
     load_json_object,
+    needs_action,
     safe_archive_path,
 )
 from .content_rules import sha256_file
@@ -34,7 +36,7 @@ from .redaction import clean, redact_urls_for_error, stable_url
 
 _SHA256_RE = re.compile(r'[a-f0-9]{64}')
 FileStatKey = tuple[int, int, int, int]
-VERIFIED_EVIDENCE_KEY = '_verified_evidence'
+StageEvidence = dict[Path, tuple[FileStatKey, dict[str, Any]]]
 
 MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_COMPRESSION_RATIO = 100
@@ -44,19 +46,40 @@ MAX_IN_MEMORY_TEXT_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory text/JSO
 
 
 _active_stage: ContextVar[Path | None] = ContextVar('active_stage', default=None)
+_active_stage_evidence: ContextVar[StageEvidence | None] = ContextVar('active_stage_evidence', default=None)
 
 
 def is_private_stage(root: Path) -> bool:
     return root == _active_stage.get()
 
 
-def run_in_stage(stage: Path, callback: Callable[[Path], Any]) -> Any:
-    """Invoke *callback(stage)* with *stage* bound as the active private stage."""
+def run_in_stage(stage: Path, callback: Callable[[Path], Any], *, verified_evidence: StageEvidence | None = None) -> Any:
+    """Invoke *callback(stage)* with *stage* bound as the active private stage.
+
+    ``verified_evidence`` is the attempt's evidence dict: ``record_stage_evidence``
+    calls inside *callback* land there, so a worker thread records into its
+    own attempt without locking.
+    """
     token = _active_stage.set(stage)
+    evidence_token = _active_stage_evidence.set(verified_evidence)
     try:
         return callback(stage)
     finally:
         _active_stage.reset(token)
+        _active_stage_evidence.reset(evidence_token)
+
+
+def record_stage_evidence(path: Path, stat_key: FileStatKey, evidence: dict[str, Any]) -> None:
+    """Hand the digest already computed for a staged file to ``Store.prepare``.
+
+    Keyed by the resolved path with its stat key, so publication re-hashes
+    nothing that is unchanged since the provider verified it. A no-op when no
+    acquisition is active: a provider called directly keeps returning a pure
+    JSON-serializable dict.
+    """
+    active = _active_stage_evidence.get()
+    if active is not None:
+        active[Path(path).resolve()] = (stat_key, evidence)
 
 
 def write_stage_json(path: Path, data: Any) -> None:
@@ -290,35 +313,21 @@ class Acquisition:
     """Handle for one in-flight provider download inside ``Store.acquisition``.
 
     ``stage`` is the empty per-attempt staging directory the provider writes
-    into; the caller stores the provider's outcome dict in ``result``. When
-    the context manager exits it fills ``outcome`` with the final fetch
-    result row (published or failed) for the
-    caller to return.
+    into; the caller stores the provider's outcome dict in ``result``.
+    ``verified_evidence`` collects what providers handed to
+    ``record_stage_evidence`` while running in this attempt, keyed by the
+    resolved staged path. When the context manager exits it fills ``outcome``
+    with the final fetch result row (published or failed) for the caller to
+    return.
     """
 
     def __init__(self, attempt: str, stage: Path, key: str = ''):
         self.attempt = attempt
         self.stage = stage
         self.key = key
+        self.verified_evidence: StageEvidence = {}
         self.result: dict[str, Any]
         self.outcome: dict[str, Any] | None = None
-
-
-def _acquisition_errors() -> tuple[type[BaseException], ...]:
-    """Provider/network failures that end an acquisition as 'failed'.
-
-    Imported lazily so the store module keeps its minimal import graph;
-    anything else propagates and leaves the attempt to recover().
-    """
-    from .browser_backend import BrowserUnavailable, SessionRequired
-    from .safe_fetch import FetchError
-    from .runtime import CommandExecutionError
-    return (ArchiveIntegrityError, FetchError, SessionRequired, BrowserUnavailable, CommandExecutionError, OSError)
-
-
-def _needs_action(exc: BaseException) -> bool:
-    from .browser_backend import SessionRequired
-    return isinstance(exc, SessionRequired) and exc.retryable
 
 
 class Store:
@@ -554,16 +563,36 @@ class Store:
         self._last_batch_flush_exc = None
         chunk = list(self._batch_queue)
         self._clear_batch_tracking()
+        self._commit_prepared_attempts(chunk, save_before_link=True)
+        # Staging directories are removed only after settled success state is durable on disk.
+        for attempt in chunk:
+            self._remove_stage(attempt)
 
-        # Phase A: persist all buffered prepared attempts to state.json in one atomic write.
-        try:
-            self.save()
-        except BaseException as exc:
-            self._last_batch_flush_exc = exc
-            for attempt in chunk:
-                self._prepared_source_hashes.pop(attempt, None)
-                self._remove_stage(attempt)
-            raise
+    def _commit_prepared_attempts(self, chunk: list[str], *, save_before_link: bool) -> list[list[dict[str, Any]]]:
+        """Publish prepared attempts through the one two-phase commit.
+
+        ``save_before_link`` marks the batched flush: ``prepare()`` only
+        buffered those attempts in memory, so their intent is persisted to
+        state.json first (Phase A). A single ``publish()`` skips that save
+        because ``prepare()`` already persisted it. Phases B and C are then
+        identical: verify each staged source, hard-link it into the course and
+        fsync the new directory entries, register the files, settle every
+        attempt, and persist state.json once. A crash before that final save
+        leaves the attempts ``prepared`` on disk for ``recover()``; a failure
+        inside the commit reloads that durable state so nothing
+        half-registered survives in memory. Returns the prepared file rows
+        per attempt, in chunk order.
+        """
+        if save_before_link:
+            # Phase A: persist all buffered prepared attempts to state.json in one atomic write.
+            try:
+                self.save()
+            except BaseException as exc:
+                self._last_batch_flush_exc = exc
+                for attempt in chunk:
+                    self._prepared_source_hashes.pop(attempt, None)
+                    self._remove_stage(attempt)
+                raise
 
         # Phase B: fsync staged source files, hard-link targets, and fsync unique parent directories.
         try:
@@ -596,6 +625,7 @@ class Store:
                 fsync_directory(parent)
 
             # Phase C: settle all published attempts in memory and persist state.json once.
+            published: list[list[dict[str, Any]]] = []
             for attempt, key, pending in resolved_chunk:
                 resource = self._data['resources'][key]
                 paths = {f['path']: f for f in resource['files']}
@@ -616,10 +646,16 @@ class Store:
                     resource['revision'] = pending['revision']
                 self._dirty_keys.add(key)
                 self.finish(attempt, pending['final_status'], {}, save=False)
+                published.append(pending['files'])
 
-            self.save()
+            if save_before_link or self._batch_depth == 0:
+                self.save()
+            else:
+                self._dirty = True
+            return published
         except BaseException as exc:
-            self._last_batch_flush_exc = exc
+            if save_before_link:
+                self._last_batch_flush_exc = exc
             if self._dirty:
                 self._data = load_json_object(self.path) or {'schema_version': 1, 'resources': {}, 'runs': []}
                 self._dirty = False
@@ -629,10 +665,6 @@ class Store:
         finally:
             for attempt in chunk:
                 self._prepared_source_hashes.pop(attempt, None)
-
-        # Staging directories are removed only after settled success state is durable on disk.
-        for attempt in chunk:
-            self._remove_stage(attempt)
 
     def ensure_identity(self, origin: str, course_id: str) -> dict[str, str]:
         """Bind this state file to one site origin and course id.
@@ -829,7 +861,7 @@ class Store:
         *,
         status='complete',
         result=None,
-        verified_evidence: dict[Path, tuple[FileStatKey, dict[str, Any]]] | None = None,
+        verified_evidence: StageEvidence | None = None,
     ):
         """Persist exact publication and completion intent before touching targets."""
         key, pending = self.attempt(attempt)
@@ -909,45 +941,7 @@ class Store:
             if len(self._batch_queue) >= self._batch_flush_every:
                 self._flush_batch()
             return prepared
-        attempt_hashes = self._prepared_source_hashes.get(attempt)
-        try:
-            key, pending = self.attempt(attempt)
-            if pending['status'] != 'prepared':
-                raise ArchiveIntegrityError('Publication requires a prepared acquisition')
-            prepared = pending['files']
-            for item in prepared:
-                source = safe_archive_path(self.root, item['source'])
-                target = safe_archive_path(self.root, item['path'])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    registered = self._files_by_path.get(item['path'], [])
-                    if not self._matches_existing_target(target, item['sha256'], item['size'], registered, attempt_hashes):
-                        raise ArchiveIntegrityError('Prepared destination changed; existing file preserved')
-                else:
-                    if not _verify_file_sha256(source, item['sha256'], attempt_hashes):
-                        raise ArchiveIntegrityError('Prepared source missing or changed')
-                    with source.open('rb') as f:
-                        os.fsync(f.fileno())
-                    os.link(source, target)
-                    fsync_directory(target.parent)
-            resource = self._data['resources'][key]
-            paths = {f['path']: f for f in resource['files']}
-            for item in prepared:
-                previous = paths.get(item['path'])
-                if previous and previous['sha256'] != item['sha256']:
-                    raise ArchiveIntegrityError('Registered original hash disagrees with publication')
-                if not previous:
-                    entry = {k: item[k] for k in ('path', 'sha256', 'size', 'validation')} | {'attempt_id': attempt, 'snapshot': pending['snapshot']}
-                    resource['files'].append(entry)
-                    self._files_by_path.setdefault(entry['path'], []).append(entry)
-                    self._file_keys_by_path.setdefault(entry['path'], set()).add(key)
-            if 'revision' in pending:
-                resource['revision'] = pending['revision']
-            self._dirty_keys.add(key)
-            self.finish(attempt, pending['final_status'], {})
-            return prepared
-        finally:
-            self._prepared_source_hashes.pop(attempt, None)
+        return self._commit_prepared_attempts([attempt], save_before_link=False)[0]
 
     def begin_acquisition(self, key: str, snapshot: str) -> Acquisition:
         """Start an acquisition attempt and create its isolated staging directory.
@@ -973,7 +967,7 @@ class Store:
             if exc is not None:
                 raise exc
             result = record.result
-            verified_evidence = result.pop(VERIFIED_EVIDENCE_KEY, None) if isinstance(result, dict) else None
+            verified_evidence = record.verified_evidence or None
             status = result.get('status', 'failed')
             if status not in ('downloaded', 'skipped', 'no-captions'):
                 self.finish(attempt, 'failed', result)
@@ -988,7 +982,7 @@ class Store:
                              result=report, verified_evidence=verified_evidence)
                 published = self.publish(attempt)
                 record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
-        except _acquisition_errors() as err:
+        except ACQUISITION_ERRORS as err:
             if err is self._last_batch_flush_exc:
                 self._last_batch_flush_exc = None
                 raise
@@ -997,7 +991,7 @@ class Store:
                 if row['status'] != 'prepared':
                     self.finish(attempt, 'failed', {'error': str(err)})
             record.outcome = {'asset_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(err)),
-                              'needs_action': _needs_action(err)}
+                              'needs_action': needs_action(err)}
         except BaseException:
             if self._batch_depth == 0 and attempt in self._attempt_index:
                 _, row = self.attempt(attempt)
@@ -1021,8 +1015,10 @@ class Store:
         ``acquisition.stage`` and stores the provider's result dict in
         ``acquisition.result``. On clean exit the staged files are collected
         (provider-embedded staging paths rewritten to course-relative
-        finals), the exact publication intent is persisted with ``prepare()``,
-        and ``publish()`` links the files into the course. A failed provider
+        finals; evidence recorded through ``record_stage_evidence`` lets
+        ``prepare()`` skip re-hashing unchanged files), the exact publication
+        intent is persisted with ``prepare()``, and ``publish()`` links the
+        files into the course. A failed provider
         status, a provider error, or a file-less success finishes the attempt
         'failed'; an unexpected exception propagates after cleanup, leaving
         the running attempt to ``recover()``. A prepared attempt keeps its
@@ -1031,12 +1027,14 @@ class Store:
         record = self.begin_acquisition(key, snapshot)
         exc: BaseException | None = None
         token = _active_stage.set(record.stage)
+        evidence_token = _active_stage_evidence.set(record.verified_evidence)
         try:
             yield record
         except BaseException as caught:
             exc = caught
         finally:
             _active_stage.reset(token)
+            _active_stage_evidence.reset(evidence_token)
         self.finalize_acquisition(record, exc=exc)
 
     def _stage_path(self, attempt: str) -> Path:

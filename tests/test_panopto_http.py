@@ -275,7 +275,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
         )
         if cache_discovery:
             from blackboard.resource_store import Store
-            from blackboard.ultra_content import canonical_ultra_course_url
+            from blackboard.url_policy import canonical_ultra_course_url
 
             with Store(self.root, create=True) as db:
                 dkey = db.asset("panopto-discovery", canonical_ultra_course_url("_1_1", site_config=site))

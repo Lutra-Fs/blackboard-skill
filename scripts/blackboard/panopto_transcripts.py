@@ -17,7 +17,7 @@ from . import captions
 from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
-from .url_policy import is_blackboard_url, is_panopto_url
+from .url_policy import canonical_ultra_course_url, is_blackboard_url, is_panopto_url
 
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
@@ -330,7 +330,7 @@ def discover_course_menu_panopto_links(
         # The Ultra outline settles after navigation. Its menu was read once
         # after ``wait_seconds``; it is polled within that same budget inside
         # one ego-browser subprocess.
-        outline_url = f"{site.origin}/ultra/courses/{course_id}/outline"
+        outline_url = canonical_ultra_course_url(course_id, site_config=site)
         menu_script = blackboard_course_menu_script(course_id)
         menu_info, _ = browser.open_and_poll_json(
             outline_url,

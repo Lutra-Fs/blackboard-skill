@@ -15,7 +15,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from .content_rules import bucket_for_hierarchy
-from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key, is_private_stage, write_stage_json
+from .resource_store import file_evidence, file_stat_key, is_private_stage, record_stage_evidence, write_stage_json
 from .safe_fetch import FetchError, HttpFetcher
 from .site_config import SiteConfig
 from .url_policy import (
@@ -221,7 +221,7 @@ def download_document(
         }
         stat_key = file_stat_key(absolute_dest)
         if stat_key is not None:
-            result[VERIFIED_EVIDENCE_KEY] = {absolute_dest.resolve(): (stat_key, evidence)}
+            record_stage_evidence(absolute_dest, stat_key, evidence)
         return result
     finally:
         try:

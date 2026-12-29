@@ -16,6 +16,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from . import RUNTIME_DEPENDENCIES_HINT
+from .archive_io import AcquisitionError
 
 try:
     import httpx
@@ -36,7 +37,7 @@ from .browser_backend import SessionRequired
 FetchErrorCode = Literal["redirect_rejected", "non_json"]
 
 
-class FetchError(RuntimeError):
+class FetchError(AcquisitionError):
     """Raised when a bounded HTTP(S) transfer cannot be validated.
 
     ``http_status`` carries the response status when one was received and

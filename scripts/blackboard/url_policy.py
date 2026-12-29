@@ -169,6 +169,36 @@ def is_blackboard_url(
     return urlparse(url).path.startswith(prefixes)
 
 
+def parse_course_id(course_url: str, explicit: str | None, *, site_config: SiteConfig) -> str:
+    """Infer, or confirm, the ``_NNNNN_1`` course id a Blackboard course URL names.
+
+    The URL must belong to the configured site. An explicit id has to agree
+    with the one the URL carries; otherwise the id is read from the
+    ``/courses/{id}`` path or the ``course_id`` query parameter.
+    """
+    if not is_blackboard_url(course_url, site_config=site_config):
+        raise RuntimeError(f"Course URL must use {site_config.origin}")
+    inferred: str | None = None
+    for pattern in (r"/courses/([^/]+)", r"[?&]course_id=([^&]+)"):
+        match = re.search(pattern, course_url)
+        if match:
+            inferred = match.group(1)
+            break
+    if explicit:
+        explicit = require_blackboard_id(explicit, label="Blackboard course id")
+        if inferred and inferred != explicit:
+            raise RuntimeError(f"Explicit course id {explicit} does not match the course URL id {inferred}")
+        return explicit
+    if inferred:
+        return require_blackboard_id(inferred, label="Blackboard course id")
+    raise RuntimeError("Could not infer course id from the course URL, e.g. https://<origin>/ultra/courses/_58445_1/outline")
+
+
+def canonical_ultra_course_url(course_id: str, *, site_config: SiteConfig) -> str:
+    """Return the current native Ultra outline route (without the legacy /cl segment)."""
+    return f"{site_config.origin}/ultra/courses/{course_id}/outline"
+
+
 def is_leganto_url(url: str, *, site_config: SiteConfig) -> bool:
     return bool(site_config.leganto_origin and site_config.matches_origin(url, site_config.leganto_origin))
 

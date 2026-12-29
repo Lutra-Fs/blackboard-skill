@@ -13,7 +13,7 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .resource_store import VERIFIED_EVIDENCE_KEY, file_evidence, file_stat_key
+from .resource_store import file_evidence, file_stat_key, record_stage_evidence
 from .safe_fetch import FetchError
 from .site_config import SiteConfig
 from .sync_models import Page
@@ -216,7 +216,7 @@ def export_leganto_excel(
     result: dict[str, Any] = {"status": "downloaded", "source_path": str(out_path)}
     stat_key = file_stat_key(out_path)
     if stat_key is not None:
-        result[VERIFIED_EVIDENCE_KEY] = {out_path.resolve(): (stat_key, evidence)}
+        record_stage_evidence(out_path, stat_key, evidence)
     return result
 
 
@@ -300,7 +300,6 @@ def export_reading_list(
     temporary.replace(out_path)
     excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
     excel_result = export_leganto_excel(fetcher, list_url, excel_path, site_config=site) if "xlsx" in formats else {"status": "not-requested"}
-    verified_evidence = excel_result.pop(VERIFIED_EVIDENCE_KEY, None)
     manifest = {
         **base,
         "captured_at": utc_now_iso(),
@@ -318,6 +317,4 @@ def export_reading_list(
         "excel": excel_result,
         "manifest": str(manifest_path),
     }
-    if verified_evidence:
-        result[VERIFIED_EVIDENCE_KEY] = verified_evidence
     return result

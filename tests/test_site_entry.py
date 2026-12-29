@@ -192,12 +192,13 @@ class SiteEntryTests(unittest.TestCase):
 
     def test_published_tree_with_legacy_auth_label_fails_closed(self):
         from blackboard.archive_io import ArchiveIntegrityError
+        from blackboard.archive_inventory import resolve_site
         tree = {'site_config': {'origin': 'https://learn.internal', 'auth_mode': 'wsu'}}
         with self.assertRaises(ArchiveIntegrityError):
-            service.resolve_site(None, tree)
+            resolve_site(None, tree)
         # An explicit site still overrides the stored tree.
         explicit = site_config.from_origin('https://learn.internal')
-        self.assertIs(service.resolve_site(explicit, tree), explicit)
+        self.assertIs(resolve_site(explicit, tree), explicit)
 
     def test_explicit_internal_integrations_preserve_scheme_and_port(self):
         from blackboard.reading_lists import leganto_ris_export_target, leganto_excel_export_url

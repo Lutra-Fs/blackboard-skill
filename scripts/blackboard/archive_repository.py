@@ -28,6 +28,41 @@ from .sync_models import Attachment, Page
 from .site_config import SiteConfig
 
 
+def snapshot_id(tree: dict[str, Any]) -> str:
+    """The published generation label, or ``legacy`` for pre-generation archives."""
+    return tree.get("generation_id") or "legacy"
+
+
+def attachment_urls(links: dict[str, Any]) -> list[str]:
+    raw = links.get("attachments")
+    if not isinstance(raw, list):
+        raise ArchiveIntegrityError("links.json attachments must be a JSON array")
+    return [
+        str(item.get("href"))
+        for item in raw
+        if isinstance(item, dict) and item.get("href")
+    ]
+
+
+def verify_node_links(node: dict[str, Any], links: dict[str, Any]) -> list[str]:
+    """Verify one published tree node against its page links artifact."""
+    node_id = str(node.get("id") or "unknown")
+    actual_urls = attachment_urls(links)
+    expected_count = int(node.get("attachment_count") or 0)
+    if len(actual_urls) != expected_count:
+        raise ArchiveIntegrityError(
+            f"attachment count mismatch for {node_id}: tree={expected_count}, links={len(actual_urls)}"
+        )
+
+    recorded_urls = node.get("attachment_urls")
+    if recorded_urls is not None:
+        if not isinstance(recorded_urls, list) or any(not isinstance(value, str) for value in recorded_urls):
+            raise ArchiveIntegrityError(f"attachment_urls is invalid for {node_id}")
+        if set(recorded_urls) != set(actual_urls):
+            raise ArchiveIntegrityError(f"attachment URL identity mismatch for {node_id}")
+    return actual_urls
+
+
 class ArchiveState:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
@@ -215,6 +250,32 @@ class ArchiveState:
                 description_text=description,
                 due_at=str(source.get("due_at")) if source.get("due_at") else None,
             ))
+        return pages
+
+    def verify_snapshot(self, tree: dict[str, Any], *, verify_page_files: bool = True) -> list[Page]:
+        """Verify one published course tree and return its rehydrated pages.
+
+        Every node must agree with the page artifacts it was published from:
+        attachment inventory and URL identity, text and description hashes,
+        due date and parent identity. With ``verify_page_files`` False a node
+        carrying an embedded ``links`` index is checked against that index
+        alone, so no page file is opened.
+        """
+        if not tree or not isinstance(tree.get("nodes"), list):
+            raise ArchiveIntegrityError("Published course tree is missing or invalid")
+        pages = self.load_tree_pages(tree, verify_page_files=verify_page_files)
+        for node, page in zip(tree["nodes"], pages, strict=True):
+            verify_node_links(node, {"attachments": [a.to_dict() for a in page.attachments]})
+            page_files_read = verify_page_files or not isinstance(node.get("links"), dict)
+            if page_files_read and node.get("page_text_sha256") and node["page_text_sha256"] != page.text_hash:
+                raise ArchiveIntegrityError("Tree/source text hash disagreement")
+            if page_files_read and node.get("description_text_sha256"):
+                if node["description_text_sha256"] != sha256_text(normalize_block(page.description_text)):
+                    raise ArchiveIntegrityError("Tree/source description hash disagreement")
+            if "due_at" in node and node.get("due_at") != page.due_at:
+                raise ArchiveIntegrityError("Tree/source due-date disagreement")
+            if node.get("parent_id") != page.parent_id:
+                raise ArchiveIntegrityError("Tree/source parent disagreement")
         return pages
 
 

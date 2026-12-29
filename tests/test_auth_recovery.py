@@ -5,6 +5,8 @@ import io
 import json
 import shlex
 import sys
+import threading
+import time
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ from blackboard.cli_requests import FetchRequest, BrowserOptions, attach_error_c
 from blackboard.cookie_store import CookieStore
 from blackboard.rest_crawler import RestCrawler
 from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.sync_models import Attachment, Page
 from http_fixture import RawBody, ScriptedTransport, mock_response
 from site_fixture import EXAMPLE_SITE
 
@@ -137,13 +140,47 @@ def test_metadata_auth_interruption_propagates_instead_of_becoming_partial():
 
 
 def test_mixed_failure_keeps_auth_priority_and_stops_later_resources(tmp_path):
-    ctx = SimpleNamespace(snapshot='snap', root=tmp_path, request=FetchRequest(), source_fingerprints={})
-    work = [('attachments', 'https://example.com/' + str(i), {}, MagicMock()) for i in range(3)]
-    outcomes = [{'status': 'failed', 'needs_action': False}, {'status': 'failed', 'needs_action': True}]
-    with patch.object(service, 'materialize', side_effect=outcomes) as run:
-        rows, incomplete, outcome = service._materialize_work(None, ctx, work, [])
-    assert run.call_count == 2
-    assert rows == outcomes and incomplete and outcome == 'needs-action'
+    urls = [f'{ORIGIN}/bbcswebdav/xid-{i}_1' for i in range(4)]
+    page = Page(
+        '_1_1', 'Week 1', None, None, 0, ['Week 1'],
+        ORIGIN + '/ultra/courses/_1_1/outline', 'Notes',
+        [Attachment(f'doc_{i}.pdf', url, original_filename=f'doc_{i}.pdf') for i, url in enumerate(urls)],
+        [], [], [],
+    )
+    service.capture(tmp_path, '_1_1', None, pages=[page], source_status={'rest': {}}, site_config=EXAMPLE_SITE)
+    barrier = threading.Barrier(service._DOWNLOAD_WORKERS, timeout=5)
+    auth_failed = threading.Event()
+    ran: list[int] = []
+    lock = threading.Lock()
+
+    def make_cb(idx: int):
+        def cb(stage: Path) -> dict:
+            with lock:
+                ran.append(idx)
+            barrier.wait()
+            if idx == 1:
+                auth_failed.set()
+                raise SessionRequired('sign in')
+            # Complete after the auth failure is drained so it stays the action item.
+            auth_failed.wait(timeout=5)
+            time.sleep(0.05)
+            if idx == 0:
+                return {'status': 'failed', 'reason': 'boom'}
+            (stage / f'ok_{idx}.pdf').write_bytes(b'%PDF-1.4\nexample\n%%EOF\n')
+            return {'status': 'downloaded'}
+        return cb
+
+    callbacks = {url: make_cb(idx) for idx, url in enumerate(urls)}
+    session = SimpleNamespace(transport=lambda: (None, None))
+    with patch.object(providers.AttachmentsProvider, 'build',
+                      lambda self, ctx, resource: callbacks[resource['url']]):
+        result = service.fetch(tmp_path, FetchRequest(kinds=('attachments',)), session, site_config=EXAMPLE_SITE)
+    assert result['outcome'] == 'needs-action'
+    assert not result['complete']
+    assert [row['status'] for row in result['results']] == ['failed', 'failed', 'downloaded']
+    assert not result['results'][0].get('needs_action')
+    assert result['results'][1]['needs_action']
+    assert sorted(ran) == list(range(service._DOWNLOAD_WORKERS))
 
 
 @pytest.mark.parametrize('boundary,recovery', [('capture', 'sync'), ('fetch', 'fetch')])

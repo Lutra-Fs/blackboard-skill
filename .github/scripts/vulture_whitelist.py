@@ -10,9 +10,9 @@ the file above.
 
 # html.parser.HTMLParser dispatches these callbacks from feed(); subclasses
 # only override them:
-#   scripts/blackboard/bbml.py: handle_starttag (BBMLParser), handle_endtag,
-#                               handle_data, handle_starttag (_LinkCollector)
-#   scripts/blackboard/content_rules.py: handle_starttag (_LinkCollector)
+#   scripts/blackboard/bbml.py: handle_starttag, handle_endtag, handle_data
+#                               (_BbmlBodyParser)
+#   scripts/blackboard/content_rules.py: handle_starttag (_EmbeddedHtmlDownloadParser)
 handle_starttag
 handle_endtag
 handle_data

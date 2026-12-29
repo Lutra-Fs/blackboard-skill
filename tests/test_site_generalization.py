@@ -20,8 +20,12 @@ from blackboard.resource_store import Store
 from blackboard.site_config import SiteConfig
 from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Attachment, Page
-from blackboard.ultra_content import canonical_ultra_course_url, parse_course_id
-from blackboard.url_policy import is_blackboard_url, is_trusted_attachment_source_url
+from blackboard.url_policy import (
+    canonical_ultra_course_url,
+    is_blackboard_url,
+    is_trusted_attachment_source_url,
+    parse_course_id,
+)
 from blackboard.content_rules import MAX_EMBEDDED_HTML_BYTES, embedded_html_linked_download
 from blackboard.providers import attachment_download
 from blackboard.safe_fetch import FetchError, HttpFetcher
@@ -297,8 +301,10 @@ class SiteGeneralizationTests(unittest.TestCase):
             tree = json.loads(tree_path.read_text())
             tree["site_config"]["display_timezone"] = "Not/AZone"
             tree_path.write_text(json.dumps(tree))
+            from blackboard.archive_inventory import resolve_site
+
             with self.assertRaises(ArchiveIntegrityError):
-                svc.resolve_site(None, tree)
+                resolve_site(None, tree)
 
     def test_fetch_rejects_state_identity_before_dry_run_work(self):
         with tempfile.TemporaryDirectory() as temp_dir:

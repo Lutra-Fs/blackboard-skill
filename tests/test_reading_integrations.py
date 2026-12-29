@@ -1,5 +1,6 @@
 from __future__ import annotations
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -128,20 +129,28 @@ class BooksAndToolsStageTests(unittest.TestCase):
 
         list_url = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571"
 
-        # 1. Direct export_leganto_excel() returns VERIFIED_EVIDENCE_KEY keyed by resolved path.
+        # 1. Direct export_leganto_excel() returns a pure JSON-serializable dict;
+        #    the evidence reaches the acquisition through record_stage_evidence.
         with tempfile.TemporaryDirectory() as temp_dir:
             out_path = Path(temp_dir) / "course-reading-list.xlsx"
             res = reading_lists.export_leganto_excel(FakeFetcher(), list_url, out_path, site_config=EXAMPLE_SITE)
             self.assertEqual(res["status"], "downloaded")
-            verified = res.get(resource_store.VERIFIED_EVIDENCE_KEY)
-            self.assertIsInstance(verified, dict)
-            assert isinstance(verified, dict)
-            self.assertEqual(set(verified.keys()), {out_path.resolve()})
-            stat_key, evidence = verified[out_path.resolve()]
-            self.assertEqual(stat_key, resource_store.file_stat_key(out_path))
-            self.assertEqual(evidence["sha256"], real_sha256_file(out_path))
+            self.assertEqual(json.loads(json.dumps(res)), res)
+            with resource_store.Store(Path(temp_dir), create=True) as db:
+                key = db.asset("reading-list", list_url)
+                with db.acquisition(key, "snapshot") as acq:
+                    excel_path = acq.stage / "course-reading-list.xlsx"
+                    reading_lists.export_leganto_excel(FakeFetcher(), list_url, excel_path, site_config=EXAMPLE_SITE)
+                    expected_stat = resource_store.file_stat_key(excel_path)
+                    expected_sha = real_sha256_file(excel_path)
+                    acq.result = {"status": "downloaded"}
+                verified = acq.verified_evidence
+                self.assertEqual(set(verified.keys()), {excel_path.resolve()})
+                stat_key, evidence = verified[excel_path.resolve()]
+                self.assertEqual(stat_key, expected_stat)
+                self.assertEqual(evidence["sha256"], expected_sha)
 
-        # 2. export_reading_list() promotes VERIFIED_EVIDENCE_KEY out of nested excel dict
+        # 2. export_reading_list() hands the xlsx evidence to the active acquisition
         #    and Store.acquisition() reuses it without leaking Path keys or re-hashing the xlsx.
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir) / "COMP1001_Course"
@@ -173,14 +182,15 @@ class BooksAndToolsStageTests(unittest.TestCase):
                             formats=("ris", "xlsx"),
                             site_config=EXAMPLE_SITE,
                         )
-                        self.assertIn(resource_store.VERIFIED_EVIDENCE_KEY, result)
-                        self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, result["excel"])
+                        self.assertEqual(json.loads(json.dumps(result)), result)
+                        self.assertNotIn("_verified_evidence", json.dumps(result))
                         acq.result = result
                     self.assertEqual(acq.outcome["status"], "downloaded")
+                    self.assertEqual(len(acq.verified_evidence), 1)
 
             self.assertEqual(len(xlsx_sha_calls), 1, f"Expected 1 xlsx sha256_file call, got {xlsx_sha_calls}")
             state_text = (root / "_blackboard/state.json").read_text(encoding="utf-8")
-            self.assertNotIn(resource_store.VERIFIED_EVIDENCE_KEY, state_text)
+            self.assertNotIn("_verified_evidence", state_text)
 
 
 class LegantoResolutionTests(unittest.TestCase):

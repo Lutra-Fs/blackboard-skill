@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -163,16 +164,29 @@ class DownloadValidationTests(unittest.TestCase):
 
                 self.assertEqual(result["status"], "downloaded")
                 self.assertEqual(result["mime"], expected_mime)
+                self.assertEqual(json.loads(json.dumps(result)), result)
                 dest_path = Path(result["destination"])
                 self.assertTrue(dest_path.is_file())
-                verified = result.get(resource_store.VERIFIED_EVIDENCE_KEY)
-                self.assertIsInstance(verified, dict)
-                assert isinstance(verified, dict)
-                self.assertEqual(set(verified.keys()), {dest_path.resolve()})
-                stat_key, evidence = verified[dest_path.resolve()]
-                self.assertEqual(stat_key, resource_store.file_stat_key(dest_path))
-                self.assertEqual(evidence["sha256"], result["sha256"])
-                self.assertEqual(evidence["size"], len(payload))
+
+                # Inside an acquisition the same call records the verified evidence
+                # on the attempt instead of smuggling it through the result dict.
+                with resource_store.Store(course_root, create=True) as db:
+                    key = db.asset("external-docs", url)
+                    with db.acquisition(key, "snapshot") as acq:
+                        staged = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket="12_Week_02")
+                        with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
+                            staged_result = ed.download_document(staged)
+                        self.assertEqual(json.loads(json.dumps(staged_result)), staged_result)
+                        staged_dest = Path(staged_result["destination"])
+                        expected_stat = resource_store.file_stat_key(staged_dest)
+                        acq.result = staged_result
+                    self.assertEqual(acq.outcome["status"], "downloaded")
+                    verified = acq.verified_evidence
+                    self.assertEqual(set(verified.keys()), {staged_dest.resolve()})
+                    stat_key, evidence = verified[staged_dest.resolve()]
+                    self.assertEqual(stat_key, expected_stat)
+                    self.assertEqual(evidence["sha256"], staged_result["sha256"])
+                    self.assertEqual(evidence["size"], len(payload))
 
     def test_rejects_html_login_wall_invalid_epub_and_unsupported_suffix(self) -> None:
         from unittest.mock import patch

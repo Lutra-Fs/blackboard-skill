@@ -17,8 +17,10 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
+from .archive_io import AcquisitionError
 
-class CommandExecutionError(RuntimeError):
+
+class CommandExecutionError(AcquisitionError):
     """Raised by the single subprocess boundary on launch, timeout, or exit failure."""
 
 
