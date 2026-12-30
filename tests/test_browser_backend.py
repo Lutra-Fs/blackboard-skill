@@ -339,11 +339,13 @@ class OutcomeMappingTests(unittest.TestCase):
 
         for retryable, expected in ((True, 4), (False, 1)):
             with self.subTest(retryable=retryable):
-                with patch.object(svc, "request_get", side_effect=SessionRequired("Sign in first", retryable=retryable)), contextlib.redirect_stdout(io.StringIO()) as out:
-                        code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
+                with patch.object(svc, "request_get", side_effect=SessionRequired("Sign in first", retryable=retryable)), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = main(["get", "/learn/api/public/v1/courses", "--root", "/tmp/course"])
                 self.assertEqual(code, expected)
                 payload = json.loads(out.getvalue())
                 self.assertEqual(payload["errors"][0]["code"], "blackboard.browser_session_required")
+                self.assertNotIn("metadata enumeration", payload["errors"][0]["solution"])
 
 
 if __name__ == "__main__":

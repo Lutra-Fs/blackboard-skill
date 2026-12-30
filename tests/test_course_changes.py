@@ -620,6 +620,21 @@ class ChangeTests(unittest.TestCase):
                 self.assertEqual(code, 3, payload)
                 self.assertIn('does not match', payload['errors'][0]['message'])
 
+    def test_rm_newer_version_keeps_earlier_registered_file_covered(self):
+        old, new = self.removal()
+        result = self.remove(['new.pdf'], 'Keep the earlier complete copy')
+        self.assertEqual(result['completed'], [self.entry(new, reason='Keep the earlier complete copy')])
+        self.assertEqual(result['excluded_resources'], [])
+        self.assertTrue(result['coverage']['complete'])
+        self.assertEqual(result['gaps'], [])
+        self.assertTrue((self.root / 'old.pdf').exists())
+        self.assertFalse((self.root / 'new.pdf').exists())
+        with Store(self.root) as db:
+            reusable = db.reusable(self.key)
+            self.assertIsNotNone(reusable)
+            self.assertEqual(reusable['files'], [old['path']])
+        self.assertTrue(svc.validate(self.root)['ok'])
+
 
 if __name__ == '__main__':
     unittest.main()

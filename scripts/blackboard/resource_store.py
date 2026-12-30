@@ -758,6 +758,10 @@ class Store:
                     paths = [p for p in success['paths'] if p != old['path']]
                     if new is not None and any(f['path'] == new['path'] for f in resource['files']):
                         paths.append(new['path'])
+                    elif not paths and resource['files']:
+                        # Keep the resource covered by its latest surviving registered attempt.
+                        latest_attempt = resource['files'][-1]['attempt_id']
+                        paths = [f['path'] for f in resource['files'] if f['attempt_id'] == latest_attempt]
                     if paths:
                         success['paths'] = list(dict.fromkeys(paths))
                     else:

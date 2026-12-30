@@ -364,10 +364,12 @@ def recovery_invocation(args: argparse.Namespace, phase: str | None = None) -> s
 
 def auth_solution(args: argparse.Namespace, phase: str | None = None) -> str:
     """Keep recovery choices here so callers need not infer acquisition phases."""
+    if args.command != 'pull':
+        return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args)}'
     phase = phase or ('fetch' if getattr(args, 'files_only', False) else 'capture')
-    reuse = (' Valid completed files will be reused; --refresh is intentionally omitted.'
-             if phase == 'fetch' else ' Interrupted metadata enumeration will restart.')
-    return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, phase)}\n{reuse.strip()}'
+    reuse = ('Valid completed files will be reused; --refresh is intentionally omitted.'
+             if phase == 'fetch' else 'Interrupted metadata enumeration will restart.')
+    return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, phase)}\n{reuse}'
 
 
 def main(argv: list[str] | None = None) -> int:
