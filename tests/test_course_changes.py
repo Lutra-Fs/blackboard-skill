@@ -501,31 +501,31 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(excluded['gaps'], [])
         self.assertEqual([row['resource_id'] for row in excluded['excluded']], [other])
 
-    def test_legacy_ignore_and_defer_migrate_without_a_timer(self):
+    def test_store_rejects_unmigrated_legacy_ignore_and_defer_with_hint(self):
         self.register()
-        state = json.loads(self.state_bytes())
-        row = state['resources'][self.key]
-        row['ignore'] = {'reason': 'Outside scope', 'snapshot': 'old', 'ignored_at': 'old'}
-        row['defer'] = {'reason': 'Former temporary pause', 'until': '2099-01-01', 'source_fingerprint': 'obsolete'}
-        path = self.root / '_blackboard/state.json'
-        path.write_text(json.dumps(state))
-        before = path.read_bytes()
-        with Store(self.root) as db:
-            self.assertEqual(db.decision_info(self.key)['decision'], 'exclude')
-        self.assertEqual(path.read_bytes(), before)
-        self.decide('fetch')
-        row = json.loads(self.state_bytes())['resources'][self.key]
-        self.assertNotIn('ignore', row)
-        self.assertNotIn('defer', row)
-        self.assertEqual(row['previous_retry_note'], 'Former temporary pause')
+        for field, value in (
+            ('ignore', {'reason': 'Outside scope', 'snapshot': 'old'}),
+            ('defer', {'reason': 'Former temporary pause'}),
+        ):
+            with self.subTest(field=field):
+                state = json.loads(self.state_bytes())
+                state['resources'][self.key][field] = value
+                path = self.root / '_blackboard/state.json'
+                path.write_text(json.dumps(state))
+                with self.assertRaises(ArchiveIntegrityError) as ctx:
+                    Store(self.root)
+                self.assertIn('scripts/migrate_archive.py', str(ctx.exception))
+                state['resources'][self.key].pop(field, None)
+                path.write_text(json.dumps(state))
 
-    def test_legacy_defer_alone_is_fetch_not_unavailable(self):
-        self.register()
+    def test_store_rejects_legacy_file_cleanup_new_field_with_hint(self):
+        old = self.register()
         state = json.loads(self.state_bytes())
-        state['resources'][self.key]['defer'] = {'reason': 'Earlier failure'}
+        state['file_cleanup'] = [{**self.entry(old), 'new': {'path': 'other.pdf', 'sha256': old['sha256']}}]
         (self.root / '_blackboard/state.json').write_text(json.dumps(state))
-        with Store(self.root) as db:
-            self.assertIsNone(db.decision_info(self.key))
+        with self.assertRaises(ArchiveIntegrityError) as ctx:
+            Store(self.root)
+        self.assertIn('scripts/migrate_archive.py', str(ctx.exception))
 
     def test_cleanup_entry_rejects_non_bool_force(self):
         old = self.register()

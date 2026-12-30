@@ -347,25 +347,8 @@ class Store:
             data = {'schema_version': 1, 'resources': {}, 'runs': []}
         # The raw document is private: callers use the query/command methods instead of mutating it.
         self._data: dict[str, Any] = data
-        resources = self._data.get('resources')
-        if not isinstance(resources, dict):
+        if not isinstance(self._data.get('resources'), dict):
             raise ArchiveIntegrityError('Invalid resources in course state')
-        for resource in resources.values():
-            if not isinstance(resource, dict):
-                continue
-            old_ignore = resource.pop('ignore', None)
-            old_defer = resource.pop('defer', None)
-            if old_ignore is not None and not isinstance(old_ignore, dict):
-                raise ArchiveIntegrityError('Invalid legacy exclusion')
-            if old_defer is not None and not isinstance(old_defer, dict):
-                raise ArchiveIntegrityError('Invalid legacy retry note')
-            if old_ignore and not isinstance(old_ignore.get('reason'), str):
-                raise ArchiveIntegrityError('Legacy exclusion requires a reason')
-            if old_ignore and 'decision' not in resource:
-                resource['decision'] = {'decision': 'exclude', 'reason': old_ignore['reason'],
-                                        'snapshot': old_ignore.get('snapshot', 'legacy')}
-            if old_defer:
-                resource['previous_retry_note'] = clean(old_defer.get('reason', ''))
         self.check()
         self._rebuild_indexes()
 
@@ -434,16 +417,19 @@ class Store:
             # A forced removal was reviewed against local content that no longer matches the
             # registered digest; it is optional so in-flight entries written before it stay valid.
             require(isinstance(entry.get('force', False), bool))
-            new = entry.get('new')
-            if new is not None:
-                require(isinstance(new, dict) and isinstance(new.get('path'), str))
-                safe_archive_path(self.root, new['path'], root_resolved=True, verified_dirs=verified_dirs)
-                require(_SHA256_RE.fullmatch(new['sha256']))
+            if 'new' in entry:
+                raise ArchiveIntegrityError(
+                    'Legacy file_cleanup entry in state.json; run scripts/migrate_archive.py --apply ' + str(self.root)
+                )
         for run in self._data['runs']:
             require(all(isinstance(run[k], str) for k in ('id', 'command', 'started_at', 'status')))
 
     def _check_resource(self, key: str, resource: dict[str, Any], verified_dirs: set[str]) -> None:
         require = self._require
+        if 'ignore' in resource or 'defer' in resource:
+            raise ArchiveIntegrityError(
+                'Legacy ignore/defer fields in state.json; run scripts/migrate_archive.py --apply ' + str(self.root)
+            )
         require(key == resource_id(resource['kind'], resource['url']))
         require(resource['url'] == stable_url(resource['url']))
         require(isinstance(resource['files'], list))
@@ -720,20 +706,10 @@ class Store:
         while self.cleanup_pending():
             entry = self.cleanup_pending()[0]
             old = entry['old']
-            new = entry.get('new')
             target = safe_archive_path(self.root, old['path'])
             old_registered = self._files_by_path.get(old['path'])
             if not old_registered:
                 raise ArchiveIntegrityError('Cleanup references unregistered files')
-            if new is not None:
-                replacement = safe_archive_path(self.root, new['path'])
-                new_registered = self._files_by_path.get(new['path'])
-                if not new_registered:
-                    raise ArchiveIntegrityError('Cleanup references unregistered files')
-                if not matches_registered_file(
-                    replacement, new['sha256'], new_registered, verified_hashes=verified_hashes
-                ):
-                    raise ArchiveIntegrityError('Cleanup replacement missing or changed; restore the reviewed file before retrying cleanup')
             if target.exists() or target.is_symlink():
                 if entry.get('force') is True:
                     # A forced removal never hydrates a dataless placeholder; a local file must
@@ -756,9 +732,7 @@ class Store:
                 success = resource.get('success')
                 if success and old['path'] in success['paths']:
                     paths = [p for p in success['paths'] if p != old['path']]
-                    if new is not None and any(f['path'] == new['path'] for f in resource['files']):
-                        paths.append(new['path'])
-                    elif not paths and resource['files']:
+                    if not paths and resource['files']:
                         # Keep the resource covered by its latest surviving registered attempt.
                         latest_attempt = resource['files'][-1]['attempt_id']
                         paths = [f['path'] for f in resource['files'] if f['attempt_id'] == latest_attempt]

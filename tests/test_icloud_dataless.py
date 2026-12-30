@@ -409,14 +409,11 @@ class ICloudDatalessTests(unittest.TestCase):
         old_pdf = self._register_pdf("11_Week_01/Old.pdf", b"%PDF-1.4\nold\n%%EOF\n")
         new_pdf = self._register_pdf("11_Week_01/New.pdf", b"%PDF-1.4\nnew-content\n%%EOF\n")
         old_sha = sha256_file(old_pdf)
-        new_sha = sha256_file(new_pdf)
         old_stat = os.lstat(old_pdf)
-        new_stat = os.lstat(new_pdf)
         original_lstat = os.lstat
         original_open = Path.open
         entry = {
             "old": {"path": "11_Week_01/Old.pdf", "sha256": old_sha},
-            "new": {"path": "11_Week_01/New.pdf", "sha256": new_sha},
             "action": "remove_old",
             "reason": "Recover pending cleanup",
         }
@@ -433,33 +430,28 @@ class ICloudDatalessTests(unittest.TestCase):
         def forbid_hash(*args, **kwargs):
             raise AssertionError(f"Unexpected sha256_file call during recover_cleanup: {args}")
 
-        # Size mismatch on either dataless replacement or target fails closed without hydration.
-        for bad_target in (str(new_pdf), str(old_pdf)):
-            def fake_lstat_bad(path, *args, _bad=bad_target, **kwargs):
-                norm = os.path.normpath(os.fspath(path))
-                if norm == str(old_pdf):
-                    return _fake_stat(old_stat, dataless=True, size=old_stat.st_size + (9 if norm == _bad else 0))
-                if norm == str(new_pdf):
-                    return _fake_stat(new_stat, dataless=True, size=new_stat.st_size + (9 if norm == _bad else 0))
-                return original_lstat(path, *args, **kwargs)
+        # Size mismatch on the dataless target fails closed without hydration.
+        def fake_lstat_bad(path, *args, **kwargs):
+            norm = os.path.normpath(os.fspath(path))
+            if norm == str(old_pdf):
+                return _fake_stat(old_stat, dataless=True, size=old_stat.st_size + 9)
+            return original_lstat(path, *args, **kwargs)
 
-            with (
-                patch("os.lstat", side_effect=fake_lstat_bad),
-                patch.object(Path, "open", forbid_open),
-                patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
-                Store(self.root, create=True) as db,
-                self.assertRaises(ArchiveIntegrityError),
-            ):
-                db.recover_cleanup()
-            self.assertTrue(old_pdf.exists())
+        with (
+            patch("os.lstat", side_effect=fake_lstat_bad),
+            patch.object(Path, "open", forbid_open),
+            patch.object(resource_store, "sha256_file", side_effect=forbid_hash),
+            Store(self.root, create=True) as db,
+            self.assertRaises(ArchiveIntegrityError),
+        ):
+            db.recover_cleanup()
+        self.assertTrue(old_pdf.exists())
 
-        # Matching dataless sizes & registered hashes complete cleanup without hydration.
+        # Matching dataless size & registered hash complete cleanup without hydration.
         def fake_lstat_ok(path, *args, **kwargs):
             norm = os.path.normpath(os.fspath(path))
             if norm == str(old_pdf):
                 return _fake_stat(old_stat, dataless=True)
-            if norm == str(new_pdf):
-                return _fake_stat(new_stat, dataless=True)
             return original_lstat(path, *args, **kwargs)
 
         with (
@@ -482,7 +474,6 @@ class ICloudDatalessTests(unittest.TestCase):
         original_open = Path.open
         entry = {
             "old": {"path": "11_Week_01/Old.pdf", "sha256": sha256_file(old_pdf)},
-            "new": None,
             "action": "remove_old",
             "reason": "Orphan cleanup",
         }
