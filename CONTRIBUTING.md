@@ -61,7 +61,7 @@ The same validator, [.github/scripts/check_conventional_commit.py](.github/scrip
 ## Write readable documents
 
 Use [ASD-STE100 Issue 9](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf) for technical English.
-Use approved dictionary meanings and consistent [contract terms](SPEC.md#terms).
+Use approved dictionary meanings and consistent terms from [GLOSSARY.md](GLOSSARY.md).
 Use exact identifiers for commands, options, paths, and JSON keys.
 Use short sentences and active instructions.
 Keep procedural sentences within 20 words and descriptive sentences within 25 words.
@@ -76,9 +76,11 @@ Keep each fact in one authoritative place instead of copying flag lists across M
 | Owner | Scope |
 |---|---|
 | CLI `--help` / `<verb> --help` | Exact verbs, flags, defaults, and exit codes. |
-| [SPEC.md](SPEC.md) | System scope, domain terms, and contract invariants. |
+| [GLOSSARY.md](GLOSSARY.md) | Domain terms and `_Avoid_` vocabulary rules (no implementation details). |
+| [SPEC.md](SPEC.md) | System scope and external contract invariants. |
 | [SKILL.md](SKILL.md) | Agent verb routing and operational rules. |
 | [README.md](README.md) | Installation, runtime setup, quick-start examples, and document pointers. |
+| `docs/adr/` | Hard-to-reverse architectural trade-offs and their rationale. |
 
 When linking to another document, state the condition that makes it useful.
 Run `python .github/scripts/check_docs.py` to validate local links and CLI examples.

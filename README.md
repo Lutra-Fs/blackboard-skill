@@ -70,7 +70,8 @@ To see every verb, option, and exit code, run `uv run scripts/blackboard_cli.py 
 | When you need to... | Read |
 |---|---|
 | Run the workflow as an agent | [SKILL.md](SKILL.md) |
-| Check domain terms and system invariants | [SPEC.md](SPEC.md) |
+| Check domain terms and vocabulary | [GLOSSARY.md](GLOSSARY.md) |
+| Check system scope and contract invariants | [SPEC.md](SPEC.md) |
 | Report an issue, send a patch, or edit docs | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Check previous live-site evidence | [SOURCES.md](SOURCES.md) |
 

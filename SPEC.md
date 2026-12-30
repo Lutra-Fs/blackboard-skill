@@ -1,24 +1,12 @@
 # Acquisition contract
 
-Blackboard archives course pages, their hierarchy, and linked resources.
+Blackboard archives course pages, their hierarchy, and linked **Resources**.
 The caller supplies authentication and interprets the acquired content.
 Coursework submission, grades, and independent bibliographic acquisition stay outside this contract.
 
+- For domain terms and vocabulary rules, read [GLOSSARY.md](GLOSSARY.md).
 - For agent runtime rules and verb routing, read [SKILL.md](SKILL.md).
 - For exact verbs, flags, and exit codes, run `uv run scripts/blackboard_cli.py --help` and `<verb> --help`.
-
-## Terms
-
-Use these terms in code, documentation, and contributions.
-Use exact command names and JSON keys when referring to the CLI.
-
-| Term | Meaning |
-|---|---|
-| Snapshot | A published record of captured course pages and hierarchy. |
-| Capture | Page acquisition and enumeration before snapshot publication. |
-| Coverage | The reported state of resources within the requested scope. |
-| Gap | A required resource that is not locally available; `unavailable` stays a gap. |
-| Exclusion | A resource moved out of scope by an `exclude` decision; reported in `excluded`. |
 
 ## Output invariants
 
@@ -28,14 +16,15 @@ When an error occurs, non-default `--format` modes write the JSON envelope to st
 
 ## Integrity invariants
 
-`validate` checks every registered file even when a resource decision changes scope.
-A resource decision cannot hide a missing or damaged registered file.
+`validate` checks every registered **File** even when a **Decision** changes **Resource** scope.
+A **Decision** cannot hide a missing or damaged registered **File**.
+A `complete` **Run Outcome** reflects only the items attempted in that command, never archive-wide **Coverage**.
 
 ## Change invariants
 
-Change inspection reads the archive without modifying it.
+Change inspection reads the **Course Archive** without modifying it.
 Write operations require an explicit review reason and support `--dry-run` preview without modifying state.
-During `--dry-run`, returned `coverage`, `gaps`, and `excluded` reflect the current unchanged archive; committed writes return the updated values.
-When a caller pins a snapshot that no longer matches the published archive, write operations fail with exit `3`.
-File removal protects locally modified files unless the caller overrides explicitly after review.
-File removal protects the last registered file of an active planned resource unless the caller excludes that resource.
+During `--dry-run`, returned **Coverage**, **Gaps**, and **Exclusions** reflect the unchanged **Course Archive**; committed writes return updated values.
+When a caller pins a **Snapshot** that no longer matches the published archive, write operations fail with exit `3`.
+**File** removal protects locally modified **Files** unless the caller overrides explicitly after review.
+**File** removal protects the last registered **File** of an active planned **Resource** unless the caller excludes that **Resource**.
