@@ -509,7 +509,7 @@ class MetadataGenerationTests(unittest.TestCase):
 
 def test_unmodified_stage_keeps_bytes_and_verified_evidence(tmp_path):
     with store.Store(tmp_path, create=True) as db:
-        key = db.asset('attachments', STORE_URL)
+        key = db.resource('attachments', STORE_URL)
         with patch.object(store, 'file_evidence', wraps=store.file_evidence) as evidence:
             with db.acquisition(key, 'snapshot') as acq:
                 verified = {}
@@ -535,7 +535,7 @@ def test_existing_target_hashed_once(tmp_path, batch):
     target = tmp_path.resolve() / 'item.md'
     target.write_text('hello')
     with store.Store(tmp_path, create=True) as db:
-        key = db.asset('attachments', STORE_URL)
+        key = db.resource('attachments', STORE_URL)
         with patch.object(store, 'sha256_file', wraps=store.sha256_file) as digest:
             batching = db.batch() if batch else nullcontext()
             with batching, db.acquisition(key, 'snapshot') as acq:
@@ -552,7 +552,7 @@ def test_publish_rechecks_target_after_change_or_reopen(tmp_path, reopen):
     source.write_text('hello')
     target.write_text('hello')
     with store.Store(tmp_path, create=True) as db:
-        attempt = db.start(db.asset('attachments', STORE_URL), 'snapshot')
+        attempt = db.start(db.resource('attachments', STORE_URL), 'snapshot')
         db.prepare(attempt, [(source, Path(target.name))])
         if not reopen:
             target.write_text('changed')
@@ -569,7 +569,7 @@ def test_publish_rechecks_target_after_change_or_reopen(tmp_path, reopen):
 
 def test_files_cli_only_stats_requested_page(tmp_path, capsys, monkeypatch):
     with store.Store(tmp_path, create=True) as db:
-        key = db.asset('attachments', STORE_URL)
+        key = db.resource('attachments', STORE_URL)
         with db.acquisition(key, 'snapshot') as acq:
             for name in ('c.md', 'b.md', 'a.md'):
                 (acq.stage / name).write_text(name)
@@ -602,9 +602,9 @@ class NoScanDict(dict):
         raise AssertionError('unexpected full resource scan via __iter__()')
 
 
-def _seed_two_assets(db, first_url, second_url, first_names, second_names):
+def _seed_two_resources(db, first_url, second_url, first_names, second_names):
     for url, names in ((first_url, first_names), (second_url, second_names)):
-        with db.acquisition(db.asset('attachments', url), 'snapshot') as acq:
+        with db.acquisition(db.resource('attachments', url), 'snapshot') as acq:
             for name in names:
                 (acq.stage / name).write_text(name)
             acq.result = {'status': 'downloaded'}
@@ -612,9 +612,9 @@ def _seed_two_assets(db, first_url, second_url, first_names, second_names):
 
 def test_files_page_uses_direct_lookup_for_single_key(tmp_path):
     with store.Store(tmp_path, create=True) as db:
-        _seed_two_assets(db, 'https://example.com/first.pdf', 'https://example.com/second.pdf',
+        _seed_two_resources(db, 'https://example.com/first.pdf', 'https://example.com/second.pdf',
                          ('b.md', 'a.md'), ('c.md',))
-        first = db.asset('attachments', 'https://example.com/first.pdf')
+        first = db.resource('attachments', 'https://example.com/first.pdf')
 
         original = db._data['resources']
         db._data['resources'] = NoScanDict(original)
@@ -622,7 +622,7 @@ def test_files_page_uses_direct_lookup_for_single_key(tmp_path):
             rows, total = db.files_page(key=first)
             assert total == 2
             assert [row['path'] for row in rows] == ['a.md', 'b.md']
-            assert all(row['asset_id'] == first and row['present'] for row in rows)
+            assert all(row['resource_id'] == first and row['present'] for row in rows)
 
             sliced, sliced_total = db.files_page(key=first, offset=1, limit=1)
             assert sliced_total == 2
@@ -645,11 +645,11 @@ def test_registered_files_and_local_size_avoid_scans_and_stats(tmp_path, monkeyp
     from blackboard.cli_requests import FetchRequest
 
     with store.Store(tmp_path, create=True) as db:
-        key = db.asset('attachments', STORE_URL)
+        key = db.resource('attachments', STORE_URL)
         with db.acquisition(key, 'snapshot') as acq:
             (acq.stage / 'guide.md').write_text('hello world')
             acq.result = {'status': 'downloaded', 'cdn_path': STORE_URL}
-        other = db.asset('attachments', 'https://example.com/other.pdf')
+        other = db.resource('attachments', 'https://example.com/other.pdf')
         with db.acquisition(other, 'snapshot') as acq:
             (acq.stage / 'other.md').write_text('other')
             acq.result = {'status': 'downloaded'}
@@ -702,7 +702,7 @@ def test_private_providers_defer_fsync_to_publish(tmp_path):
         path.write_bytes(b'%PDF-1.4\nexample\n%%EOF\n')
 
     with store.Store(tmp_path, create=True) as db:
-        key = db.asset('attachments', STORE_URL)
+        key = db.resource('attachments', STORE_URL)
         with db.acquisition(key, 'snapshot') as acq:
             link = yt.YouTubeLink('https://www.youtube.com/watch?v=abc123', course_root=acq.stage)
             doc = ext.ExternalDoc(STORE_URL, course_root=acq.stage, normalized_bucket='Week_02')

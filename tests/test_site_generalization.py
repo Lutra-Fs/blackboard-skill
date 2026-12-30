@@ -319,11 +319,11 @@ class SiteGeneralizationTests(unittest.TestCase):
                 svc.fetch(root, FetchRequest(dry_run=True), None)
             self.assertEqual((root / "_blackboard/state.json").read_bytes(), before)
 
-    def test_stable_url_preserves_asset_identity_and_semantic_queries(self):
+    def test_stable_url_preserves_resource_identity_and_semantic_queries(self):
         from blackboard.redaction import stable_url
-        from blackboard.resource_store import asset_id
+        from blackboard.resource_store import resource_id
 
-        # Keep existing Blackboard asset identity byte-identical.
+        # Keep existing Blackboard resource identity byte-identical.
         self.assertEqual(
             stable_url("https://learn.example.edu/bbcswebdav/x.pdf?sig=abc&x=1"),
             "https://learn.example.edu/bbcswebdav/x.pdf",
@@ -333,8 +333,8 @@ class SiteGeneralizationTests(unittest.TestCase):
             "https://learn-xythos.content.blackboardcdn.com/f",
         )
         self.assertEqual(
-            asset_id("attachments", "https://learn.example.edu/bbcswebdav/x.pdf?sig=abc&x=1"),
-            asset_id("attachments", "https://learn.example.edu/bbcswebdav/x.pdf"),
+            resource_id("attachments", "https://learn.example.edu/bbcswebdav/x.pdf?sig=abc&x=1"),
+            resource_id("attachments", "https://learn.example.edu/bbcswebdav/x.pdf"),
         )
         # Other URLs retain semantic query parameters.
         self.assertEqual(

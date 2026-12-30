@@ -77,7 +77,7 @@ class ICloudDatalessTests(unittest.TestCase):
 
     def _register_pdf(self, relative="11_Week_01/Slides.pdf", content=b"%PDF-1.4\nbody\n%%EOF\n"):
         with Store(self.root, create=True) as db:
-            key = db.asset("attachments", f"{self.site.origin}/bbcswebdav/slides.pdf")
+            key = db.resource("attachments", f"{self.site.origin}/bbcswebdav/slides.pdf")
             snapshot = json.loads((self.root / "_blackboard/course-tree.json").read_text())["generation_id"]
             attempt = db.start(key, snapshot)
             stage = self.root / "_blackboard/staging" / attempt / self.root.name / relative
@@ -273,7 +273,7 @@ class ICloudDatalessTests(unittest.TestCase):
 
         with patch("os.lstat", side_effect=fake_lstat), patch.object(Path, "open", forbid_pdf_open):
             with Store(self.root, create=True) as db:
-                key = db.asset("attachments", f"{self.site.origin}/bbcswebdav/slides.pdf")
+                key = db.resource("attachments", f"{self.site.origin}/bbcswebdav/slides.pdf")
                 snapshot = json.loads((self.root / "_blackboard/course-tree.json").read_text())["generation_id"]
                 attempt = db.start(key, snapshot)
                 stage = self.root / "_blackboard/staging" / attempt / self.root.name / "11_Week_01/Slides.pdf"

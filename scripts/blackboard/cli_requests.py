@@ -63,10 +63,10 @@ class BrowserOptions:
 @dataclass(frozen=True)
 class FetchRequest:
     """One fetch invocation. ``url``/``out`` select one explicit attachment (mutually exclusive
-    with ``assets``); ``kinds``/``assets`` narrow scope; the rest steer providers."""
+    with ``resources``); ``kinds``/``resources`` narrow scope; the rest steer providers."""
 
     kinds: tuple[str, ...] | None = None
-    assets: tuple[str, ...] | None = None
+    resources: tuple[str, ...] | None = None
     url: str | None = None
     out: Path | None = None
     refresh: bool = False

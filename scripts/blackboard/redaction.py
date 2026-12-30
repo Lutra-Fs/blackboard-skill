@@ -205,7 +205,7 @@ def _scrub_relative_url(match: re.Match[str]) -> str:
 
 
 def stable_url(value: str) -> str:
-    """Drop transient auth parameters while preserving existing asset IDs."""
+    """Drop transient auth parameters while preserving existing resource IDs."""
     try:
         p = urlsplit(value)
     except ValueError:

@@ -33,7 +33,7 @@ def _fetch_request(**overrides) -> FetchRequest:
     fields = {
         "dry_run": False,
         "kinds": ("panopto",),
-        "assets": None,
+        "resources": None,
         "url": None,
         "out": None,
         "refresh": False,
@@ -161,7 +161,7 @@ class PanoptoFormBodyAndArtifactTests(unittest.TestCase):
                 fetcher = SimpleNamespace(post_form_json=fake_post)
 
                 with Store(root, create=True) as store:
-                    key = store.asset("panopto", url)
+                    key = store.resource("panopto", url)
                     with store.acquisition(key, "snap-1") as acq:
                         stage_link = pan.PanoptoLink(
                             url,
@@ -278,7 +278,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             from blackboard.url_policy import canonical_ultra_course_url
 
             with Store(self.root, create=True) as db:
-                dkey = db.asset("panopto-discovery", canonical_ultra_course_url("_1_1", site_config=site))
+                dkey = db.resource("panopto-discovery", canonical_ultra_course_url("_1_1", site_config=site))
                 attempt = db.start(dkey, captured["snapshot"])
                 db.finish(attempt, "complete", {"links": []})
 
@@ -804,7 +804,7 @@ class PanoptoCaptionTimestampSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with Store(root, create=True) as db:
-                key = db.asset("panopto", url)
+                key = db.resource("panopto", url)
                 payload = {
                     "ok": True,
                     "delivery": delivery,
@@ -821,7 +821,7 @@ class PanoptoCaptionTimestampSafetyTests(unittest.TestCase):
             root = Path(tmp)
             valid = {"Caption": "Kept cue", "Time": 2.5, "CaptionDuration": 1.5}
             with Store(root, create=True) as db:
-                key = db.asset("panopto", url)
+                key = db.resource("panopto", url)
                 payload = {
                     "ok": True,
                     "delivery": delivery,
@@ -868,7 +868,7 @@ class PanoptoProviderBuildTests(unittest.TestCase):
             ctx.panopto_prefetched[key] = ("ok", {"Delivery": {"SessionName": "Lecture 1"}})
 
             provider = providers.PanoptoProvider()
-            callback = provider.build(ctx, {"asset_id": key, "source": link})
+            callback = provider.build(ctx, {"resource_id": key, "source": link})
 
             self.assertTrue(callable(callback))
             self.assertEqual(getattr(callback, "_panopto_link", None), link)
@@ -900,7 +900,7 @@ class PanoptoProviderBuildTests(unittest.TestCase):
             ctx.panopto_prefetched[key] = ("err", prefetched_err)
 
             provider = providers.PanoptoProvider()
-            callback = provider.build(ctx, {"asset_id": key, "source": link})
+            callback = provider.build(ctx, {"resource_id": key, "source": link})
 
             with (
                 patch.object(pan, "save_transcripts", side_effect=AssertionError("should not save on error")),
@@ -922,7 +922,7 @@ class PanoptoProviderBuildTests(unittest.TestCase):
             ctx = self._make_context(root)
 
             provider = providers.PanoptoProvider()
-            callback = provider.build(ctx, {"asset_id": key, "source": link})
+            callback = provider.build(ctx, {"resource_id": key, "source": link})
 
             with (
                 patch.object(provider, "fetch_with_bootstrap", return_value={"Delivery": {"ok": True}}) as fetch_mock,

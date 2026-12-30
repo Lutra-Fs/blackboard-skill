@@ -47,7 +47,7 @@ exit codes: 0 command complete | 1 failed/partial | 2 invalid input | 3 blocked 
 """
 
 #: File-fetch flags; --pages-only rejects them because no file phase runs.
-FETCH_FLAGS = ('kind', 'asset', 'refresh', 'url', 'out', 'youtube_cookies_browser')
+FETCH_FLAGS = ('kind', 'resource', 'refresh', 'url', 'out', 'youtube_cookies_browser')
 FORMAT_HELP = 'Output format: json envelope (default), data (indented data JSON, no envelope)'
 
 
@@ -96,11 +96,11 @@ def build_parser():
                              help='ego-browser task-space name; course commands derive it from the course ID')
             sub.add_argument('--kind', choices=KINDS, action='append',
                              help='Restrict resource kinds; repeatable; default is all')
-            sub.add_argument('--asset', action='append',
+            sub.add_argument('--resource', action='append',
                              help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
             sub.add_argument('--refresh', action='store_true',
                              help='Recheck even successful resources; preserves old files')
-            sub.add_argument('--url', help='Fetch one explicitly known trusted attachment URL (mutually exclusive with --asset)')
+            sub.add_argument('--url', help='Fetch one explicitly known trusted attachment URL (mutually exclusive with --resource)')
             sub.add_argument('--out', type=Path, help='Course-relative destination for --url')
             sub.add_argument('--youtube-cookies-browser', metavar='BROWSER',
                              help='Optional yt-dlp browser name used only after a public-caption attempt fails')
@@ -115,7 +115,7 @@ def build_parser():
             sub.add_argument('--format', choices=('json', 'data', 'paths'), default='json',
                              help='Output format: json envelope (default), data (indented data JSON, no envelope), '
                                   'paths (every present file across all pages; missing count on stderr)')
-            sub.add_argument('--asset', help='Filter to one stable resource ID')
+            sub.add_argument('--resource', help='Filter to one stable resource ID')
             sub.add_argument('--limit', type=int, default=100,
                              help='Page size (1..10000); follow data.next_offset for more pages')
             sub.add_argument('--offset', type=int, default=0, help='Page start; nonnegative')
@@ -126,7 +126,7 @@ def build_parser():
                              help='Force full content verification including iCloud dataless files')
         elif name == 'decide':
             sub.add_argument('--format', choices=('json', 'data'), default='json', help=FORMAT_HELP)
-            sub.add_argument('--asset', action='append', required=True,
+            sub.add_argument('--resource', action='append', required=True,
                              help='Stable resource ID; repeat for multiple resources')
             sub.add_argument('--decision', choices=('fetch', 'unavailable', 'exclude'), required=True,
                              help='fetch retries acquisition, unavailable keeps a gap, exclude moves the resource out of scope')
@@ -167,8 +167,8 @@ def pull(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise UsageError('--files-only reads the published snapshot; omit the course argument')
     if bool(args.url) != bool(args.out):
         raise UsageError('--url and --out must be supplied together')
-    if args.url and args.asset:
-        raise UsageError('--url and --asset are mutually exclusive')
+    if args.url and args.resource:
+        raise UsageError('--url and --resource are mutually exclusive')
     if args.out:
         from .archive_io import safe_archive_path
         safe_archive_path(root, args.out, label='attachment destination')
@@ -193,7 +193,7 @@ def pull(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 if args.pages_only or args.dry_run or result.get('outcome') != 'complete':
                     return result, EXIT_BY_OUTCOME.get(result.get('outcome') or 'failed', 1)
             fetch_request = FetchRequest(kinds=tuple(args.kind or ()),
-                                         assets=tuple(args.asset or ()),
+                                         resources=tuple(args.resource or ()),
                                          url=args.url, out=args.out,
                                          refresh=args.refresh, dry_run=args.dry_run,
                                          youtube_cookies_browser=args.youtube_cookies_browser,
@@ -234,7 +234,7 @@ def change(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     def write(preview: bool) -> tuple[dict[str, Any], int]:
         if args.command == 'decide':
-            return decide_resources(root, args.asset, args.decision, args.reason,
+            return decide_resources(root, args.resource, args.decision, args.reason,
                                     snapshot=args.snapshot, dry_run=preview), 0
         return remove_files(root, args.paths, args.reason,
                             exclude_superseded=args.exclude_superseded, force=args.force,
@@ -293,10 +293,10 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         from .resource_store import Store
         with Store(root) as db:
             if args.format != 'paths':
-                files, total = db.files_page(key=args.asset, offset=args.offset, limit=args.limit)
+                files, total = db.files_page(key=args.resource, offset=args.offset, limit=args.limit)
                 end = args.offset + args.limit
                 return {'files': files, 'total': total, 'next_offset': end if end < total else None}, 0
-            files = db.files(key=args.asset)
+            files = db.files(key=args.resource)
         missing = sum(1 for f in files if not f['present'])
         if missing:
             print(f'{missing} registered file(s) missing on disk', file=sys.stderr)
@@ -327,7 +327,7 @@ def _pull_recovery(args: argparse.Namespace, phase: str) -> str:
         argv.append(args.course)
     _common_flags(args, argv)
     if not args.pages_only:
-        for name in ('kind', 'asset'):
+        for name in ('kind', 'resource'):
             for value in getattr(args, name, None) or ():
                 argv.extend(['--' + name, value])
         for name in ('url', 'out', 'youtube_cookies_browser'):
@@ -347,8 +347,8 @@ def recovery_invocation(args: argparse.Namespace, phase: str | None = None) -> s
     if args.command == 'get':
         argv.append(args.path)
     elif args.command == 'decide':
-        for value in args.asset:
-            argv.extend(['--asset', value])
+        for value in args.resource:
+            argv.extend(['--resource', value])
         argv.extend(['--decision', args.decision, '--reason', args.reason])
     elif args.command == 'rm':
         argv.extend(args.paths)

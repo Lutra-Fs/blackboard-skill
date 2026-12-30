@@ -137,7 +137,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
             self.assertEqual(res["status"], "downloaded")
             self.assertEqual(json.loads(json.dumps(res)), res)
             with resource_store.Store(Path(temp_dir), create=True) as db:
-                key = db.asset("reading-list", list_url)
+                key = db.resource("reading-list", list_url)
                 with db.acquisition(key, "snapshot") as acq:
                     excel_path = acq.stage / "course-reading-list.xlsx"
                     reading_lists.export_leganto_excel(FakeFetcher(), list_url, excel_path, site_config=EXAMPLE_SITE)
@@ -169,7 +169,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
                 patch.object(resource_store, "sha256_file", side_effect=counted_sha256),
             ):
                 with resource_store.Store(root, create=True) as db:
-                    key = db.asset("reading-list", list_url)
+                    key = db.resource("reading-list", list_url)
                     with db.acquisition(key, "snapshot") as acq:
                         tool = reading_lists.ReadingListTool(
                             course_root=acq.stage,

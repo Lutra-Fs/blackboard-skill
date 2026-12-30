@@ -24,7 +24,7 @@ from blackboard.cli_requests import FetchRequest  # noqa: E402
 from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.cli import main
 from blackboard import resource_store
-from blackboard.resource_store import Store, asset_id, file_evidence
+from blackboard.resource_store import Store, resource_id, file_evidence
 from blackboard.safe_fetch import FetchError, HttpFetcher
 from http_fixture import ScriptedTransport, mock_response
 from blackboard.sync_models import Page, Attachment
@@ -37,11 +37,11 @@ def page(id='_1_1', attachments=True):
                 'Source evidence', [Attachment('reading.pdf', URL, original_filename='reading.pdf')] if attachments else [], [], [], [])
 
 def args(**kw):
-    fields = {'dry_run':False,'kinds':('attachments',),'assets':None,'url':None,'out':None,'refresh':False,**kw}
+    fields = {'dry_run':False,'kinds':('attachments',),'resources':None,'url':None,'out':None,'refresh':False,**kw}
     if 'kind' in fields: fields['kinds'] = tuple(fields.pop('kind'))
-    if 'asset' in fields:
-        asset = fields.pop('asset')
-        fields['assets'] = tuple(asset) if asset else None
+    if 'resource' in fields:
+        resource = fields.pop('resource')
+        fields['resources'] = tuple(resource) if resource else None
     return FetchRequest(**fields)
 
 class CourseTests(unittest.TestCase):
@@ -84,11 +84,11 @@ class CourseTests(unittest.TestCase):
                 self.assertEqual(result['complete'], expected == 'complete')
         self.root = original_root
 
-    def test_external_command_failure_finishes_asset_instead_of_aborting(self):
+    def test_external_command_failure_finishes_resource_instead_of_aborting(self):
         from blackboard.runtime import CommandExecutionError
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('youtube', 'https://www.youtube.com/watch?v=abc123')
+            key = db.resource('youtube', 'https://www.youtube.com/watch?v=abc123')
             with db.acquisition(key, 'snapshot') as acq:
                 raise CommandExecutionError('ERROR: upstream extractor failed')
             self.assertEqual(acq.outcome['status'], 'failed')
@@ -194,7 +194,7 @@ class CourseTests(unittest.TestCase):
     def test_file_publication_recovery_and_annotations(self):
         self.capture()
         with Store(self.root,create=True) as db:
-            key=db.asset('attachments',URL)
+            key=db.resource('attachments',URL)
             a=db.start(key,'snapshot'); temp=self.root/'staged.pdf';temp.write_bytes(PDF)
             prepared=db.prepare(a,[(temp,Path('Week/a.pdf'))])
             target=self.root/prepared[0]['path'];target.parent.mkdir(); target.write_bytes(PDF)
@@ -206,7 +206,7 @@ class CourseTests(unittest.TestCase):
     def test_same_name_different_bytes_no_overwrite(self):
         self.capture(); dest=self.root/'same.pdf';dest.write_bytes(PDF)
         with Store(self.root,create=True) as db:
-            key=db.asset('attachments',URL);a=db.start(key,'snapshot')
+            key=db.resource('attachments',URL);a=db.start(key,'snapshot')
             source=self.root/'new.pdf'; source.write_bytes(PDF+b'different')
             prepared=db.prepare(a,[(source,Path('same.pdf'))]);db.publish(a)
             self.assertNotEqual(prepared[0]['path'],'same.pdf');self.assertEqual(dest.read_bytes(),PDF)
@@ -422,9 +422,9 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.capture()
         url='https://example.au.panopto.com/Panopto/Pages/Viewer.aspx?id=recording-1'
         link=pan.PanoptoLink(url,course_root=self.root,link_title='Lecture')
-        planned=[{'asset_id':svc.asset_id('panopto',pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE)),
+        planned=[{'resource_id':svc.resource_id('panopto',pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE)),
                   'kind':'panopto','url':pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE),'metadata':{}}]
-        static=[{'asset_id':planned[0]['asset_id'],'kind':'panopto',
+        static=[{'resource_id':planned[0]['resource_id'],'kind':'panopto',
                  'url':planned[0]['url'],'metadata':{},'source':link}]
         browser=SimpleNamespace(open_and_poll_cookies=MagicMock(side_effect=AssertionError('should not poll cookies')))
         fetcher=SimpleNamespace(
@@ -453,8 +453,8 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.capture()
         url='https://www.youtube.com/watch?v=abc123'
         link=yt.YouTubeLink(url,course_root=self.root,link_title='Lecture')
-        planned=[{'asset_id':svc.asset_id('youtube',url),'kind':'youtube','url':url,'metadata':{}}]
-        static=[{'asset_id':planned[0]['asset_id'],'kind':'youtube','url':url,'metadata':{},'source':link}]
+        planned=[{'resource_id':svc.resource_id('youtube',url),'kind':'youtube','url':url,'metadata':{}}]
+        static=[{'resource_id':planned[0]['resource_id'],'kind':'youtube','url':url,'metadata':{},'source':link}]
         fetcher=SimpleNamespace()
         session=SimpleNamespace(login=MagicMock(),fetcher=fetcher,runner=MagicMock(),transport=lambda:(None,fetcher))
         def save(link_arg,meta,**kwargs):
@@ -477,7 +477,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.capture()
         with Store(self.root,create=True) as db:
             for i in range(2):
-                key=db.asset('attachments',URL+str(i));attempt=db.start(key,'x');src=self.root/f'stage{i}.pdf';src.write_bytes(PDF)
+                key=db.resource('attachments',URL+str(i));attempt=db.start(key,'x');src=self.root/f'stage{i}.pdf';src.write_bytes(PDF)
                 db.prepare(attempt,[(src,Path(f'file{i}.pdf'))]);db.publish(attempt)
         out=io.StringIO()
         with contextlib.redirect_stdout(out):code=main(['files','--root',str(self.root),'--limit','1'])
@@ -489,7 +489,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.capture()
         with Store(self.root,create=True) as db:
             for i in range(3):
-                key=db.asset('attachments',URL+str(i));attempt=db.start(key,'x');src=self.root/f'stage{i}.pdf';src.write_bytes(PDF)
+                key=db.resource('attachments',URL+str(i));attempt=db.start(key,'x');src=self.root/f'stage{i}.pdf';src.write_bytes(PDF)
                 db.prepare(attempt,[(src,Path(f'file{i}.pdf'))]);db.publish(attempt)
         out=io.StringIO()
         with contextlib.redirect_stdout(out): code=main(['files','--root',str(self.root),'--limit','1','--format','paths'])
@@ -591,7 +591,7 @@ class JsonStateTests(unittest.TestCase):
     def test_bounded_outcomes_and_no_captions_remain_reusable(self):
         self.capture()
         with Store(self.root, create=True) as store:
-            key = store.asset('panopto', 'https://video.example.com/view', {'destination': '/unused', 'format': 'unused'})
+            key = store.resource('panopto', 'https://video.example.com/view', {'destination': '/unused', 'format': 'unused'})
             success = store.start(key, 'one')
             store.prepare(success, [], status='no-captions', result={'out_dir': str(self.root), 'huge': ['unused']*100})
             store.publish(success)
@@ -619,7 +619,7 @@ class JsonStateTests(unittest.TestCase):
     def test_commit_failure_recovers_exact_paths_and_revision(self):
         self.capture()
         with Store(self.root, create=True) as store:
-            key = store.asset('attachments', URL)
+            key = store.resource('attachments', URL)
             attempt = store.start(key, 'snap')
             source = self.root/'stage.pdf'; source.write_bytes(PDF)
             store.prepare(attempt, [(source, Path('a.pdf'))], result={'cdn_path':'https://cdn.example.com/version?token=secret'})
@@ -641,7 +641,7 @@ class JsonStateTests(unittest.TestCase):
             self.assertEqual(db.pending_ids(), [])
             self.assertEqual(db.prepared_attempt_count(), 0)
             self.assertEqual([run['command'] for run in db.runs()], ['capture'])
-            key = db.asset('attachments', URL, {'cdn_path': 'https://cdn.example.com/x'})
+            key = db.resource('attachments', URL, {'cdn_path': 'https://cdn.example.com/x'})
             attempt = db.start(key, 'snap')
             self.assertEqual(db.pending_ids(), [key])
             source = self.root / 'stage.pdf'; source.write_bytes(PDF)
@@ -650,14 +650,14 @@ class JsonStateTests(unittest.TestCase):
             db.publish(attempt)
             self.assertEqual(db.pending_ids(), [])
             self.assertEqual(db.registered_resources()[key], {
-                'asset_id': key, 'kind': 'attachments', 'url': URL,
+                'resource_id': key, 'kind': 'attachments', 'url': URL,
                 'metadata': {'cdn_path': 'https://cdn.example.com/x'}})
 
 
     def test_panopto_discovery_retains_only_usable_links(self):
         self.capture()
         with Store(self.root, create=True) as store:
-            key = store.asset('panopto-discovery', URL)
+            key = store.resource('panopto-discovery', URL)
             store.finish(store.start(key, 'snap'), 'complete', {'links':[
                 {'url':'https://video.example.com/view?id=123&token=secret','title':'Lecture','junk':'unused'}],
                 'browser_session':'unused'})
@@ -754,7 +754,7 @@ class PullCliTests(unittest.TestCase):
         self.assertFalse((self.root / '_blackboard').exists())
 
     def test_pull_pages_only_rejects_file_flags(self):
-        for flag in (['--kind', 'attachments'], ['--asset', 'attachments:x'], ['--refresh'],
+        for flag in (['--kind', 'attachments'], ['--resource', 'attachments:x'], ['--refresh'],
                      ['--url', URL], ['--out', 'x.pdf'], ['--youtube-cookies-browser', 'firefox']):
             with self.subTest(flag=flag), \
                     patch.object(svc, 'Session', side_effect=AssertionError('grammar rejection must precede session work')):
@@ -763,11 +763,11 @@ class PullCliTests(unittest.TestCase):
             self.assertIn('--pages-only cannot be combined with', payload['errors'][0]['message'])
             self.assertIn(flag[0], payload['errors'][0]['message'])
 
-    def test_pull_url_out_and_asset_rules(self):
+    def test_pull_url_out_and_resource_rules(self):
         code, payload = self.invoke('pull', '_1_1', '--url', URL)
         self.assertEqual(code, 2)
         self.assertIn('--url and --out must be supplied together', payload['errors'][0]['message'])
-        code, payload = self.invoke('pull', '_1_1', '--url', URL, '--out', 'x.pdf', '--asset', 'attachments:x')
+        code, payload = self.invoke('pull', '_1_1', '--url', URL, '--out', 'x.pdf', '--resource', 'attachments:x')
         self.assertEqual(code, 2)
         self.assertIn('mutually exclusive', payload['errors'][0]['message'])
 
@@ -830,7 +830,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_commit_path_publishes_files_and_removes_staging(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with db.acquisition(key, 'snap') as acq:
                 nested = acq.stage / 'Week 1'
                 nested.mkdir()
@@ -847,12 +847,12 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_failed_provider_status_finishes_failed_and_removes_stage(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with db.acquisition(key, 'snap') as acq:
                 (acq.stage / 'partial.pdf').write_bytes(PDF)
                 acq.result = {'status': 'failed', 'reason': 'provider offline'}
             self.assertEqual(acq.outcome,
-                             {'asset_id': key, 'status': 'failed',
+                             {'resource_id': key, 'status': 'failed',
                               'result': {'status': 'failed', 'reason': 'provider offline'}})
             self.assertFalse(acq.stage.parent.exists())
             self.assertEqual(db.attempts()[0]['status'], 'failed')
@@ -861,10 +861,10 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_provider_error_rolls_back_without_touching_the_course(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with db.acquisition(key, 'snap') as acq:
                 raise FetchError('connection reset')
-            self.assertEqual(acq.outcome['asset_id'], key)
+            self.assertEqual(acq.outcome['resource_id'], key)
             self.assertEqual(acq.outcome['status'], 'failed')
             self.assertEqual(acq.outcome['error'], 'connection reset')
             self.assertFalse(acq.stage.parent.exists())
@@ -882,7 +882,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
             real_write(path, data)
 
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with patch('blackboard.resource_store.atomic_write_json', side_effect=fail_final_commit):
                 with db.acquisition(key, 'snap') as acq:
                     (acq.stage / 'reading.pdf').write_bytes(PDF)
@@ -899,7 +899,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_recover_cleans_interrupted_and_stale_staging(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with self.assertRaises(RuntimeError):
                 with db.acquisition(key, 'snap') as acq:
                     stage = acq.stage
@@ -927,7 +927,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
         self.capture()
         real_write = resource_store.atomic_write_json
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock:
                 with db.acquisition(key, 'snap') as acq:
                     (acq.stage / 'reading.pdf').write_bytes(PDF)
@@ -941,7 +941,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
         self.capture()
         with Store(self.root, create=True) as db:
             keys = [
-                db.asset('attachments', f'https://learn.example.edu/file-{i}.pdf', save=False)
+                db.resource('attachments', f'https://learn.example.edu/file-{i}.pdf', save=False)
                 for i in range(100)
             ]
             db.flush()
@@ -960,7 +960,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_corrupted_resource_in_state_is_rejected_on_load(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with db.acquisition(key, 'snap') as acq:
                 (acq.stage / 'reading.pdf').write_bytes(PDF)
                 acq.result = {'status': 'downloaded'}
@@ -974,7 +974,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_unexpected_exception_before_prepare_persists_running_attempt_for_recover(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with self.assertRaises(RuntimeError):
                 with db.acquisition(key, 'snap') as acq:
                     (acq.stage / 'partial.pdf').write_bytes(PDF)
@@ -989,7 +989,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
     def test_save_rollback_rebuilds_indexes_consistently(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             attempt = db.start(key, 'snap')
             source = self.root / 'stage.pdf'
             source.write_bytes(PDF)
@@ -1032,7 +1032,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
 
         with Store(self.root, create=True) as db:
             keys = [
-                db.asset('attachments', f'https://learn.example.edu/batch-{i:02d}.pdf', save=False)
+                db.resource('attachments', f'https://learn.example.edu/batch-{i:02d}.pdf', save=False)
                 for i in range(50)
             ]
             db.flush()
@@ -1074,9 +1074,9 @@ class AcquisitionTransactionTests(unittest.TestCase):
         pdf_alt = b'%PDF-1.4\n1 0 obj << /Type /Catalog /Alt 1 >> endobj\n%%EOF\n'
         real_write = resource_store.atomic_write_json
         with Store(self.root, create=True) as db:
-            k1 = db.asset('attachments', 'https://learn.example.edu/dup-1.pdf', save=False)
-            k2 = db.asset('attachments', 'https://learn.example.edu/dup-2.pdf', save=False)
-            k3 = db.asset('attachments', 'https://learn.example.edu/dup-3.pdf', save=False)
+            k1 = db.resource('attachments', 'https://learn.example.edu/dup-1.pdf', save=False)
+            k2 = db.resource('attachments', 'https://learn.example.edu/dup-2.pdf', save=False)
+            k3 = db.resource('attachments', 'https://learn.example.edu/dup-3.pdf', save=False)
             db.flush()
             with patch('blackboard.resource_store.atomic_write_json', wraps=real_write) as write_mock:
                 with db.batch(flush_every=32):
@@ -1115,7 +1115,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
         self.capture()
         with Store(self.root, create=True) as db:
             keys = [
-                db.asset('attachments', f'https://learn.example.edu/phase-a-{i}.pdf', save=False)
+                db.resource('attachments', f'https://learn.example.edu/phase-a-{i}.pdf', save=False)
                 for i in range(4)
             ]
             db.flush()
@@ -1150,7 +1150,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
 
         with Store(self.root, create=True) as db:
             keys = [
-                db.asset('attachments', f'https://learn.example.edu/phase-b-{i}.pdf', save=False)
+                db.resource('attachments', f'https://learn.example.edu/phase-b-{i}.pdf', save=False)
                 for i in range(5)
             ]
             db.flush()
@@ -1192,7 +1192,7 @@ class AcquisitionTransactionTests(unittest.TestCase):
 
         with Store(self.root, create=True) as db:
             keys = [
-                db.asset('attachments', f'https://learn.example.edu/phase-c-{i}.pdf', save=False)
+                db.resource('attachments', f'https://learn.example.edu/phase-c-{i}.pdf', save=False)
                 for i in range(4)
             ]
             db.flush()
@@ -1229,9 +1229,9 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         from blackboard.course_changes import decide_resources
         return decide_resources(self.root, keys, 'exclude', reason)
 
-    def test_fetch_skips_ignored_asset_before_refresh_range_probe_or_download(self):
+    def test_fetch_skips_ignored_resource_before_refresh_range_probe_or_download(self):
         self.capture()
-        key = asset_id('attachments', URL)
+        key = resource_id('attachments', URL)
         self.exclude( [key], 'not in placement scope')
         session = SimpleNamespace(
             login=MagicMock(side_effect=AssertionError('login must not run')),
@@ -1241,7 +1241,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             ), runner=MagicMock(),
         )
         for options in (
-            args(asset=[key], refresh=True),
+            args(resource=[key], refresh=True),
             args(url=URL + '?token=private', out=Path('explicit.pdf'), refresh=True),
             args(refresh=True),
         ):
@@ -1253,27 +1253,27 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         session.fetcher.download.assert_not_called()
 
 
-    def test_fetch_rejects_mixed_asset_and_url_before_any_provider_work(self):
+    def test_fetch_rejects_mixed_resource_and_url_before_any_provider_work(self):
         # Grammar is owned by the CLI boundary; the service contract is that
         # the combination never reaches provider or session work.
         self.capture()
-        key = asset_id('attachments', URL)
+        key = resource_id('attachments', URL)
         self.exclude( [key], 'not in placement scope')
         with patch.object(svc, 'Session', side_effect=AssertionError('grammar rejection must precede session work')):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = main(['pull', '--files-only', '--root', str(self.root), '--asset', key,
+                code = main(['pull', '--files-only', '--root', str(self.root), '--resource', key,
                              '--url', URL + '-other', '--out', 'other.pdf'])
         self.assertEqual(code, 2)
 
 
     def test_ignored_explicit_url_does_not_discover_panopto_after_recovery(self):
         self.capture()
-        key = asset_id('attachments', URL)
+        key = resource_id('attachments', URL)
         self.exclude( [key], 'not in placement scope')
         pending_url = URL + '-pending'
         with Store(self.root, create=True) as db:
-            pending_key = db.asset('attachments', pending_url)
+            pending_key = db.resource('attachments', pending_url)
             db.start(pending_key, 'snapshot')
         session = SimpleNamespace(
             login=MagicMock(side_effect=AssertionError('login must not run')),
@@ -1298,7 +1298,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         from blackboard.url_policy import canonical_ultra_course_url
         discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
         with Store(self.root, create=True) as db:
-            discovery_key = db.asset('panopto-discovery', discovery_url)
+            discovery_key = db.resource('panopto-discovery', discovery_url)
         self.exclude( [discovery_key], 'Panopto outside this review')
         session = SimpleNamespace(login=MagicMock(side_effect=AssertionError('login must not run')),
                                   fetcher=SimpleNamespace(), runner=MagicMock())
@@ -1347,7 +1347,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             patch.object(resource_store, '_validate_zip_container', side_effect=counted_validate_zip),
         ):
             with Store(self.root, create=True) as db:
-                key = db.asset('attachments', URL)
+                key = db.resource('attachments', URL)
                 with db.acquisition(key, 'snapshot') as acq:
                     acq.result = providers.attachment_download(
                         session, attachment, Path('Week_1/slides.pptx'), acq.stage, site_config=EXAMPLE_SITE
@@ -1366,7 +1366,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
     def test_publish_detects_staged_file_modified_or_symlinked_after_prepare(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             attempt = db.start(key, 'snapshot')
             staged = self.root / 'staged-a.pdf'
             staged.write_bytes(PDF)
@@ -1396,7 +1396,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
 
         self.capture()
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             with db.acquisition(key, 'snapshot') as acq:
                 target = acq.stage / 'meta.json'
                 target.write_text(json.dumps({'path': str(acq.stage / 'item.pdf')}), encoding='utf-8')
@@ -1456,7 +1456,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         # Register bomb.zip in a course archive and verify CLI validate rejects it cleanly.
         self.capture([page(attachments=False)])
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', URL)
+            key = db.resource('attachments', URL)
             attempt = db.start(key, 'snapshot')
             valid_zip = self.root / 'staged.zip'
             with zipfile.ZipFile(valid_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1669,7 +1669,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 patch.object(resource_store, 'sha256_file', side_effect=counted_sha256),
             ):
                 with Store(self.root, create=True) as db:
-                    key = db.asset('external-docs', url)
+                    key = db.resource('external-docs', url)
                     with db.acquisition(key, 'snapshot') as acq:
                         doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='10_Week_01')
                         acq.result = ed.download_document(doc)
@@ -1699,7 +1699,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 (staged_docx, Path('Week_1/valid.docx')),
                 (staged_zip, Path('Week_1/archive.zip')),
             ]):
-                key = db.asset('attachments', f'{URL}-{idx}')
+                key = db.resource('attachments', f'{URL}-{idx}')
                 attempt = db.start(key, 'snapshot')
                 db.prepare(attempt, [(src, rel)])
                 db.publish(attempt)
@@ -1789,7 +1789,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                     case_root = self.root / f'case-{idx}'
                     case_root.mkdir()
                     with Store(case_root, create=True) as store:
-                        key = store.asset('attachments', f'{URL}-{idx}', {'destination': f'files/{filename}'})
+                        key = store.resource('attachments', f'{URL}-{idx}', {'destination': f'files/{filename}'})
                         with store.acquisition(key, 'snap-1') as acq:
                             target = acq.stage / 'files' / filename
                             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1817,7 +1817,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                     case_root = self.root / f'stage-case-{idx}'
                     case_root.mkdir()
                     with Store(case_root, create=True) as store:
-                        key = store.asset('attachments', f'{URL}-stage-{idx}', {'destination': f'files/{filename}'})
+                        key = store.resource('attachments', f'{URL}-stage-{idx}', {'destination': f'files/{filename}'})
                         with store.acquisition(key, 'snap-1') as acq:
                             target = acq.stage / 'files' / filename
                             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1925,7 +1925,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 ('.srt', '1\n00:00:00,000 --> 00:00:01,000\nHello\n'),
             ]:
                 with self.subTest(ext=ext):
-                    key = db.asset('attachments', f'{URL}/oversized{ext}')
+                    key = db.resource('attachments', f'{URL}/oversized{ext}')
                     with patch.object(resource_store, 'MAX_IN_MEMORY_TEXT_BYTES', 8):
                         with db.acquisition(key, 'snap-1') as acq:
                             (acq.stage / f'oversized{ext}').write_text(payload, encoding='utf-8')
@@ -1952,8 +1952,8 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         self.capture()
         discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
         recording_url = f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=11111111-1111-1111-1111-111111111111'
-        discovery_key = asset_id('panopto-discovery', discovery_url)
-        attachment_key = asset_id('attachments', URL)
+        discovery_key = resource_id('panopto-discovery', discovery_url)
+        attachment_key = resource_id('attachments', URL)
 
         def fake_download(url, dest, **_kw):
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2018,7 +2018,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 res, inits, full_checks = run_counted(
                     lambda: svc.fetch(
                         self.root,
-                        args(kind=['panopto'], asset=[discovery_key], refresh=True),
+                        args(kind=['panopto'], resource=[discovery_key], refresh=True),
                         session,
                         site_config=EXAMPLE_SITE,
                     )
@@ -2027,12 +2027,12 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertEqual(inits, [True])
             self.assertEqual(full_checks, 1)
             with Store(self.root) as db:
-                self.assertIn(asset_id('panopto', recording_url), db.registered_resources())
+                self.assertIn(resource_id('panopto', recording_url), db.registered_resources())
 
         with self.subTest('decided-only'):
             self.exclude([attachment_key], 'excluded for test')
             res, inits, full_checks = run_counted(
-                lambda: svc.fetch(self.root, args(asset=[attachment_key]), session, site_config=EXAMPLE_SITE)
+                lambda: svc.fetch(self.root, args(resource=[attachment_key]), session, site_config=EXAMPLE_SITE)
             )
             self.assertEqual(res['outcome'], 'complete')
             self.assertEqual(res['results'][0]['status'], 'exclude')
@@ -2120,7 +2120,7 @@ class MaterializeReuseTests(unittest.TestCase):
         }
         with Store(self.root, create=True) as db:
             for (kind, url), status in previous.items():
-                with db.acquisition(db.asset(kind, url), 'snap-1') as acq:
+                with db.acquisition(db.resource(kind, url), 'snap-1') as acq:
                     (acq.stage / 'earlier.txt').write_text('earlier')
                     acq.result = {'status': status}
 
@@ -2151,8 +2151,8 @@ class MaterializeReuseTests(unittest.TestCase):
         self.capture()
         url = 'https://www.youtube.com/watch?v=abc123'
         link = yt.YouTubeLink(url, course_root=self.root, link_title='Lecture')
-        planned = [{'asset_id': svc.asset_id('youtube', url), 'kind': 'youtube', 'url': url, 'metadata': {}}]
-        static = [{'asset_id': planned[0]['asset_id'], 'kind': 'youtube', 'url': url, 'metadata': {}, 'source': link}]
+        planned = [{'resource_id': svc.resource_id('youtube', url), 'kind': 'youtube', 'url': url, 'metadata': {}}]
+        static = [{'resource_id': planned[0]['resource_id'], 'kind': 'youtube', 'url': url, 'metadata': {}, 'source': link}]
         attempts = []
 
         def save(link_arg, meta, **kwargs):
@@ -2203,7 +2203,7 @@ class MaterializeReuseTests(unittest.TestCase):
     def test_unreachable_revision_probe_keeps_local_copy_and_its_state(self):
         self.capture()
         remote, fetcher, fetch = self.fetched_attachment()
-        key = fetch()['results'][0]['asset_id']
+        key = fetch()['results'][0]['resource_id']
         second = self.capture()['snapshot']
         state_path = self.root / '_blackboard/state.json'
 
@@ -2243,7 +2243,7 @@ class MaterializeReuseTests(unittest.TestCase):
         self.capture()
         remote, fetcher, fetch = self.fetched_attachment()
         first = fetch()
-        key = first['results'][0]['asset_id']
+        key = first['results'][0]['resource_id']
         second = self.capture()['snapshot']
         remote[0] = SessionRequired('No browser cookies are available for this protected Blackboard request')
         blocked = fetch()
@@ -2304,7 +2304,7 @@ class MaterializeReuseTests(unittest.TestCase):
         self.capture()
         with Store(self.root, create=True) as db:
             for name, url in urls.items():
-                key = db.asset('attachments', url, {'cdn_path': 'https://cdn.example.com/' + name})
+                key = db.resource('attachments', url, {'cdn_path': 'https://cdn.example.com/' + name})
                 with db.acquisition(key, 'snap-1') as acq:
                     (acq.stage / published[name]).write_bytes(PDF)
                     acq.result = {'status': 'downloaded', 'cdn_path': 'https://cdn.example.com/' + name}
@@ -2333,7 +2333,7 @@ class MaterializeReuseTests(unittest.TestCase):
             row = confirm(wrapped, longer, fetcher_for(wrapped))
             self.assertEqual(row['status'], 'skipped')
             self.assertEqual(refetched, [])
-            self.assertEqual(db.revision(asset_id('attachments', urls[wrapped]))['checked_snapshot'], 'snap-2')
+            self.assertEqual(db.revision(resource_id('attachments', urls[wrapped]))['checked_snapshot'], 'snap-2')
             # For a plain attachment the same signal is a new revision.
             row = confirm(plain, {'effective_url': 'https://cdn.example.com/' + plain, 'content_length': len(PDF) + 500}, download_again)
             self.assertEqual((row['status'], row['result']['reason']), ('failed', 're-fetched'))
@@ -2437,7 +2437,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
 
         urls = [f'https://docs.example.org/file_{i}.pdf' for i in range(count)]
         resources = [
-            {'asset_id': asset_id('external-docs', url), 'kind': 'external-docs', 'url': url, 'metadata': {},
+            {'resource_id': resource_id('external-docs', url), 'kind': 'external-docs', 'url': url, 'metadata': {},
              'source': ed.ExternalDoc(url, course_root=self.root, normalized_bucket='10_Week_01')}
             for url in urls
         ]
@@ -2479,8 +2479,8 @@ class ConcurrentDownloadTests(unittest.TestCase):
         res = svc.fetch(self.root, args(), session)
         self.assertTrue(res['complete'], res)
         self.assertEqual(completion_order, list(reversed(range(count))))
-        expected_ids = [asset_id('attachments', u) for u in urls]
-        self.assertEqual([r['asset_id'] for r in res['results']], expected_ids)
+        expected_ids = [resource_id('attachments', u) for u in urls]
+        self.assertEqual([r['resource_id'] for r in res['results']], expected_ids)
 
     def test_concurrent_filename_collision_disambiguates_on_main_thread(self):
 
@@ -2613,7 +2613,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         with Store(self.root) as db:
             self.assertEqual(db.pending_ids(), [])
 
-    def test_concurrent_duplicate_asset_id_never_runs_simultaneously(self):
+    def test_concurrent_duplicate_resource_id_never_runs_simultaneously(self):
         _snap, urls = self._capture_attachments(2)
         dup_url = urls[0]
         calls = 0
@@ -2625,7 +2625,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             out.write_bytes(PDF)
             return {'status': 'downloaded', 'cdn_path': 'https://cdn.example.com/dup'}
 
-        resource = {'asset_id': asset_id('attachments', dup_url), 'kind': 'attachments', 'url': dup_url,
+        resource = {'resource_id': resource_id('attachments', dup_url), 'kind': 'attachments', 'url': dup_url,
                     'metadata': {}, 'source': None}
         catalog = [{key: value for key, value in resource.items() if key != 'source'}]
         session = SimpleNamespace(transport=lambda: (None, None))
@@ -2662,7 +2662,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
                     return cb
 
                 urls = [f'https://example.org/{kind}/{i}' for i in range(3)]
-                resources = [{'asset_id': asset_id(kind, url), 'kind': kind, 'url': url,
+                resources = [{'resource_id': resource_id(kind, url), 'kind': kind, 'url': url,
                               'metadata': {}, 'source': None} for url in urls]
                 catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
                 callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
@@ -2690,7 +2690,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         first = self.capture([p])
         with Store(self.root, create=True) as db:
             for i, u in enumerate(urls):
-                key = db.asset('attachments', u, {'cdn_path': f'https://cdn.example/f{i}', 'checked_snapshot': first['snapshot']})
+                key = db.resource('attachments', u, {'cdn_path': f'https://cdn.example/f{i}', 'checked_snapshot': first['snapshot']})
                 attempt = db.start(key, first['snapshot'])
                 rel = Path(f'11_Week_01/File_{i}.pdf')
                 stage = self.root / '_blackboard/staging' / attempt / self.root.name / rel
@@ -2721,12 +2721,12 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertEqual(len(probe_threads), 3)
             self.assertEqual(save_spy.call_count, 3)
             for u in urls:
-                self.assertEqual(db.revision(asset_id('attachments', u))['checked_snapshot'], second['snapshot'])
+                self.assertEqual(db.revision(resource_id('attachments', u))['checked_snapshot'], second['snapshot'])
 
     def test_begin_and_finalize_acquisition_lifecycle(self):
         self.capture()
         with Store(self.root, create=True) as db:
-            k1 = db.asset('attachments', URL)
+            k1 = db.resource('attachments', URL)
             rec1 = db.begin_acquisition(k1, 'snap')
             self.assertEqual(db.pending_ids(), [k1])
             self.assertTrue(rec1.stage.is_dir())
@@ -2737,7 +2737,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             self.assertEqual(db.pending_ids(), [])
             self.assertFalse(rec1.stage.parent.exists())
 
-            k2 = db.asset('attachments', URL + '?v=2')
+            k2 = db.resource('attachments', URL + '?v=2')
             rec2 = db.begin_acquisition(k2, 'snap')
             outcome2 = db.finalize_acquisition(rec2, exc=FetchError('boom'))
             self.assertEqual(outcome2['status'], 'failed')

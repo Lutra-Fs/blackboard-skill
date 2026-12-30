@@ -79,7 +79,7 @@ def identity_state_issue(
 
 def resource_catalog(db: Store, planned: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Return known planned and registered resource identities, read-only."""
-    catalog = {item['asset_id']: dict(item) for item in planned}
+    catalog = {item['resource_id']: dict(item) for item in planned}
     for key, row in db.registered_resources().items():
         catalog.setdefault(key, row)
     return catalog
@@ -111,7 +111,7 @@ def compute_coverage(
     def _compute(store: Store) -> dict[str, Any]:
         catalog = resource_catalog(store, planned)
         # Dynamic recordings/discovery are not enumerated by the static tree.
-        expected = list(dict.fromkeys([item['asset_id'] for item in planned] +
+        expected = list(dict.fromkeys([item['resource_id'] for item in planned] +
                     [key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery')]))
         verified_dirs: set[str] = set()
         available = {key for key in catalog if store.reusable(key, _verified_dirs=verified_dirs)}
@@ -134,7 +134,7 @@ def compute_coverage(
                         sources.append(src)
             else:
                 sources = list(sources_by_url.get(row['url'], ()))
-            detail = {'asset_id': key, 'kind': row['kind'], 'url': row['url'],
+            detail = {'resource_id': key, 'kind': row['kind'], 'url': row['url'],
                       'decision': info['decision'], 'reason': info['reason'],
                       'source_pages': sources, 'present': key in available}
             if info['decision'] == 'exclude':
@@ -148,7 +148,7 @@ def compute_coverage(
         for key in catalog.keys() - set(expected):
             info = store.decision_info(key)
             if info and info['decision'] == 'exclude':
-                excluded.append({'asset_id': key, **info, 'present': key in available,
+                excluded.append({'resource_id': key, **info, 'present': key in available,
                                  'url': catalog[key]['url'], 'source_pages': []})
         pending = store.pending_ids()
         cleanup = store.cleanup_pending()

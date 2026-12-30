@@ -39,7 +39,7 @@ class AgentRecoveryTests(unittest.TestCase):
 
     def failed_resource(self, kind, url):
         with Store(self.root, create=True) as store:
-            key = store.asset(kind, url)
+            key = store.resource(kind, url)
             store.finish(store.start(key, self.snapshot), 'failed', {'error': 'Prior failure'})
         return key
 
@@ -82,23 +82,23 @@ class AgentRecoveryTests(unittest.TestCase):
     def test_reported_discovery_gap_is_a_targeted_retry_not_an_input_error(self):
         url = canonical_ultra_course_url('_10_1', site_config=self.site)
         key = self.failed_resource('panopto-discovery', url)
-        self.assertIn(key, {g['asset_id'] for g in service.status(self.root)['gaps']})
+        self.assertIn(key, {g['resource_id'] for g in service.status(self.root)['gaps']})
         recording_url = self.site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000002'
         recording = providers.pan.PanoptoLink(recording_url, course_root=self.root)
         session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[recording]) as discover:
-            code, payload = self.invoke('pull', '--files-only', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--resource', key)
         self.assertEqual(code, 0, payload)
         discover.assert_called_once()
         session.close.assert_called_once()
-        self.assertEqual([r['asset_id'] for r in payload['data']['results']], [key])
-        self.assertNotIn(key, {g['asset_id'] for g in payload['data']['gaps']})
+        self.assertEqual([r['resource_id'] for r in payload['data']['results']], [key])
+        self.assertNotIn(key, {g['resource_id'] for g in payload['data']['gaps']})
         self.assertTrue(any(g['kind'] == 'attachments' for g in payload['data']['gaps']))
-        recording_key = providers.asset_id('panopto', recording_url)
-        self.assertIn(recording_key, {g['asset_id'] for g in payload['data']['gaps']})
+        recording_key = providers.resource_id('panopto', recording_url)
+        self.assertIn(recording_key, {g['resource_id'] for g in payload['data']['gaps']})
         with patch.object(service, 'Session', side_effect=AssertionError('Preview is offline')):
-            code, preview = self.invoke('pull', '--files-only', '--asset', recording_key, '--dry-run')
+            code, preview = self.invoke('pull', '--files-only', '--resource', recording_key, '--dry-run')
         self.assertEqual(code, 0, preview)
 
     def test_discovery_retry_failure_remains_partial_and_closes_session(self):
@@ -107,9 +107,9 @@ class AgentRecoveryTests(unittest.TestCase):
         session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=FetchError('Menu unavailable')):
-            code, payload = self.invoke('pull', '--files-only', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--resource', key)
         self.assertEqual(code, 1, payload)
-        self.assertEqual(payload['data']['results'][0]['asset_id'], key)
+        self.assertEqual(payload['data']['results'][0]['resource_id'], key)
         self.assertEqual(payload['data']['results'][0]['status'], 'failed')
         session.close.assert_called_once()
 
@@ -125,9 +125,9 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.pan, 'save_transcripts', return_value={'status': 'failed', 'error': 'Recording unavailable'}):
-            code, payload = self.invoke('pull', '--files-only', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--resource', key)
         self.assertEqual(code, 1, payload)
-        self.assertEqual(payload['data']['results'][0]['asset_id'], key)
+        self.assertEqual(payload['data']['results'][0]['resource_id'], key)
         fetcher.post_form_json.assert_called_once()
         browser.open.assert_not_called()
         browser.open_and_poll_cookies.assert_not_called()
@@ -140,7 +140,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.REGISTRY['panopto'], 'build', side_effect=OSError('Cannot prepare resource')):
-            code, payload = self.invoke('pull', '--files-only', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--resource', key)
         self.assertNotEqual(code, 0, payload)
         session.close.assert_called_once()
 
@@ -152,7 +152,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=SessionRequired('Sign in')), \
              patch.object(providers.REGISTRY['panopto'], 'build') as build:
-            code, payload = self.invoke('pull', '--files-only', '--asset', key)
+            code, payload = self.invoke('pull', '--files-only', '--resource', key)
         self.assertEqual(code, 4, payload)
         self.assertEqual(payload['data']['outcome'], 'needs-action')
         self.assertTrue(payload['data']['results'][0]['needs_action'])
@@ -185,7 +185,7 @@ class AgentRecoveryTests(unittest.TestCase):
         with patch.object(service, 'Session', side_effect=AssertionError('No browser needed')):
             code, payload = self.invoke('pull', '--files-only')
         self.assertEqual(code, 0, payload)
-        self.assertEqual([r['asset_id'] for r in payload['data']['results']], ['reading-list:unconfigured'])
+        self.assertEqual([r['resource_id'] for r in payload['data']['results']], ['reading-list:unconfigured'])
         self.assertTrue(any(g['kind'] == 'reading-list' for g in payload['data']['gaps']))
 
     def test_unconfigured_panopto_reports_addressable_discovery_gap(self):
@@ -201,13 +201,13 @@ class AgentRecoveryTests(unittest.TestCase):
             self.assertEqual(gap['source_pages'][0]['id'], self.page.content_id)
             self.assertFalse(payload['data']['coverage']['complete'])
             self.assertEqual(payload['data']['coverage']['expected_resources'], 1)
-            self.assertEqual(payload['data']['results'][0]['asset_id'], gap['asset_id'])
-            code, selected = self.invoke('pull', '--files-only', '--asset', gap['asset_id'])
+            self.assertEqual(payload['data']['results'][0]['resource_id'], gap['resource_id'])
+            code, selected = self.invoke('pull', '--files-only', '--resource', gap['resource_id'])
             self.assertEqual(code, 0, selected)
-            code, applied = self.invoke('decide', '--asset', gap['asset_id'],
+            code, applied = self.invoke('decide', '--resource', gap['resource_id'],
                                         '--decision', 'exclude', '--reason', 'Outside requested scope')
             self.assertEqual(code, 0, applied)
-            code, selected = self.invoke('pull', '--files-only', '--asset', gap['asset_id'])
+            code, selected = self.invoke('pull', '--files-only', '--resource', gap['resource_id'])
             self.assertEqual(code, 0, selected)
             self.assertTrue(selected['data']['coverage']['complete'])
 

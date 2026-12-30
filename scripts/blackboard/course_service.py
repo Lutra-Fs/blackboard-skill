@@ -29,7 +29,7 @@ from .resource_store import (
     Acquisition,
     DecisionInfo,
     Store,
-    asset_id,
+    resource_id,
     run_in_stage,
     validate_file_signature,
 )
@@ -234,9 +234,9 @@ def _prepare_materialize(db: Store, item: providers.WorkItem, ctx: providers.Fet
     key = item.key
     info = db.decision_info(key)
     if info and info['decision'] != 'fetch':
-        return key, {'asset_id': key, 'kind': item.kind, 'url': stable_url(item.url),
+        return key, {'resource_id': key, 'kind': item.kind, 'url': stable_url(item.url),
                      'status': info['decision'], 'reason': info['reason']}
-    key = db.asset(item.kind, item.url, item.metadata, save=not batch_save)
+    key = db.resource(item.kind, item.url, item.metadata, save=not batch_save)
     reusable = None if refresh else provider.reusable_entry(db, key, ctx.snapshot)
     if reusable is None:
         return key, None
@@ -257,7 +257,7 @@ def materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext
 
 def _decided_row(catalog: dict[str, dict[str, Any]], decided: dict[str, DecisionInfo], key: str) -> dict[str, Any]:
     row = catalog[key]
-    return {'asset_id': key, 'kind': row['kind'], 'url': row['url'],
+    return {'resource_id': key, 'kind': row['kind'], 'url': row['url'],
             'status': decided[key]['decision'], 'reason': decided[key]['reason']}
 
 
@@ -308,7 +308,7 @@ def _partition_selected(work: list[providers.WorkItem], selected_ids: list[str] 
         # Registered decided resources stay addressable even when a later snapshot no longer lists them.
         missing_selected = selected - found - set(decided) - set(answered_ids)
         if missing_selected:
-            raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(sorted(missing_selected)))
+            raise UsageError('Unknown or out-of-scope resource IDs: ' + ', '.join(sorted(missing_selected)))
         work = [w for w in work if w.key in selected]
     decided_work = []
     retained = []
@@ -318,7 +318,7 @@ def _partition_selected(work: list[providers.WorkItem], selected_ids: list[str] 
             decided_work.append(decided_row(key))
         else:
             retained.append(item)
-    represented_decided = {item['asset_id'] for item in decided_work}
+    represented_decided = {item['resource_id'] for item in decided_work}
     if selected_ids:
         decided_work.extend(decided_row(key) for key in selected_ids
                             if key in decided and key not in represented_decided)
@@ -383,7 +383,7 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
             if stop_submitting:
                 break
             key = item.key
-            # Never submit two concurrent attempts for the same asset_id, and
+            # Never submit two concurrent attempts for the same resource_id, and
             # keep at most _DOWNLOAD_WORKERS in-flight downloads.
             while active and (key in active_keys or len(active) >= _DOWNLOAD_WORKERS):
                 _drain_one()
@@ -474,7 +474,7 @@ def _dry_run_result(snapshot: str, pending_ids: list[str], discovery_skips: list
                     decided_work: list[dict[str, Any]], work: list[providers.WorkItem], *,
                     dynamic_discovery: bool) -> dict[str, Any]:
     results = discovery_skips + decided_work + [
-        {'asset_id': item.key, 'kind': item.kind, 'url': stable_url(item.url)}
+        {'resource_id': item.key, 'kind': item.kind, 'url': stable_url(item.url)}
         for item in work
     ]
     return {'snapshot': snapshot, 'dry_run': True, 'results': results,
@@ -507,15 +507,15 @@ def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_co
             if request.dry_run and inventory['pending_file_cleanup']:
                 result.update(complete=False, outcome='blocked')
             return {**result, 'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded']}
-        selected_ids = list(dict.fromkeys(request.assets or []))
+        selected_ids = list(dict.fromkeys(request.resources or []))
         unknown_selected = [key for key in selected_ids if key not in catalog]
         if unknown_selected:
-            raise UsageError('Unknown or out-of-scope asset IDs: ' + ', '.join(unknown_selected))
+            raise UsageError('Unknown or out-of-scope resource IDs: ' + ', '.join(unknown_selected))
         def decided_row(key: str) -> dict[str, Any]:
             return _decided_row(catalog, decided, key)
         # A decided-only request is answered before recovery or any session work;
         # with unrelated pending attempts it is deferred until after recovery.
-        explicit_key = asset_id('attachments', request.url) if request.url else None
+        explicit_key = resource_id('attachments', request.url) if request.url else None
         decided_only = ([explicit_key] if explicit_key in decided else
                         selected_ids if selected_ids and all(key in decided for key in selected_ids) else [])
         if decided_only and not pending_ids and not store.cleanup_pending():
@@ -547,13 +547,13 @@ def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_co
             planned_resources = [item for item in resources if item['kind'] in kinds]
             static_resources = [item for item in planned_resources if registry[item['kind']].configured(ctx)]
             work: list[providers.WorkItem] = []
-            evidenced_kinds = {providers.resource_kind(item['asset_id']) for item in planned}
+            evidenced_kinds = {providers.resource_kind(item['resource_id']) for item in planned}
             discovery_skips = [provider.unconfigured_notice(ctx) for kind, provider in registry.items()
                                if kind in kinds and not provider.configured(ctx)
                                and (kind in (request.kinds or ()) or kind in evidenced_kinds)]
             for row in discovery_skips:
-                if row['asset_id'] in decided:
-                    row.update(status=decided[row['asset_id']]['decision'], reason=decided[row['asset_id']]['reason'])
+                if row['resource_id'] in decided:
+                    row.update(status=decided[row['resource_id']]['decision'], reason=decided[row['resource_id']]['reason'])
             discovery_failures = []
             if request.url:
                 work.extend(providers.explicit_attachment_work(request, session_for, site))
@@ -568,12 +568,12 @@ def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_co
                         discovery_failures.extend(row for row in discovery if row['status'] == 'failed')
                         discovery_skips.extend(row for row in discovery if row['status'] != 'failed')
             if any(row.get('needs_action') for row in discovery_failures):
-                # Discovery may not have enumerated selected dynamic assets yet.
+                # Discovery may not have enumerated selected dynamic resources yet.
                 work, decided_work = [], []
             else:
                 if not request.url:
                     work.extend(registry[item['kind']].work_item(ctx, item) for item in static_resources)
-                answered_ids = [row['asset_id'] for row in discovery_skips + discovery_failures]
+                answered_ids = [row['resource_id'] for row in discovery_skips + discovery_failures]
                 work, decided_work = _partition_selected(work, selected_ids, decided, decided_row, answered_ids)
             if request.dry_run:
                 dynamic_discovery = any(kind in kinds and provider.has_dynamic_discovery

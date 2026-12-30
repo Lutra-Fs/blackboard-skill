@@ -32,7 +32,7 @@ from .redaction import redact_urls_for_error
 from .resource_store import (
     Store,
     DecisionInfo,
-    asset_id,
+    resource_id,
     file_evidence,
     file_stat_key,
     record_stage_evidence,
@@ -62,7 +62,7 @@ _PANOPTO_WORKERS = 3
 class StaticResource(TypedDict):
     """One offline resource description plus its kind-specific source object (an AttachmentPlan,
     ReadingListTool, ExternalDoc, YouTubeLink or PanoptoLink) that never leaves the in-process plan."""
-    asset_id: str
+    resource_id: str
     kind: str
     url: str
     metadata: dict[str, Any]
@@ -82,7 +82,7 @@ class WorkItem:
 
     @property
     def key(self) -> str:
-        return asset_id(self.kind, self.url)
+        return resource_id(self.kind, self.url)
 
 
 def _default_runner() -> CommandRunner:
@@ -129,7 +129,7 @@ class FetchContext:
 
 def _record(kind: str, url: str, source: Any, metadata: dict[str, Any] | None = None) -> StaticResource:
     stable = stable_url(url)
-    return {'asset_id': asset_id(kind, stable), 'kind': kind, 'url': stable,
+    return {'resource_id': resource_id(kind, stable), 'kind': kind, 'url': stable,
             'metadata': metadata or {}, 'source': source}
 
 
@@ -374,7 +374,7 @@ class AttachmentsProvider(Provider):
         local_size = None if _is_html_wrapper_item(item) else _local_size(db, key, reusable['files'])
         if _revision_changed(prior, head, local_size):
             return None
-        db.asset(item.kind, item.url, {'checked_snapshot': ctx.snapshot}, save=not batch_save)
+        db.resource(item.kind, item.url, {'checked_snapshot': ctx.snapshot}, save=not batch_save)
         return reusable
 
     def _probe_head(self, ctx: FetchContext, key: str, url: str) -> dict[str, Any] | None:
@@ -457,7 +457,7 @@ class ReadingListProvider(Provider):
         return bool(ctx.site.leganto_origin)
 
     def unconfigured_notice(self, ctx: FetchContext) -> dict[str, Any]:
-        return {'asset_id': 'reading-list:unconfigured', 'kind': 'reading-list',
+        return {'resource_id': 'reading-list:unconfigured', 'kind': 'reading-list',
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-leganto-origin'}
 
@@ -562,10 +562,10 @@ class PanoptoProvider(Provider):
     def unconfigured_notice(self, ctx: FetchContext) -> dict[str, Any]:
         resource = self.discovery_resource(ctx.tree, ctx.pages, ctx.site)
         if resource['metadata']['source_ids']:
-            return {'asset_id': resource['asset_id'], 'kind': resource['kind'],
+            return {'resource_id': resource['resource_id'], 'kind': resource['kind'],
                     'url': resource['url'], 'status': 'unavailable',
                     'reason': 'site-config-missing-panopto-origin'}
-        return {'asset_id': 'panopto:unconfigured', 'kind': 'panopto',
+        return {'resource_id': 'panopto:unconfigured', 'kind': 'panopto',
                 'url': None, 'status': 'unavailable',
                 'reason': 'site-config-missing-panopto-origin'}
 
@@ -578,13 +578,13 @@ class PanoptoProvider(Provider):
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
         Reuses a cached discovery run's recorded links, otherwise walks the course
-        menu live and persists the outcome as its own ``panopto-discovery`` asset.
+        menu live and persists the outcome as its own ``panopto-discovery`` resource.
         """
         results: list[dict[str, Any]] = []
         links = {item['url']: item['source'] for item in seeds}
         discovery = self.discovery_resource(ctx.tree, ctx.pages, ctx.site)
-        discovery_url, discovery_key = discovery['url'], discovery['asset_id']
-        selected = list(dict.fromkeys(ctx.request.assets or ()))
+        discovery_url, discovery_key = discovery['url'], discovery['resource_id']
+        selected = list(dict.fromkeys(ctx.request.resources or ()))
         selected_panopto = {key for key in selected if key in catalog and catalog[key]['kind'] == 'panopto'}
         for key in sorted(selected_panopto - set(decisions)):
             url = catalog[key]['url']
@@ -594,13 +594,13 @@ class PanoptoProvider(Provider):
         need_discovery = not selected or discovery_key in selected or bool(selected_panopto - set(decisions))
         discovery_decision = decisions.get(discovery_key)
         if discovery_decision:
-            results.append({'asset_id': discovery_key, 'kind': 'panopto-discovery',
+            results.append({'resource_id': discovery_key, 'kind': 'panopto-discovery',
                             'url': discovery_url,
                             'status': discovery_decision['decision'], 'reason': discovery_decision['reason']})
             need_discovery = False
         if not ctx.request.dry_run and need_discovery:
             with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as discovery_db:
-                discovery_key = discovery_db.asset('panopto-discovery', discovery_url)
+                discovery_key = discovery_db.resource('panopto-discovery', discovery_url)
                 cached = None if ctx.request.refresh else discovery_db.reusable(discovery_key, ctx.snapshot)
                 if cached:
                     for item in discovery_db.success(discovery_key).get('links', []):
@@ -624,7 +624,7 @@ class PanoptoProvider(Provider):
                                        'title': l.link_title} for l in discovered]})
                     except Exception as exc:
                         discovery_db.finish(attempt, 'failed', {'error': str(exc)})
-                        results.append({'asset_id': discovery_key, 'status': 'failed',
+                        results.append({'resource_id': discovery_key, 'status': 'failed',
                                         'error': redact_urls_for_error(str(exc)),
                                         'needs_action': needs_action(exc)})
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
@@ -632,8 +632,8 @@ class PanoptoProvider(Provider):
                 # Discovery-only retries must still expose unacquired recordings.
                 with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as inventory_db:
                     for url in links:
-                        inventory_db.asset('panopto', url)
-            results.append({'asset_id': discovery_key, 'kind': 'panopto-discovery',
+                        inventory_db.resource('panopto', url)
+            results.append({'resource_id': discovery_key, 'kind': 'panopto-discovery',
                             'url': discovery_url,
                             'status': 'planned' if ctx.request.dry_run else 'complete'})
         return [_record('panopto', url, link) for url, link in links.items()], results
@@ -729,7 +729,7 @@ class PanoptoProvider(Provider):
 
     def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         link = resource['source']
-        key = resource['asset_id']
+        key = resource['resource_id']
         return _PanoptoRecordingFetcher(
             provider=self,
             ctx=ctx,
@@ -787,8 +787,8 @@ def resource_kind(key: str) -> str:
 
 def requested_kinds(request: FetchRequest) -> list[str]:
     kinds = list(request.kinds or REGISTRY)
-    if request.assets:
-        selected = {resource_kind(key) for key in request.assets}
+    if request.resources:
+        selected = {resource_kind(key) for key in request.resources}
         kinds = [kind for kind in kinds if kind in selected]
     return kinds
 
@@ -805,9 +805,9 @@ def plan_resources(root: Path, state: ArchiveState, tree: dict[str, Any], pages:
     seen = set()
     unique = []
     for record in records:
-        if record['asset_id'] in seen:
+        if record['resource_id'] in seen:
             continue
-        seen.add(record['asset_id'])
+        seen.add(record['resource_id'])
         unique.append(record)
     return unique
 
@@ -816,7 +816,7 @@ def plan_catalog(root: Path, state: ArchiveState, tree: dict[str, Any], pages: l
                 kinds: Iterable[str] | None = None, *, resources: list[StaticResource] | None = None) -> list[dict[str, Any]]:
     """Enumerate archived resources without browser, authentication or network."""
     resources = resources if resources is not None else plan_resources(root, state, tree, pages, site, kinds)
-    catalog: list[dict[str, Any]] = [{'asset_id': item['asset_id'], 'kind': item['kind'], 'url': item['url'], 'metadata': item['metadata']}
+    catalog: list[dict[str, Any]] = [{'resource_id': item['resource_id'], 'kind': item['kind'], 'url': item['url'], 'metadata': item['metadata']}
                                     for item in resources]
     discovery = PANOPTO.discovery_resource(tree, pages, site)
     if discovery['metadata']['source_ids'] and (kinds is None or 'panopto' in kinds):

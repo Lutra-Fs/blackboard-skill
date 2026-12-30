@@ -18,7 +18,7 @@ from blackboard.cli import main, build_parser
 from blackboard.cli_requests import FetchRequest, UsageError
 from blackboard.content_rules import sha256_file
 from blackboard.course_changes import ChangeStale, change_diff, decide_resources, remove_files
-from blackboard.resource_store import Store, asset_id
+from blackboard.resource_store import Store, resource_id
 from site_fixture import EXAMPLE_SITE
 from blackboard.sync_models import Page, Attachment
 
@@ -36,7 +36,7 @@ class ChangeTests(unittest.TestCase):
                          EXAMPLE_SITE.origin + '/ultra/courses/_1_1/outline', 'Body',
                          [Attachment('reading.pdf', URL)], [], [], [])
         self.capture()
-        self.key = asset_id('attachments', URL)
+        self.key = resource_id('attachments', URL)
 
     def capture(self, page=None, errors=None):
         return svc.capture(self.root, '_1_1', None,
@@ -45,7 +45,7 @@ class ChangeTests(unittest.TestCase):
 
     def register(self, path='old.pdf', body=PDF, url=URL):
         with Store(self.root, create=True) as db:
-            key = db.asset('attachments', url)
+            key = db.resource('attachments', url)
             attempt = db.start(key, svc.status(self.root)['snapshot'])
             staged = self.root / ('stage-' + path)
             staged.write_bytes(body)
@@ -107,11 +107,11 @@ class ChangeTests(unittest.TestCase):
 
     def test_unavailable_is_offline_success_with_an_explicit_gap(self):
         with Store(self.root, create=True) as db:
-            db.asset('attachments', URL)
+            db.resource('attachments', URL)
             db.finish(db.start(self.key, 'snapshot'), 'failed', {'error': 'HTTP 404'})
         self.decide('unavailable')
         with patch.object(svc, 'Session', side_effect=AssertionError('must stay offline')):
-            code, payload = self.invoke(['pull', '--files-only', '--asset', self.key, '--refresh'])
+            code, payload = self.invoke(['pull', '--files-only', '--resource', self.key, '--refresh'])
         self.assertEqual(code, 0)
         self.assertEqual(payload['errors'], [])
         data = payload['data']
@@ -126,7 +126,7 @@ class ChangeTests(unittest.TestCase):
         self.decide('exclude')
         data = svc.status(self.root)
         self.assertEqual(data['gaps'], [])
-        self.assertEqual(data['excluded'][0]['asset_id'], self.key)
+        self.assertEqual(data['excluded'][0]['resource_id'], self.key)
         self.assertTrue(svc.validate(self.root)['ok'])
         with Store(self.root) as db:
             self.assertEqual([run['command'] for run in db.runs()], ['capture', 'decide'])
@@ -188,7 +188,7 @@ class ChangeTests(unittest.TestCase):
         with self.assertRaises(ChangeStale) as error:
             self.decide('exclude', snapshot='stale')
         self.assertIn('status --diff', error.exception.solution)
-        code, payload = self.invoke(['decide', '--asset', self.key, '--decision', 'exclude',
+        code, payload = self.invoke(['decide', '--resource', self.key, '--decision', 'exclude',
                                     '--reason', 'Reviewed', '--snapshot', 'stale'])
         self.assertEqual(code, 3)
         self.assertEqual(payload['errors'][0]['code'], 'blackboard.change_stale')
@@ -196,7 +196,7 @@ class ChangeTests(unittest.TestCase):
 
     def test_pending_acquisition_blocks_decisions_before_writes(self):
         with Store(self.root, create=True) as db:
-            db.asset('attachments', URL)
+            db.resource('attachments', URL)
             db.start(self.key, 'snapshot')
         before = self.state_bytes()
         with self.assertRaises(ArchiveIntegrityError):
@@ -290,8 +290,8 @@ class ChangeTests(unittest.TestCase):
         self.assertIn(self.key, str(error.exception))
         self.assertTrue((self.root / 'old.pdf').exists())
         result = self.remove(['old.pdf'], exclude_superseded=True)
-        self.assertEqual(result['excluded_resources'], [{'asset_id': self.key, 'decision': 'exclude', 'reason': REASON}])
-        self.assertEqual([row['asset_id'] for row in result['excluded']], [self.key])
+        self.assertEqual(result['excluded_resources'], [{'resource_id': self.key, 'decision': 'exclude', 'reason': REASON}])
+        self.assertEqual([row['resource_id'] for row in result['excluded']], [self.key])
         self.assertFalse((self.root / 'old.pdf').exists())
         self.assertTrue(svc.validate(self.root)['ok'])
 
@@ -299,7 +299,7 @@ class ChangeTests(unittest.TestCase):
         self.capture(replace(self.page, attachments=[Attachment('a.pdf', URL), Attachment('b.pdf', URL + '-other')]))
         first = self.register('a.pdf')
         second = self.register('b.pdf', PDF + b'b', URL + '-other')
-        other = asset_id('attachments', URL + '-other')
+        other = resource_id('attachments', URL + '-other')
         with self.assertRaises(UsageError) as error:
             self.remove(['a.pdf', 'b.pdf'])
         self.assertIn(self.key, str(error.exception))
@@ -307,7 +307,7 @@ class ChangeTests(unittest.TestCase):
         self.assertTrue((self.root / 'a.pdf').exists())
         self.assertTrue((self.root / 'b.pdf').exists())
         result = self.remove(['a.pdf', 'b.pdf'], exclude_superseded=True)
-        self.assertEqual([row['asset_id'] for row in result['excluded_resources']], sorted([self.key, other]))
+        self.assertEqual([row['resource_id'] for row in result['excluded_resources']], sorted([self.key, other]))
         self.assertEqual(result['completed'], [self.entry(first), self.entry(second)])
         self.assertFalse((self.root / 'a.pdf').exists())
         self.assertFalse((self.root / 'b.pdf').exists())
@@ -335,7 +335,7 @@ class ChangeTests(unittest.TestCase):
         with Store(self.root, create=True) as db:
             db.set_decision(self.key, 'exclude', 'Review complete', 'snapshot', kind='attachments', url=URL)
             db.save()
-        svc.fetch(self.root, FetchRequest(assets=(self.key,)), None)
+        svc.fetch(self.root, FetchRequest(resources=(self.key,)), None)
         self.assertFalse((self.root / 'old.pdf').exists())
         self.assertTrue(svc.validate(self.root)['ok'])
 
@@ -447,12 +447,12 @@ class ChangeTests(unittest.TestCase):
             (['decide', '--decision', 'exclude', '--reason', 'Reviewed'], 'invalid-input'),
             (['rm', 'nosuch.pdf', '--reason', 'Reviewed'], 'invalid-input'),
             (['rm', '--reason', 'Reviewed'], 'invalid-input'),
-            (['decide', '--site', EXAMPLE_SITE.origin, '--asset', self.key, '--decision', 'exclude', '--reason', 'r'],
+            (['decide', '--site', EXAMPLE_SITE.origin, '--resource', self.key, '--decision', 'exclude', '--reason', 'r'],
              'invalid-input'),
             (['pull', '--pages-only', '--kind', 'attachments', '_1_1'], 'invalid-input'),
             (['pull', '--files-only', '_1_1'], 'invalid-input'),
             (['pull', '_1_1', '--url', URL], 'invalid-input'),
-            (['pull', '_1_1', '--url', URL, '--out', 'x.pdf', '--asset', self.key], 'invalid-input'),
+            (['pull', '_1_1', '--url', URL, '--out', 'x.pdf', '--resource', self.key], 'invalid-input'),
         )
         for argv, code_name in invalid:
             with self.subTest(argv=argv):
@@ -493,13 +493,13 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(result['gaps'], [])
         self.assertEqual(result['excluded'], [])
         self.capture(replace(self.page, attachments=self.page.attachments + [Attachment('other.pdf', URL + '-other')]))
-        other = asset_id('attachments', URL + '-other')
+        other = resource_id('attachments', URL + '-other')
         unavailable = decide_resources(self.root, [other], 'unavailable', 'Link is broken')
         self.assertFalse(unavailable['coverage']['complete'])
-        self.assertEqual([row['asset_id'] for row in unavailable['gaps']], [other])
+        self.assertEqual([row['resource_id'] for row in unavailable['gaps']], [other])
         excluded = decide_resources(self.root, [other], 'exclude', 'Outside requested scope')
         self.assertEqual(excluded['gaps'], [])
-        self.assertEqual([row['asset_id'] for row in excluded['excluded']], [other])
+        self.assertEqual([row['resource_id'] for row in excluded['excluded']], [other])
 
     def test_legacy_ignore_and_defer_migrate_without_a_timer(self):
         self.register()
@@ -537,7 +537,7 @@ class ChangeTests(unittest.TestCase):
 
     def test_cli_decide_preview_has_no_state_changes(self):
         before = self.state_bytes()
-        code, payload = self.invoke(['decide', '--asset', self.key, '--decision', 'exclude',
+        code, payload = self.invoke(['decide', '--resource', self.key, '--decision', 'exclude',
                                     '--reason', 'Reviewed', '--dry-run'])
         self.assertEqual(code, 0)
         self.assertEqual(payload['command'], 'decide')
@@ -566,7 +566,7 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(code, 0, payload)
         self.assertFalse((self.root / 'old.pdf').exists())
         self.assertFalse((self.root / 'new.pdf').exists())
-        self.assertEqual([row['asset_id'] for row in payload['data']['excluded_resources']], [self.key])
+        self.assertEqual([row['resource_id'] for row in payload['data']['excluded_resources']], [self.key])
 
     def test_rm_hashes_once_per_file(self):
         from blackboard import course_changes, resource_store

@@ -171,7 +171,7 @@ class DownloadValidationTests(unittest.TestCase):
                 # Inside an acquisition the same call records the verified evidence
                 # on the attempt instead of smuggling it through the result dict.
                 with resource_store.Store(course_root, create=True) as db:
-                    key = db.asset("external-docs", url)
+                    key = db.resource("external-docs", url)
                     with db.acquisition(key, "snapshot") as acq:
                         staged = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket="12_Week_02")
                         with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):

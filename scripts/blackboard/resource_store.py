@@ -123,7 +123,7 @@ def dumps(value: Any) -> str:
     return json.dumps(clean(value), ensure_ascii=False, sort_keys=True)
 
 
-def asset_id(kind: str, url: str) -> str:
+def resource_id(kind: str, url: str) -> str:
     return kind + ':' + hashlib.sha256(stable_url(url).encode()).hexdigest()[:24]
 
 
@@ -401,7 +401,7 @@ class Store:
         return list(self._data['runs'])
 
     def registered_resources(self) -> dict[str, dict[str, Any]]:
-        return {key: {'asset_id': key, 'kind': resource['kind'], 'url': resource['url'],
+        return {key: {'resource_id': key, 'kind': resource['kind'], 'url': resource['url'],
                       'metadata': resource.get('revision', {})}
                 for key, resource in self._data['resources'].items()}
 
@@ -444,7 +444,7 @@ class Store:
 
     def _check_resource(self, key: str, resource: dict[str, Any], verified_dirs: set[str]) -> None:
         require = self._require
-        require(key == asset_id(resource['kind'], resource['url']))
+        require(key == resource_id(resource['kind'], resource['url']))
         require(resource['url'] == stable_url(resource['url']))
         require(isinstance(resource['files'], list))
         paths = set()
@@ -674,8 +674,8 @@ class Store:
     def __exit__(self, *args: Any) -> None:
         self.close()
 
-    def asset(self, kind: str, url: str, metadata: dict[str, Any] | None = None, *, save: bool = True) -> str:
-        key = asset_id(kind, url)
+    def resource(self, kind: str, url: str, metadata: dict[str, Any] | None = None, *, save: bool = True) -> str:
+        key = resource_id(kind, url)
         existed = key in self._data['resources']
         resource = self._data['resources'].setdefault(key, {'kind': kind, 'url': stable_url(url), 'files': []})
         revision = {k: clean(v) for k, v in (metadata or {}).items() if k in ('cdn_path', 'checked_snapshot')}
@@ -838,7 +838,7 @@ class Store:
         if not outcome or (snapshot is not None and outcome['snapshot'] != snapshot):
             return None
         if all(safe_archive_path(self.root, p, root_resolved=True, verified_dirs=_verified_dirs).is_file() for p in outcome['paths']):
-            return {'asset_id': key, 'status': 'skipped', 'files': outcome['paths'], 'previous_status': outcome['status']}
+            return {'resource_id': key, 'status': 'skipped', 'files': outcome['paths'], 'previous_status': outcome['status']}
         return None
 
     def _matches_existing_target(
@@ -963,7 +963,7 @@ class Store:
             status = result.get('status', 'failed')
             if status not in ('downloaded', 'skipped', 'no-captions'):
                 self.finish(attempt, 'failed', result)
-                record.outcome = {'asset_id': key, 'status': 'failed', 'result': clean(result)}
+                record.outcome = {'resource_id': key, 'status': 'failed', 'result': clean(result)}
             else:
                 sources = self._collect_stage_sources(stage, verified_evidence=verified_evidence)
                 if not sources and status != 'no-captions':
@@ -973,7 +973,7 @@ class Store:
                              status='no-captions' if status == 'no-captions' else 'complete',
                              result=report, verified_evidence=verified_evidence)
                 published = self.publish(attempt)
-                record.outcome = {'asset_id': key, 'status': status, 'files': [p['path'] for p in published]}
+                record.outcome = {'resource_id': key, 'status': status, 'files': [p['path'] for p in published]}
         except ACQUISITION_ERRORS as err:
             if err is self._last_batch_flush_exc:
                 self._last_batch_flush_exc = None
@@ -982,7 +982,7 @@ class Store:
                 _, row = self.attempt(attempt)
                 if row['status'] != 'prepared':
                     self.finish(attempt, 'failed', {'error': str(err)})
-            record.outcome = {'asset_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(err)),
+            record.outcome = {'resource_id': key, 'status': 'failed', 'error': redact_urls_for_error(str(err)),
                               'needs_action': needs_action(err)}
         except BaseException:
             if self._batch_depth == 0 and attempt in self._attempt_index:
@@ -1144,7 +1144,7 @@ class Store:
         for key, resource in self._data['resources'].items():
             for slot in ('pending', 'success', 'failure'):
                 if slot in resource:
-                    rows.append({'asset_id': key, **{k:v for k,v in resource[slot].items()
+                    rows.append({'resource_id': key, **{k:v for k,v in resource[slot].items()
                                                      if k in ('id', 'snapshot', 'status', 'started_at', 'finished_at', 'error')}})
         return sorted(rows, key=lambda r: r['started_at'], reverse=True)
 
@@ -1175,7 +1175,7 @@ class Store:
             resource = resources[identity]
             path = safe_archive_path(self.root, evidence['path'], root_resolved=True, verified_dirs=verified_dirs)
             present = path.is_file()
-            out.append({**evidence, 'asset_id': identity, 'kind': resource['kind'], 'url': resource['url'],
+            out.append({**evidence, 'resource_id': identity, 'kind': resource['kind'], 'url': resource['url'],
                         'metadata': resource.get('revision', {}), 'present': present,
                         'status': 'available' if present else 'missing', 'absolute_path': str(path)})
         return out, len(entries)

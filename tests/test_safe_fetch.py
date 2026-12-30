@@ -337,7 +337,7 @@ class EncodedDownloadTests(unittest.TestCase):
                         ("/truncated-chunked", "truncated.pdf"),
                     ):
                         url = f"{origin}{path}"
-                        key = db.asset("attachments", url, {"destination": filename})
+                        key = db.resource("attachments", url, {"destination": filename})
                         with db.acquisition(key, "snap-1") as acq:
                             fetcher.download(
                                 url,
@@ -1215,7 +1215,7 @@ class PostFormJsonTests(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp:
                 with Store(Path(tmp), create=True) as db:
-                    key = db.asset("panopto", delivery_url)
+                    key = db.resource("panopto", delivery_url)
                     with db.acquisition(key, "snapshot") as acq:
                         fetcher.post_form_json(delivery_url, "deliveryId=test", url_policy=allow_origin)
                     self.assertIsNotNone(acq.outcome)

@@ -51,7 +51,7 @@ If `--snapshot` is stale (exit `3`), rerun `status --diff` and review again.
 uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" pull \
   https://learn.example.edu/ultra/courses/_123_1/outline --root DIR
 uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" decide --root DIR \
-  --asset attachments:0123456789abcdef01234567 --decision exclude \
+  --resource attachments:0123456789abcdef01234567 --decision exclude \
   --reason "v2 covers v1; v1 has no unique annotations" --dry-run
 uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" rm --root DIR Week01/old.pdf \
   --reason "Superseded by v2" --dry-run

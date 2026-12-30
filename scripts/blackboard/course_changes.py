@@ -133,7 +133,7 @@ def _registered_files(db: Store) -> dict[str, list[dict[str, Any]]]:
 
 def decide_resources(
     root: Path,
-    asset_ids: list[str],
+    resource_ids: list[str],
     decision: str,
     reason: str,
     *,
@@ -141,9 +141,9 @@ def decide_resources(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Record one explicit decision for each named resource, or preview it."""
-    if not asset_ids:
-        raise UsageError('At least one --asset is required')
-    duplicates = sorted({key for key in asset_ids if asset_ids.count(key) > 1})
+    if not resource_ids:
+        raise UsageError('At least one --resource is required')
+    duplicates = sorted({key for key in resource_ids if resource_ids.count(key) > 1})
     if duplicates:
         raise UsageError('Resource must be known and occur once: ' + ', '.join(duplicates))
     if decision not in ('fetch', 'unavailable', 'exclude'):
@@ -163,14 +163,14 @@ def decide_resources(
             raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original rm command to finish it')
         planned = providers.plan_catalog(root, state, tree, pages, site)
         catalog = resource_catalog(db, planned)
-        unknown = [key for key in asset_ids if key not in catalog]
+        unknown = [key for key in resource_ids if key not in catalog]
         if unknown:
             raise UsageError('Resource must be known and occur once: ' + ', '.join(unknown))
-        decisions_out = [{'asset_id': key, 'decision': decision, 'reason': reason_clean} for key in asset_ids]
+        decisions_out = [{'resource_id': key, 'decision': decision, 'reason': reason_clean} for key in resource_ids]
         if not dry_run:
             for row in decisions_out:
-                source = catalog[row['asset_id']]
-                db.set_decision(row['asset_id'], row['decision'], row['reason'], current_snapshot,
+                source = catalog[row['resource_id']]
+                db.set_decision(row['resource_id'], row['decision'], row['reason'], current_snapshot,
                                 kind=source['kind'], url=source['url'])
             db.run('decide', {'snapshot': current_snapshot, 'decisions': decisions_out})
         inventory = compute_coverage(root, tree, pages, planned, db=db)
@@ -228,7 +228,7 @@ def remove_files(
             raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original rm command to finish it')
         saved = _saved_removals(db, current_snapshot)
         planned = providers.plan_catalog(root, state, tree, pages, site)
-        planned_ids = {row['asset_id'] for row in planned}
+        planned_ids = {row['resource_id'] for row in planned}
         catalog = resource_catalog(db, planned)
         registered = _registered_files(db)
         verified_hashes: dict[Path, tuple[FileStatKey, str]] = {}
@@ -271,7 +271,7 @@ def remove_files(
         superseded: set[str] = set()
         for rel in sorted(remove_set):
             for row in registered.get(rel, []):
-                key = row['asset_id']
+                key = row['resource_id']
                 if key not in planned_ids or (db.decision_info(key) or {'decision': 'fetch'})['decision'] != 'fetch':
                     continue
                 # Another kept file of the same resource keeps it covered; only the last file supersedes it.
@@ -282,7 +282,7 @@ def remove_files(
             if not exclude_superseded:
                 raise UsageError('File belongs to an active planned resource; pass --exclude-superseded '
                                  'or run decide --decision exclude first: ' + ', '.join(sorted(superseded)))
-            excluded_rows = [{'asset_id': key, 'decision': 'exclude', 'reason': reason_clean}
+            excluded_rows = [{'resource_id': key, 'decision': 'exclude', 'reason': reason_clean}
                              for key in sorted(superseded)]
         entries: list[dict[str, Any]] = [{'old': ref, 'action': 'remove_old', 'reason': reason_clean, 'force': flag}
                                          for ref, flag in zip(old_refs, forced, strict=True)]
@@ -294,8 +294,8 @@ def remove_files(
             result.update(coverage=inventory, gaps=inventory['gaps'], excluded=inventory['excluded'])
             return result
         for row in excluded_rows:
-            source = catalog[row['asset_id']]
-            db.set_decision(row['asset_id'], 'exclude', row['reason'], current_snapshot,
+            source = catalog[row['resource_id']]
+            db.set_decision(row['resource_id'], 'exclude', row['reason'], current_snapshot,
                             kind=source['kind'], url=source['url'])
         remaining = [entry for entry in entries if entry['old']['path'] in registered]
         result['completed'] = [entry for entry in entries if entry not in remaining]
