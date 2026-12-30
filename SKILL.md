@@ -6,31 +6,44 @@ license: GPL-3.0
 
 # Blackboard
 
-Run `uv run "<SKILL_ROOT>/scripts/blackboard_cli.py"`; `--help` lists the seven verbs and exit codes. `pull` is done when `data.outcome` is `complete`; a snapshot alone is not file acquisition. `errors[].solution` names the verb and flags to rerun.
+Run the CLI with `uv run "<SKILL_ROOT>/scripts/blackboard_cli.py"`.
+For all flags and exit codes, run `--help` or `<verb> --help`.
+When a command returns `errors[].solution`, run that command to recover.
 
 | Goal | Verb |
 |---|---|
-| Acquire pages, then files | `pull` (`--pages-only`, `--files-only`) |
-| Inspect coverage, changes, files, integrity | `status`, `status --diff`, `files`, `validate` |
-| Read a raw site JSON path | `get` |
-| Decide a resource or remove reviewed files | `decide`, `rm` |
+| Acquire pages and files | `pull` (`--pages-only`, `--files-only`) |
+| Inspect snapshot, diff, files, or integrity | `status`, `status --diff`, `files`, `validate` |
+| Read a site-relative JSON API path | `get` |
+| Record a resource decision or remove files | `decide`, `rm` |
 
-## Authentication and site configuration
+## Authentication
 
-- Protected requests use a signed-in `ego-browser` session; `--browser-session` names it.
-- On `blackboard.browser_session_required`, repair login in that profile and run `errors[].solution`.
-- `--site-config PATH` holds optional services or trusted hosts; `--youtube-cookies-browser BROWSER` gates captions.
+Protected requests use a signed-in `ego-browser` session.
+To name a `pull` task space, pass `--browser-session`.
+When a command returns `blackboard.browser_session_required`, repair login in that browser profile and run `errors[].solution`.
+For optional services or trusted hosts, pass `--site-config PATH`.
+Public YouTube and TED captions run without browser cookies.
+If public caption fetch fails, pass `--youtube-cookies-browser BROWSER`.
 
-## Coverage and captions
+## Completion and coverage
 
-- Never report complete while `data.gaps` is non-empty. `unavailable` stays in `gaps`, `exclude` moves to `excluded`, and neither counts as acquired.
-- `validate` exits `1` for coverage gaps and `3` for integrity errors; YouTube `no-captions` is settled, not in `gaps`. Paginate `files` until `data.next_offset` is `null`.
+Report a course archive complete only when `data.coverage.complete` is `true` and `data.gaps` is empty.
+A published snapshot alone is metadata, not file acquisition.
+An `unavailable` decision keeps the resource in `gaps`.
+An `exclude` decision moves the resource to `excluded`.
+YouTube `no-captions` is settled and stays out of `gaps`.
+`validate` exits `1` for coverage gaps and `3` for integrity errors.
+When reading `files`, paginate until `data.next_offset` is `null`.
 
-## Reviewed archive changes
+## Reviewed changes
 
-- Run `status --diff --root DIR` and compare actual content first; never delete archive files outside `rm`.
-- `rm` refuses a file whose local content or dataless size differs from its registered digest; pass `--force` only after reviewing that edit, and `--exclude-superseded` when the files are the last of an active resource.
-- Preview writes with `--dry-run`; a stale `--snapshot` exits `3` and asks for `status --diff` again.
+Before changing the archive, run `status --diff --root DIR` and inspect the actual files.
+Preview every write with `--dry-run`.
+Remove archived files only through `rm`.
+If `rm` reports local edits, review those edits before passing `--force`.
+If removed files are the last files of an active resource, pass `--exclude-superseded`.
+If `--snapshot` is stale (exit `3`), rerun `status --diff` and review again.
 
 ## Examples
 

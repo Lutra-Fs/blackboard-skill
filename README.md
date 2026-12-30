@@ -1,24 +1,22 @@
 # Blackboard
 
 Archive Blackboard Learn course pages and linked files.
-Keep each file connected to its source page.
-Report missing resources and preserve earlier file versions.
+Keep each file linked to its source page, report missing resources, and preserve earlier file versions.
 
-This repository contains an agent skill and a Python CLI.
+This repository ships an agent skill and a Python CLI.
 The caller supplies a signed-in browser for protected requests.
 
 ## Install the skill
 
-Install Node.js and npm before you use the skills CLI.
-Use this command in your project directory:
+Install Node.js and npm first, then add the skill in your project directory:
 
 ```bash
 npx skills@latest add Lutra-Fs/blackboard-skill --skill blackboard
 ```
 
-Select your agent when the installer asks.
-The [skills CLI](https://github.com/vercel-labs/skills) installs the skill in the current project by default.
-For Codex in all projects, use this command:
+Select your agent when prompted.
+The [skills CLI](https://github.com/vercel-labs/skills) installs into the current project by default.
+To install globally for Codex, pass `--agent codex --global`:
 
 ```bash
 npx skills@latest add Lutra-Fs/blackboard-skill --skill blackboard --agent codex --global
@@ -31,30 +29,23 @@ Use $blackboard to pull https://learn.example.edu/ultra/courses/_123_1/outline
 into ~/course-archive using my signed-in browser.
 ```
 
-To update the skill, run `npx skills@latest update blackboard`.
-The installer includes scripts and the skill instructions.
-Install a browser tool separately.
+To update the skill later, run `npx skills@latest update blackboard`.
+Install the browser tool separately.
 
 ## Prepare the runtime
 
-| Requirement | Use |
+| Requirement | Purpose |
 |---|---|
-| `uv` | Run `uv run scripts/blackboard_cli.py`. It resolves Python 3.11+ and the declared dependencies (`httpx`, `yt-dlp`, `filelock`) into a cached environment on first use. |
-| `ego-browser` | Send protected requests through a signed-in browser. |
+| `uv` | Resolves Python 3.11+ and the CLI's PEP 723 dependencies (`httpx`, `yt-dlp`, `filelock`) on first `uv run`. |
+| `ego-browser` | Sends protected requests through a signed-in browser session. |
 
-Without `uv`, use Python 3.11 or later on macOS or Linux and install `requirements-dev.txt` into a virtualenv.
-The CLI declares its runtime dependencies in `scripts/blackboard_cli.py` (PEP 723); `requirements-dev.txt` mirrors them for pip.
-`uv run` resolves Python 3.11+ and the declared runtime dependencies automatically.
-A bare `python3` without those packages stops with a hint that points back to `uv run`.
-YouTube and TED captions run `yt-dlp` from that environment, falling back to a `yt-dlp` binary on `PATH`.
-Each site needs its own configuration and verification.
-See [recorded evidence](SOURCES.md) for the limits of previous live checks.
+Without `uv`, install `requirements-dev.txt` into a Python 3.11+ virtualenv on macOS or Linux.
+YouTube and TED captions use `yt-dlp` from the CLI environment, falling back to `yt-dlp` on `PATH`.
+To review the limits of previous live checks, read [SOURCES.md](SOURCES.md).
 
-## Use the CLI
+## Quick start
 
-Use these commands from a repository checkout.
-Replace the example URL with your course URL.
-Make the archive outside the repository:
+Run commands from a checkout and place the archive outside the repository:
 
 ```bash
 mkdir -p ../course-archive
@@ -63,11 +54,8 @@ uv run scripts/blackboard_cli.py pull \
   --root ../course-archive
 ```
 
-`pull` captures the pages, publishes the snapshot, and then fetches the linked files.
-Pass `--pages-only` to stop after the snapshot, or `--files-only` to fetch from the published snapshot without a course argument.
-Without a course argument, `pull` reuses the course recorded in the archive.
-
-Examine the archive without a browser:
+If you pass a bare course ID on the first `pull`, also pass `--site https://learn.example.edu`.
+Inspect the archive offline:
 
 ```bash
 uv run scripts/blackboard_cli.py status --root ../course-archive
@@ -75,19 +63,16 @@ uv run scripts/blackboard_cli.py files --root ../course-archive --format paths
 uv run scripts/blackboard_cli.py validate --root ../course-archive
 ```
 
-For a course ID, supply `--site https://learn.example.edu` on the first pull.
-Later commands use the site recorded in the archive.
-Review local edits with `status --diff`, record a resource decision with `decide`, and remove reviewed files with `rm`; preview each write with `--dry-run`.
-Use `uv run scripts/blackboard_cli.py --help` to see the seven verbs.
-Use each verb's `--help` to read its options.
+To see every verb, option, and exit code, run `uv run scripts/blackboard_cli.py --help` or `<verb> --help`.
 
-## Find the instructions
+## Documentation
 
-| Task | Document |
+| When you need to... | Read |
 |---|---|
-| Choose an operation and examine completion | [Agent workflow](SKILL.md) |
-| Interpret contract terms and the result envelope | [Acquisition contract](SPEC.md) |
-| Report a problem or hand over a contribution | [Contributing](CONTRIBUTING.md) |
+| Run the workflow as an agent | [SKILL.md](SKILL.md) |
+| Check domain terms and system invariants | [SPEC.md](SPEC.md) |
+| Report an issue, send a patch, or edit docs | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Check previous live-site evidence | [SOURCES.md](SOURCES.md) |
 
 ## Do the offline tests
 
@@ -98,17 +83,13 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/pyrefly check
 ```
 
-Tests use synthetic responses and temporary archives.
-The suite operates without course access, browser sessions, or credentials.
-CI and the `pre-commit` hook run `python .github/scripts/check_docs.py` to check documentation links and CLI examples.
-Development dependencies include the tools for TED contract tests.
-CI runs the suite on Linux (Python 3.11) alongside secret scanning.
+The test suite uses synthetic responses and temporary archives without browser or network access.
+CI runs tests, static checks, link/CLI doc checks, and secret scanning on Linux (Python 3.11).
 
 ## License
 
 Copyright (C) 2026 Lutra-Fs and blackboard-skill contributors.
 
-The project uses the GNU General Public License version 3 only (`GPL-3.0-only`).
-See [LICENSE](LICENSE) for the license text.
-The license covers this project's code and documentation.
+This project uses the GNU General Public License version 3 only (`GPL-3.0-only`).
+See [LICENSE](LICENSE) for the full text.
 Acquired course material keeps its own rights.

@@ -54,9 +54,7 @@ Use the [offline test instructions](README.md#do-the-offline-tests).
 Add a focused regression test when behavior changes.
 Document changes need no new tests.
 Keep tests independent of live browsers and network access.
-Update the contract or `SKILL.md` when behavior changes.
-The CLI has seven flat verbs: `pull`, `status`, `files`, `validate`, `decide`, `rm`, and `get`.
-Add a verb or flag to `SKILL.md`, `SPEC.md`, and `README.md` in the same change.
+Update the owning document when behavior changes (see [Document ownership](#document-ownership)).
 CI enforces Conventional Commits on PR titles in [.github/workflows/conventional-commits.yml](.github/workflows/conventional-commits.yml).
 The same validator, [.github/scripts/check_conventional_commit.py](.github/scripts/check_conventional_commit.py), checks local commit messages through the `commit-msg` hook.
 
@@ -71,9 +69,18 @@ Put one instruction in each sentence.
 Put a condition before its action.
 Keep each paragraph on one topic.
 
-Keep contract definitions in `SPEC.md` and operational rules and terms in `SKILL.md`.
-Put command-specific detail in the command's `--help` output.
-Give each document a link and the condition that makes it useful.
+### Document ownership
+
+Keep each fact in one authoritative place instead of copying flag lists across Markdown files:
+
+| Owner | Scope |
+|---|---|
+| CLI `--help` / `<verb> --help` | Exact verbs, flags, defaults, and exit codes. |
+| [SPEC.md](SPEC.md) | System scope, domain terms, and contract invariants. |
+| [SKILL.md](SKILL.md) | Agent verb routing and operational rules. |
+| [README.md](README.md) | Installation, runtime setup, quick-start examples, and document pointers. |
+
+When linking to another document, state the condition that makes it useful.
 Run `python .github/scripts/check_docs.py` to validate local links and CLI examples.
 The checker lives in [.github/scripts/check_docs.py](.github/scripts/check_docs.py); CI runs it on every push and pull request.
 Install the hooks with `prek install` or `pre-commit install` to run all repository checks before each commit.

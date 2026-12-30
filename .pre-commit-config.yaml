@@ -21,6 +21,13 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-commit]
+      - id: test-repo-checks
+        name: Run repository guard tests
+        entry: python3 .github/scripts/test_repo_checks.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
       - id: pyrefly
         name: Static type check with pyrefly
         entry: .github/scripts/run_tool.sh pyrefly check
