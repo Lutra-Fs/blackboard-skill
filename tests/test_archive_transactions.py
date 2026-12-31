@@ -22,6 +22,7 @@ from blackboard import archive_io, archive_repository, course_service
 from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.archive_repository import ArchiveState, MetadataWriter
 from blackboard import external_documents as ext
+from blackboard import panopto_transcripts as pan
 from blackboard import resource_store as store
 from blackboard import youtube_transcripts as yt
 from blackboard.cli import main
@@ -1073,6 +1074,98 @@ def test_private_providers_defer_fsync_to_publish(tmp_path):
                 sync.assert_not_called()
         assert acq.outcome['status'] == 'downloaded'
         assert not store.is_private_stage(acq.stage)
+
+
+def _sample_panopto_payload() -> dict:
+    return {
+        'ok': True,
+        'delivery': {
+            'Delivery': {
+                'SessionName': 'Week 1 Lecture',
+                'Duration': 120.5,
+                'SessionStartTime': '2026-03-01T10:00:00Z',
+                'AvailableCaptions': [{'Language': 'en-AU'}],
+            }
+        },
+        'captions': [
+            {
+                'language': 'en-AU',
+                'content': [
+                    {'Caption': 'Welcome to class.', 'Time': 0.0, 'CaptionDuration': 2.5},
+                    {'Caption': 'Today we cover staging.', 'Time': 2.5, 'CaptionDuration': 3.0},
+                ],
+            }
+        ],
+    }
+
+
+def test_panopto_save_transcripts_defers_fsync_in_private_stage(tmp_path):
+    url = f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-stage'
+    payload = _sample_panopto_payload()
+
+    with store.Store(tmp_path, create=True) as db:
+        key = db.resource('panopto', url)
+        with db.acquisition(key, 'snapshot') as acq:
+            link = pan.PanoptoLink(url, course_root=acq.stage, link_title='Week 1 Lecture')
+            with patch('os.fsync') as sync:
+                acq.result = pan.save_transcripts(link, payload, site_config=EXAMPLE_SITE)
+                sync.assert_not_called()
+        assert acq.outcome is not None
+        assert acq.outcome['status'] == 'downloaded'
+        assert not store.is_private_stage(acq.stage)
+
+    published_dir = tmp_path / '_blackboard' / 'panopto' / 'Week 1 Lecture rec-stage'
+    assert sorted(p.name for p in published_dir.iterdir()) == [
+        'captions_en-AU.json',
+        'captions_en-AU.srt',
+        'delivery.json',
+        'source.json',
+        'transcript_en-AU.md',
+    ]
+
+
+def test_panopto_save_transcripts_uses_atomic_writes_outside_stage(tmp_path):
+    url = f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-direct'
+    payload = _sample_panopto_payload()
+    fixed_now = '2026-04-01T00:00:00+00:00'
+
+    direct_root = tmp_path / 'direct'
+    staged_root = tmp_path / 'staged'
+    direct_link = pan.PanoptoLink(url, course_root=direct_root, link_title='Week 1 Lecture')
+
+    with patch.object(pan, 'utc_now_iso', return_value=fixed_now), \
+         patch.object(archive_io, 'utc_now_iso', return_value=fixed_now), \
+         patch.object(pan, 'atomic_write_json', wraps=pan.atomic_write_json) as atomic_json, \
+         patch.object(pan, 'atomic_write_text', wraps=pan.atomic_write_text) as atomic_text:
+        direct_result = pan.save_transcripts(direct_link, payload, site_config=EXAMPLE_SITE)
+        assert atomic_json.call_count == 3
+        assert atomic_text.call_count == 2
+
+    with store.Store(staged_root, create=True) as db:
+        key = db.resource('panopto', url)
+        with patch.object(pan, 'utc_now_iso', return_value=fixed_now), \
+             patch.object(archive_io, 'utc_now_iso', return_value=fixed_now):
+            with db.acquisition(key, 'snapshot') as acq:
+                staged_link = pan.PanoptoLink(url, course_root=acq.stage, link_title='Week 1 Lecture')
+                acq.result = pan.save_transcripts(staged_link, payload, site_config=EXAMPLE_SITE)
+
+    assert direct_result['status'] == 'downloaded'
+    direct_dir = direct_root / '_blackboard' / 'panopto' / 'Week 1 Lecture rec-direct'
+    staged_dir = staged_root / '_blackboard' / 'panopto' / 'Week 1 Lecture rec-direct'
+    direct_files = sorted(p.name for p in direct_dir.iterdir())
+    staged_files = sorted(p.name for p in staged_dir.iterdir())
+    assert direct_files == staged_files
+    for name in direct_files:
+        direct_bytes = (direct_dir / name).read_bytes()
+        staged_bytes = (staged_dir / name).read_bytes()
+        if name == 'source.json':
+            direct_obj = json.loads(direct_bytes.decode('utf-8'))
+            staged_obj = json.loads(staged_bytes.decode('utf-8'))
+            direct_obj['course_root'] = '<ROOT>'
+            staged_obj['course_root'] = '<ROOT>'
+            assert direct_obj == staged_obj
+        else:
+            assert direct_bytes == staged_bytes
 
 
 def test_secret_key_cache_preserves_non_string_dict_keys():

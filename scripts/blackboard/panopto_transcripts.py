@@ -14,6 +14,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
+from .resource_store import is_private_stage, write_stage_json
 from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
@@ -547,6 +548,10 @@ def safe_delivery_summary(delivery: dict[str, Any], caption_languages: list[str]
     }
 
 
+def _write_stage_text(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8", newline="")
+
+
 def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: SiteConfig) -> dict[str, Any]:
     canonical_url = canonical_viewer_url(link.url, site_config=site_config)
     raw_delivery = data.get("delivery") if isinstance(data, dict) else None
@@ -571,9 +576,12 @@ def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: Si
     raw_captions = data.get("captions") if isinstance(data, dict) else None
     caption_sets = raw_captions if isinstance(raw_captions, list) else []
     out_dir.mkdir(parents=True, exist_ok=True)
+    staged = is_private_stage(link.course_root)
+    write_json = write_stage_json if staged else atomic_write_json
+    write_text = _write_stage_text if staged else atomic_write_text
     caption_languages = [str(item.get("language") or "") for item in caption_sets if isinstance(item, dict)]
-    atomic_write_json(out_dir / "delivery.json", safe_delivery_summary(delivery, caption_languages))
-    atomic_write_json(out_dir / "source.json", {
+    write_json(out_dir / "delivery.json", safe_delivery_summary(delivery, caption_languages))
+    write_json(out_dir / "source.json", {
         "source_url": canonical_url,
         "video_id": link.video_id,
         "is_tid": link.is_tid,
@@ -595,8 +603,8 @@ def save_transcripts(link: PanoptoLink, data: dict[str, Any], *, site_config: Si
         srt_path = out_dir / f"captions_{language}.srt"
         json_path = out_dir / f"captions_{language}.json"
         md_path = out_dir / f"transcript_{language}.md"
-        atomic_write_text(srt_path, captions_to_srt(captions))
-        atomic_write_json(json_path, captions)
-        atomic_write_text(md_path, captions_to_markdown(title, canonical_url, language, captions))
+        write_text(srt_path, captions_to_srt(captions))
+        write_json(json_path, captions)
+        write_text(md_path, captions_to_markdown(title, canonical_url, language, captions))
         written.extend([str(srt_path), str(json_path), str(md_path)])
     return {"url": canonical_url, "status": "downloaded" if written else "no-captions", "out_dir": str(out_dir), "files": written}
