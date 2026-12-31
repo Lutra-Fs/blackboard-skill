@@ -6,7 +6,7 @@ Issues and specs are tracked in GitHub Issues (`Lutra-Fs/blackboard-skill`) via 
 
 ### Triage labels
 
-Uses the five default triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+Uses the five default triage labels verbatim (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) with no remapping.
 
 ### Domain docs
 
