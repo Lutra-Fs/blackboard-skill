@@ -463,29 +463,54 @@ class RestCrawler:
         }
         breadcrumb_cache: dict[str, list[str]] = {}
 
-        def breadcrumbs_for(nid: str, seen: set[str] | None = None) -> tuple[list[str], int, str]:
-            seen = seen or set()
-            if nid in breadcrumb_cache:
-                cached = breadcrumb_cache[nid]
-                return cached, len(cached) - 1, ""
-            if nid in seen:
-                return [], 0, ""  # cycle guard
-            seen.add(nid)
+        def breadcrumbs_for(nid: str) -> tuple[list[str], int, str]:
             node = id_to_node.get(nid)
             if not node:
                 return [], 0, ""
             parent_id = node.get("parentId")
-            parent_title = ""
             if parent_id and parent_id in id_to_node:
-                parent_crumbs, _, pt = breadcrumbs_for(parent_id, seen)
-                crumbs = [*parent_crumbs, id_to_title.get(nid, nid)]
-                parent_title = id_to_title.get(parent_id, pt)
+                parent_title = id_to_title.get(parent_id, str(parent_id))
+            elif parent_id:
+                parent_title = str(parent_id)
             else:
-                crumbs = [id_to_title.get(nid, nid)]
-                if parent_id:
-                    parent_title = str(parent_id)
-            breadcrumb_cache[nid] = crumbs
-            return crumbs, len(crumbs) - 1, parent_title
+                parent_title = ""
+
+            if nid in breadcrumb_cache:
+                cached = breadcrumb_cache[nid]
+                return cached, len(cached) - 1, parent_title
+
+            chain: list[str] = []
+            seen: set[str] = set()
+            current: str | None = nid
+            base_crumbs: list[str] = []
+
+            while current is not None:
+                if current in breadcrumb_cache:
+                    base_crumbs = breadcrumb_cache[current]
+                    break
+                if current in seen:
+                    base_crumbs = []  # cycle guard
+                    break
+                curr_node = id_to_node.get(current)
+                if not curr_node:
+                    base_crumbs = []
+                    break
+                seen.add(current)
+                chain.append(current)
+                next_parent = curr_node.get("parentId")
+                if isinstance(next_parent, str) and next_parent in id_to_node:
+                    current = next_parent
+                else:
+                    base_crumbs = []
+                    break
+
+            crumbs = base_crumbs
+            for node_id in reversed(chain):
+                crumbs = [*crumbs, id_to_title.get(node_id, node_id)]
+                breadcrumb_cache[node_id] = crumbs
+
+            result = breadcrumb_cache[nid]
+            return result, len(result) - 1, parent_title
 
         for node in results:
             content_id = str(node.get("id") or "")

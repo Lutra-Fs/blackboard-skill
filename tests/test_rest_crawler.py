@@ -773,6 +773,82 @@ class RestCrawlerTests(unittest.TestCase):
         self.assertEqual(leaf.parent_title, "Middle")
         self.assertEqual(leaf.parent_id, "_2_1")
 
+    def test_breadcrumbs_deep_reverse_ordered_parent_chain_avoids_recursion_error(self) -> None:
+        # Deepest-first 1,200-node linear parentId chain exceeds Python's default
+        # recursion limit (~1000) and must resolve iteratively with accurate metadata.
+        depth_count = 1200
+        nodes = [
+            _make_node(
+                f"_{i}_1",
+                f"Node {i}",
+                handler="resource/x-bb-folder",
+                parent_id=f"_{i - 1}_1" if i > 1 else None,
+            )
+            for i in range(depth_count, 0, -1)
+        ]
+        crawler, _ = _scripted_crawler(_recursive_response("_1_1", nodes), course_id="_1_1")
+        pages = crawler.crawl()
+
+        content_pages = [p for p in pages if p.node_type != "route"]
+        self.assertEqual(len(content_pages), depth_count)
+        self.assertEqual(crawler.rest_status["errors"], [])
+
+        by_id = {p.content_id: p for p in content_pages}
+        root = by_id["_1_1"]
+        self.assertEqual(root.depth, 0)
+        self.assertEqual(root.breadcrumbs, ["Node 1"])
+        self.assertIsNone(root.parent_id)
+        self.assertIsNone(root.parent_title)
+
+        mid = by_id["_600_1"]
+        self.assertEqual(mid.depth, 599)
+        self.assertEqual(mid.parent_id, "_599_1")
+        self.assertEqual(mid.parent_title, "Node 599")
+        self.assertEqual(mid.breadcrumbs[0], "Node 1")
+        self.assertEqual(mid.breadcrumbs[-1], "Node 600")
+        self.assertEqual(len(mid.breadcrumbs), 600)
+
+        leaf = by_id[f"_{depth_count}_1"]
+        self.assertEqual(leaf.depth, depth_count - 1)
+        self.assertEqual(leaf.parent_id, f"_{depth_count - 1}_1")
+        self.assertEqual(leaf.parent_title, f"Node {depth_count - 1}")
+        self.assertEqual(leaf.breadcrumbs, [f"Node {i}" for i in range(1, depth_count + 1)])
+
+        gate = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
+        self.assertTrue(gate["complete"], gate)
+
+    def test_breadcrumbs_cycle_and_reverse_boundary_parent_semantics(self) -> None:
+        # Reverse-ordered child before boundary-parent root must still preserve
+        # parent_title == parent_id on the cache hit for the boundary root.
+        boundary_nodes = [
+            _make_node("_2_1", "Child", handler="resource/x-bb-document", parent_id="_1_1"),
+            _make_node("_1_1", "Root Under Container", handler="resource/x-bb-folder", parent_id="_container_1"),
+        ]
+        crawler, _ = _scripted_crawler(_recursive_response("_1_1", boundary_nodes), course_id="_1_1")
+        pages = crawler.crawl()
+        by_id = {p.content_id: p for p in pages}
+        self.assertEqual(by_id["_1_1"].breadcrumbs, ["Root Under Container"])
+        self.assertEqual(by_id["_1_1"].depth, 0)
+        self.assertEqual(by_id["_1_1"].parent_title, "_container_1")
+        self.assertEqual(by_id["_2_1"].breadcrumbs, ["Root Under Container", "Child"])
+        self.assertEqual(by_id["_2_1"].depth, 1)
+        self.assertEqual(by_id["_2_1"].parent_title, "Root Under Container")
+        gate = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
+        self.assertTrue(gate["complete"], gate)
+        self.assertEqual(gate["boundary_parent_ids"], ["_container_1"])
+
+        # Cyclic parentId graph must terminate cleanly and surface parent-cycle.
+        cycle_nodes = [
+            _make_node("_1_1", "Node A", handler="resource/x-bb-folder", parent_id="_2_1"),
+            _make_node("_2_1", "Node B", handler="resource/x-bb-folder", parent_id="_1_1"),
+        ]
+        cycle_crawler, _ = _scripted_crawler(_recursive_response("_1_1", cycle_nodes), course_id="_1_1")
+        cycle_pages = cycle_crawler.crawl()
+        self.assertEqual(cycle_crawler.rest_status["errors"], [])
+        cycle_gate = evaluate_crawl_completeness(cycle_pages, {"rest": cycle_crawler.rest_status})
+        self.assertFalse(cycle_gate["complete"])
+        self.assertIn("parent-cycle", cycle_gate["reasons"])
+
     def test_bucket_derived_from_breadcrumbs(self) -> None:
         # REST-derived pages flow through the same bucket logic as DOM pages.
         responses = _recursive_response("_1_1", [
