@@ -311,8 +311,15 @@ class MetadataWriter:
             raise ArchiveIntegrityError(
                 f"Metadata generation already exists and will not be overwritten: {self.generation_id}"
             )
-        staging_root.mkdir(parents=True, exist_ok=False)
+        seen_ids: set[str] = set()
+        for page in pages:
+            content_id = safe_path_component(page.content_id, label="Blackboard content id")
+            if content_id in seen_ids:
+                raise ArchiveIntegrityError(f"Duplicate Blackboard content id: {content_id!r}")
+            seen_ids.add(content_id)
 
+        staging_root.mkdir(parents=True, exist_ok=False)
+        published_stage = False
         try:
             for page in pages:
                 text = normalize_block(page.body_text)
@@ -376,8 +383,10 @@ class MetadataWriter:
             atomic_write_json(staging_root / "course-tree.json", tree_payload)
             self.state.blackboard_root.mkdir(parents=True, exist_ok=True)
             os.replace(staging_root, published_root)
+            published_stage = True
         except BaseException:
-            shutil.rmtree(staging_root, ignore_errors=True)
+            if not published_stage:
+                shutil.rmtree(staging_root, ignore_errors=True)
             raise
         fsync_directory(published_root.parent)
         self.last_generation_id = self.generation_id

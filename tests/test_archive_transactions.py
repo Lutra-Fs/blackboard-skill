@@ -506,6 +506,170 @@ class MetadataGenerationTests(unittest.TestCase):
                     with self.assertRaises(ArchiveIntegrityError):
                         course_service.validate(root, site_config=EXAMPLE_SITE)
 
+    def test_write_page_artifacts_rejects_duplicate_and_unsafe_ids_without_staging(self) -> None:
+        cases = [
+            ("duplicate", [self.page("_100_1", "First"), self.page("_100_1", "Second")]),
+            ("unsafe", [self.page("../bad", "Unsafe")]),
+        ]
+        for name, pages in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    state = ArchiveState(root)
+                    writer = MetadataWriter(state, "_1_1", run_id=f"run-{name}", site_config=EXAMPLE_SITE)
+                    with self.assertRaises(ArchiveIntegrityError):
+                        writer.write_page_artifacts(
+                            pages,
+                            {"status": "complete", "safe_to_replace": True},
+                        )
+                    generations = root / "_blackboard" / "generations"
+                    self.assertFalse(generations.exists())
+
+    def test_write_page_artifacts_cleans_up_staging_on_mid_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = ArchiveState(root)
+            writer = MetadataWriter(state, "_1_1", run_id="run-fail-stage", site_config=EXAMPLE_SITE)
+
+            def fail_stage_tree(path: Path, data: object) -> None:
+                raise OSError("injected staging failure")
+
+            with mock.patch.object(archive_repository, "atomic_write_json", side_effect=fail_stage_tree):
+                with self.assertRaisesRegex(OSError, "injected staging failure"):
+                    writer.write_page_artifacts(
+                        [self.page("_100_1", "Week 1")],
+                        {"status": "complete", "safe_to_replace": True},
+                    )
+
+            generations = root / "_blackboard" / "generations"
+            self.assertEqual(list(generations.glob(".*.staging")), [])
+            self.assertFalse((generations / "run-fail-stage").exists())
+
+    def test_capture_duplicate_and_unsafe_rest_ids_block_cleanly_without_staging_orphans(self) -> None:
+        import http.server
+        from blackboard.cookie_store import CookieStore
+        from blackboard.safe_fetch import HttpFetcher
+        from blackboard.site_config import SiteConfig
+        from http_fixture import local_http_server
+
+        active_routes: dict[str, dict[str, object]] = {}
+
+        class _RestHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                payload = active_routes.get(self.path, {"results": []})
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        with local_http_server(_RestHandler) as server, tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            site = SiteConfig(origin=server.origin)
+            fake_browser = mock.MagicMock()
+            fake_browser.cookies.return_value = [
+                {
+                    "name": "BbRouter",
+                    "value": "test-router-token",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                    "httpOnly": True,
+                    "secure": False,
+                },
+            ]
+            cookie_store = CookieStore(fake_browser, domains=site.cookie_origins())
+            fetcher = HttpFetcher(cookie_store=cookie_store, auth_origin=site.origin, site_config=site)
+            fake_session = SimpleNamespace(transport=lambda: (fake_browser, fetcher))
+
+            # Seed an existing valid snapshot so we can verify blocked runs preserve it.
+            active_routes.clear()
+            active_routes["/learn/api/public/v1/courses/_1_1/contents?recursive=true"] = {
+                "results": [{"id": "_10_1", "title": "Initial Item", "body": "<p>Initial</p>"}],
+            }
+            initial = course_service.capture(root, "_1_1", fake_session, site_config=site)  # type: ignore[arg-type]
+            self.assertEqual(initial["outcome"], "complete")
+            self.assertTrue(initial["published"])
+            initial_tree_text = (root / "_blackboard/course-tree.json").read_text(encoding="utf-8")
+
+            scenarios = [
+                (
+                    "duplicate_content_ids",
+                    {
+                        "/learn/api/public/v1/courses/_1_1/contents?recursive=true": {
+                            "results": [
+                                {"id": "_100_1", "title": "First Item", "body": "<p>First</p>"},
+                                {"id": "_100_1", "title": "Duplicate Item", "body": "<p>Second</p>"},
+                            ]
+                        },
+                    },
+                    "duplicate-node-id",
+                ),
+                (
+                    "cross_endpoint_collision",
+                    {
+                        "/learn/api/public/v1/courses/_1_1/announcements": {
+                            "results": [{"id": "_100_1", "title": "Announcement", "body": "<p>Ann</p>"}]
+                        },
+                        "/learn/api/public/v1/courses/_1_1/contents?recursive=true": {
+                            "results": [{"id": "_100_1", "title": "Content", "body": "<p>Content</p>"}]
+                        },
+                    },
+                    "duplicate-node-id",
+                ),
+                (
+                    "unsafe_announcement_id",
+                    {
+                        "/learn/api/public/v1/courses/_1_1/announcements": {
+                            "results": [{"id": "../bad", "title": "Unsafe Announcement", "body": "<p>Hello</p>"}]
+                        },
+                        "/learn/api/public/v1/courses/_1_1/contents?recursive=true": {
+                            "results": [{"id": "_200_1", "title": "Valid Item", "body": "<p>Valid</p>"}]
+                        },
+                    },
+                    "rest-errors",
+                ),
+            ]
+            for name, routes, expected_reason in scenarios:
+                with self.subTest(scenario=name):
+                    active_routes.clear()
+                    active_routes.update(routes)
+                    result = course_service.capture(root, "_1_1", fake_session, site_config=site)  # type: ignore[arg-type]
+                    self.assertEqual(result["outcome"], "blocked")
+                    self.assertFalse(result["published"])
+                    self.assertIn(expected_reason, result["crawl"]["reasons"])
+                    self.assertEqual(
+                        (root / "_blackboard/course-tree.json").read_text(encoding="utf-8"),
+                        initial_tree_text,
+                    )
+                    self.assertEqual(
+                        list((root / "_blackboard" / "generations").glob(".*.staging")),
+                        [],
+                    )
+
+            # Direct blocked capture with an unsafe page ID also skips staging cleanly.
+            direct = course_service.capture(
+                root,
+                "_1_1",
+                session=None,
+                site_config=site,
+                pages=[self.page("../bad", "Unsafe Direct")],
+                source_status={"rest": {"errors": [{"phase": "test", "error": "invalid id"}]}},
+            )
+            self.assertEqual(direct["outcome"], "blocked")
+            self.assertFalse(direct["published"])
+            self.assertEqual(
+                (root / "_blackboard/course-tree.json").read_text(encoding="utf-8"),
+                initial_tree_text,
+            )
+            self.assertEqual(
+                list((root / "_blackboard" / "generations").glob(".*.staging")),
+                [],
+            )
+
     def test_markdown_heading_and_marker_delimiters_round_trip_and_validate(self) -> None:
         from blackboard.content_rules import normalize_block
 
@@ -936,7 +1100,7 @@ def test_write_page_artifacts_cleans_up_staging_dir_on_error(tmp_path):
     writer = MetadataWriter(state, "_1_1", run_id="gen-overlong", site_config=EXAMPLE_SITE)
     with pytest.raises(ArchiveIntegrityError):
         writer.write_page_artifacts([bad_page], {"safe_to_replace": True})
-    assert not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
+    assert not gen_dir.exists() or not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
 
     ok_page = Page(
         content_id="_1_1",

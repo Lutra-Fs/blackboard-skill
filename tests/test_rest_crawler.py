@@ -1217,7 +1217,98 @@ class RestCrawlerTests(unittest.TestCase):
         discussion_msgs = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual(len(discussion_msgs), 1)
         self.assertEqual(discussion_msgs[0].content_id, "discussion-forum-_f1_1-_m1_1")
+        self.assertNotIn("../evil", {p.content_id for p in pages})
         self.assertTrue(crawler.rest_status["errors"])
+
+    def test_malformed_ids_rejected_across_announcements_calendar_contents_and_lti(self) -> None:
+        course_id = "_1_1"
+        launch_link = "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1"
+        responses = {
+            f"/learn/api/public/v1/courses/{course_id}/announcements": {
+                "results": [
+                    {"id": "../bad", "title": "Unsafe Announcement", "body": "<p>Bad</p>"},
+                    {"id": "_a1_1", "title": "Good Announcement", "body": "<p>Good</p>"},
+                ],
+            },
+            f"/learn/api/public/v1/calendars/items?courseId={course_id}": {
+                "results": [
+                    {"id": "../../bad_cal", "title": "Unsafe Calendar"},
+                    {"id": "_c1_1", "title": "Good Calendar"},
+                ],
+            },
+            f"/learn/api/public/v1/lti/placements?courseId={course_id}&type=Application": {
+                "results": [
+                    {
+                        "id": "../bad_lti",
+                        "name": "Bad Placement ID",
+                        "handle": "valid_handle",
+                        "allowStudents": True,
+                        "availability": {"available": "Yes"},
+                        "launchLink": launch_link,
+                    },
+                    {
+                        "id": "",
+                        "name": "DotDot Handle",
+                        "handle": "bad..handle",
+                        "allowStudents": True,
+                        "availability": {"available": "Yes"},
+                        "launchLink": launch_link,
+                    },
+                    {
+                        "id": "bad\nid",
+                        "name": "Control Char Placement ID",
+                        "handle": "panopto",
+                        "allowStudents": True,
+                        "availability": {"available": "Yes"},
+                        "launchLink": launch_link,
+                    },
+                    {
+                        "id": "",
+                        "name": "Standard Handle Tool",
+                        "handle": "com.example.tool-1_2",
+                        "allowStudents": True,
+                        "availability": {"available": "Yes"},
+                        "launchLink": launch_link,
+                    },
+                    {
+                        "id": "_1173_1",
+                        "name": "Panopto",
+                        "handle": "panopto",
+                        "allowStudents": True,
+                        "availability": {"available": "Yes"},
+                        "launchLink": launch_link,
+                    },
+                ],
+            },
+            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {
+                "results": [
+                    _make_node("../evil_doc", "Unsafe Content", handler="resource/x-bb-document"),
+                    _make_node("_200_1", "Valid Content", handler="resource/x-bb-document"),
+                ],
+            },
+        }
+        crawler, _ = _scripted_crawler(responses, course_id=course_id)
+        pages = crawler.crawl()
+
+        ids = {p.content_id for p in pages}
+        self.assertIn("_a1_1", ids)
+        self.assertIn("_c1_1", ids)
+        self.assertIn("_200_1", ids)
+        self.assertIn("ultra-lti-com.example.tool-1_2", ids)
+        self.assertIn("ultra-lti-_1173_1", ids)
+        for bad_id in ("../bad", "../../bad_cal", "../evil_doc", "ultra-lti-../bad_lti", "ultra-lti-bad..handle"):
+            self.assertNotIn(bad_id, ids)
+        self.assertFalse(any("bad" in pid and pid.startswith("ultra-lti-") for pid in ids))
+
+        phases = [e.get("phase") for e in crawler.rest_status["errors"]]
+        self.assertIn("announcements", phases)
+        self.assertIn("calendar", phases)
+        self.assertIn("contents-recursive", phases)
+        self.assertEqual(phases.count("books_and_tools"), 3)
+
+        completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
+        self.assertFalse(completeness["safe_to_replace"])
+        self.assertIn("rest-errors", completeness["reasons"])
 
     def test_http_fetcher_blocks_alternate_port_and_cross_origin_redirects_and_preserves_login_redirect(self) -> None:
         alt_hits: list[tuple[str, str | None]] = []

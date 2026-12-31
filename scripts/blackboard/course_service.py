@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
+from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path, safe_path_component
 from .archive_inventory import (
     compute_coverage,
     dataless_size,
@@ -85,6 +85,19 @@ def ensure_writable(root: Path) -> None:
         )
 
 
+def _has_unstageable_page_ids(pages: list[Page]) -> bool:
+    seen: set[str] = set()
+    for page in pages:
+        try:
+            content_id = safe_path_component(page.content_id, label='Blackboard content id')
+        except ArchiveIntegrityError:
+            return True
+        if content_id in seen:
+            return True
+        seen.add(content_id)
+    return False
+
+
 def capture(root: Path, course: str, session: Session | None, *, dry_run: bool = False,
             site_config: SiteConfig | None = None, pages: list[Page] | None = None,
             source_status: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -116,12 +129,17 @@ def capture(root: Path, course: str, session: Session | None, *, dry_run: bool =
     with Store(root, create=True) as db:
         generation = uuid.uuid4().hex
         db.ensure_identity(site.origin, course_id)
-        writer = MetadataWriter(state, course_id, run_id=generation, site_config=site)
-        writer.write_page_artifacts(pages, gate, defer_publish=True)
-        # Verify a generation before selecting it, regardless of optional integrations.
-        state.verify_snapshot(writer.last_tree_payload, verify_page_files=False)
-        if gate['safe_to_replace']:
-            writer.publish_generation(generation)
+        skip_staging = (
+            not gate['safe_to_replace']
+            and ('duplicate-node-id' in gate['reasons'] or _has_unstageable_page_ids(pages))
+        )
+        if not skip_staging:
+            writer = MetadataWriter(state, course_id, run_id=generation, site_config=site)
+            writer.write_page_artifacts(pages, gate, defer_publish=True)
+            # Verify a generation before selecting it, regardless of optional integrations.
+            state.verify_snapshot(writer.last_tree_payload, verify_page_files=False)
+            if gate['safe_to_replace']:
+                writer.publish_generation(generation)
         result = {'snapshot': generation, 'published': gate['safe_to_replace'], 'crawl': gate,
                   'outcome': 'complete' if gate['safe_to_replace'] else 'blocked',
                   'next': 'pull --files-only' if gate['safe_to_replace']
