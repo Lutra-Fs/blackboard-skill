@@ -20,9 +20,12 @@ VIDEO_HOSTS = frozenset({
 })
 
 
+MAX_BLACKBOARD_ID_LENGTH = 128
+
+
 def require_blackboard_id(value: str, *, label: str = "Blackboard id") -> str:
     value = (value or "").strip()
-    if not re.fullmatch(r"_[A-Za-z0-9-]+_\d+", value):
+    if len(value) > MAX_BLACKBOARD_ID_LENGTH or not re.fullmatch(r"_[A-Za-z0-9-]+_\d+", value):
         raise ValueError(f"Invalid {label}: {value!r}")
     return value
 

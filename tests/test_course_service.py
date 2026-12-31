@@ -2812,4 +2812,78 @@ class AttachmentPlanTests(unittest.TestCase):
         self.assertEqual(plans[0].destination, Path("13_Week_03/file.pdf"))
 
 
+class DeepDiscussionCaptureTests(unittest.TestCase):
+    def test_capture_publishes_20_deep_discussion_reply_chain_without_orphaned_staging(self) -> None:
+        from blackboard.archive_repository import ArchiveState
+
+        course_id = "_100_1"
+        forum_id = "_200_1"
+        msg_ids = [f"_{1000000000 + i}_1" for i in range(1, 21)]
+        responses: dict[str, object] = {
+            f"/learn/api/public/v1/courses/{course_id}/announcements": {"results": []},
+            f"/learn/api/public/v1/calendars/items?courseId={course_id}": {"results": []},
+            f"/learn/api/public/v1/lti/placements?courseId={course_id}&type=Application": {"results": []},
+            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
+            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
+                "results": [
+                    {
+                        "id": "_fl1_1",
+                        "title": "Deep Thread Forum",
+                        "contentHandler": {"id": "resource/x-bb-forumlink"},
+                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/_conf1_1/forums/{forum_id}",
+                    }
+                ]
+            },
+            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages": {
+                "results": [
+                    {
+                        "id": msg_ids[0],
+                        "subject": "Root Message",
+                        "body": {"rawText": "<p>Root body</p>"},
+                        "userId": "_9001_1",
+                        "postDate": "2026-07-20T10:00:00.000Z",
+                        "messageStatus": {"numberOfChildren": 1},
+                    }
+                ]
+            },
+        }
+        for idx in range(len(msg_ids) - 1):
+            responses[
+                f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/{msg_ids[idx]}/replies"
+            ] = {
+                "results": [
+                    {
+                        "id": msg_ids[idx + 1],
+                        "subject": f"Reply {idx + 2}",
+                        "body": {"rawText": f"<p>Reply body {idx + 2}</p>"},
+                        "givenName": "Student",
+                        "familyName": f"User{idx + 2}",
+                        "postDate": "2026-07-20T11:00:00.000Z",
+                        "messageStatus": {"numberOfChildren": 1 if idx + 2 < len(msg_ids) else 0},
+                    }
+                ]
+            }
+
+        def fetch_json(url: str, *, url_policy=None):
+            for path, payload in responses.items():
+                if url == f"{EXAMPLE_SITE.origin}{path}":
+                    return payload
+            raise AssertionError(f"Unexpected REST call: {url}")
+
+        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(fetch_json=fetch_json)))
+        with tempfile.TemporaryDirectory() as tmp:
+            course_root = Path(tmp)
+            result = svc.capture(course_root, course_id, session, site_config=EXAMPLE_SITE)
+            self.assertTrue(result["published"])
+            gen_dir = course_root / "_blackboard" / "generations"
+            self.assertEqual([p for p in gen_dir.iterdir() if p.name.endswith(".staging")], [])
+            state = ArchiveState(course_root)
+            verified_pages = state.verify_snapshot(state.existing_tree, verify_page_files=True)
+            msg_pages = [p for p in verified_pages if p.node_type == "discussion_message"]
+            self.assertEqual(len(msg_pages), 20)
+            by_id = {p.content_id: p for p in verified_pages}
+            for msg in msg_pages:
+                self.assertIn(msg.parent_id, by_id)
+
+
 if __name__=='__main__': unittest.main()

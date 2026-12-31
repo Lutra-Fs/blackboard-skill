@@ -7,6 +7,7 @@ returning ``Page`` objects with native ``_NNNNN_1`` content ids.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from typing import Any
@@ -35,6 +36,16 @@ _ROUTE_SHELLS: tuple[tuple[str, str, str], ...] = (
 # Max reply nesting depth (route shell = 0, forum = 1, message = 2): deeper threads
 # still record the message page but skip further fetches rather than RecursionError.
 _MAX_DISCUSSION_REPLY_DEPTH = 32
+_MAX_DISCUSSION_PAGE_ID_BYTES = 180
+
+
+def _bounded_discussion_page_id(prefix: str, *parts: str) -> str:
+    """Build a flat, deterministic discussion page id bounded well below POSIX NAME_MAX."""
+    candidate = "-".join((prefix, *parts))
+    if len(candidate.encode("utf-8")) <= _MAX_DISCUSSION_PAGE_ID_BYTES:
+        return candidate
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    return f"{prefix}-sha256-{digest}"
 
 # Optional minimum interval between REST calls (set BB_REST_DELAY in seconds to opt in).
 _REST_CALL_DELAY_SECONDS = float(os.environ.get("BB_REST_DELAY", "0"))
@@ -238,7 +249,7 @@ class RestCrawler:
                 errors.append({"phase": "discussion-forums", "error": str(exc)})
                 continue
             forum_title = str(node.get("title") or forum_id).strip()
-            forum_page_id = f"discussion-forum-{forum_id}"
+            forum_page_id = _bounded_discussion_page_id("discussion-forum", forum_id)
             pages.append(
                 Page(
                     content_id=forum_page_id,
@@ -314,7 +325,7 @@ class RestCrawler:
         full_body = ("\n".join(meta_parts) + "\n\n" + msg_body.text).strip() if meta_parts else msg_body.text
         msg_display = f"{msg_subject} ({created[:10]})" if created else msg_subject
         crumbs = (breadcrumbs_prefix or [route_title, parent_title]) + [msg_display]
-        msg_page_id = f"{parent_page_id}-{msg_id}"
+        msg_page_id = _bounded_discussion_page_id("discussion-forum", forum_id, msg_id)
         pages.append(
             Page(
                 content_id=msg_page_id,
