@@ -1598,6 +1598,102 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(not_a_zip)
 
+        padded_whitespace_epub = self.root / 'whitespace.epub'
+        with zipfile.ZipFile(padded_whitespace_epub, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('mimetype', b'  application/epub+zip\r\n')
+            zf.writestr('META-INF/container.xml', '<container/>')
+        ev = file_evidence(padded_whitespace_epub)
+        self.assertEqual(ev['validation'], 'signature-container')
+
+    def test_file_evidence_rejects_oversized_epub_mimetype_with_bounded_memory(self):
+        import struct
+        import tracemalloc
+
+        oversized_payload = b' ' * (20 * 1024 * 1024) + b'application/epub+zip'
+        pad_bytes = b'A' * (250 * 1024)
+
+        honest_epub = self.root / 'oversized_mimetype.epub'
+        with zipfile.ZipFile(honest_epub, 'w') as zf:
+            zf.writestr('mimetype', oversized_payload, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr('pad.bin', pad_bytes, compress_type=zipfile.ZIP_STORED)
+
+        spoofed_epub = self.root / 'spoofed_mimetype.epub'
+        raw = bytearray(honest_epub.read_bytes())
+        orig_size_bytes = struct.pack('<I', len(oversized_payload))
+        spoofed_size_bytes = struct.pack('<I', len(b'application/epub+zip'))
+        self.assertGreaterEqual(raw.count(orig_size_bytes), 2)
+        spoofed_epub.write_bytes(bytes(raw.replace(orig_size_bytes, spoofed_size_bytes)))
+        with zipfile.ZipFile(spoofed_epub) as zf:
+            self.assertEqual(zf.getinfo('mimetype').file_size, len(b'application/epub+zip'))
+
+        for label, epub_path, expect_mimetype_msg in (
+            ('honest', honest_epub, True),
+            ('spoofed_header', spoofed_epub, False),
+        ):
+            with self.subTest(case=label):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(ArchiveIntegrityError) as ctx:
+                        file_evidence(epub_path)
+                finally:
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                if expect_mimetype_msg:
+                    self.assertIn('mimetype', str(ctx.exception).lower())
+                self.assertLess(peak_bytes, 10 * 1024 * 1024)
+
+        # Also verify the bounded read guard directly when info.file_size is spoofed
+        # to <= MAX_EPUB_MIMETYPE_BYTES while the decompressed member stream is oversized.
+        read_sizes: list[int] = []
+
+        class _SpoofedMember:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                if size < 0:
+                    return b' ' * (20 * 1024 * 1024) + b'application/epub+zip'
+                return b' ' * size
+
+        fake_info = SimpleNamespace(filename='mimetype', file_size=len(b'application/epub+zip'))
+
+        class _FakeZipFile:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def getinfo(self, name: str):
+                if name != 'mimetype':
+                    raise KeyError(name)
+                return fake_info
+
+            def open(self, info, mode: str = 'r'):
+                return _SpoofedMember()
+
+        with (
+            patch.object(resource_store.zipfile, 'ZipFile', _FakeZipFile),
+            patch.object(resource_store, '_validate_zip_container', return_value=None),
+        ):
+            tracemalloc.start()
+            try:
+                with self.assertRaises(ArchiveIntegrityError) as ctx:
+                    file_evidence(honest_epub)
+            finally:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+        self.assertIn('mimetype', str(ctx.exception).lower())
+        self.assertEqual(read_sizes, [resource_store.MAX_EPUB_MIMETYPE_BYTES + 1])
+        self.assertLess(peak_bytes, 10 * 1024 * 1024)
+
     def test_validate_file_signature_rejects_encrypted_zip_office_and_epub_members(self):
 
         def _mark_encrypted(raw: bytes) -> bytes:
