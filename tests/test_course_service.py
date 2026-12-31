@@ -2882,7 +2882,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
 
         self.capture()
         main_tid = threading.get_ident()
-        for kind in ('reading-list', 'panopto', 'youtube'):
+        for kind in ('reading-list', 'panopto'):
             with self.subTest(kind=kind):
                 active = 0
                 max_active = 0
@@ -2920,6 +2920,213 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 self.assertEqual(len(result['results']), 3)
                 self.assertEqual(max_active, 1)
                 self.assertEqual(threads_seen, {main_tid})
+
+    def test_youtube_materializes_concurrently_bounded_by_worker_cap(self):
+        self.capture()
+        cap = svc._YOUTUBE_WORKERS
+        self.assertEqual(cap, 3)
+        count = cap * 2
+        main_tid = threading.get_ident()
+        first_wave = threading.Barrier(cap, timeout=5)
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        worker_threads: set[int] = set()
+
+        def make_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                    worker_threads.add(threading.get_ident())
+                try:
+                    if idx < cap:
+                        first_wave.wait()
+                    # Reverse completion timing within the wave to verify deterministic ordering.
+                    time.sleep(0.02 * (count - idx))
+                    out = stage / f'_blackboard/youtube/vid_{idx}/transcript_en.md'
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(f'# Transcript {idx}\n', encoding='utf-8')
+                    return {'status': 'downloaded'}
+                finally:
+                    with lock:
+                        in_flight -= 1
+            return cb
+
+        urls = [f'https://www.youtube.com/watch?v=vid0000000{i}' for i in range(count)]
+        resources = [
+            {'resource_id': resource_id('youtube', url), 'kind': 'youtube', 'url': url, 'metadata': {}, 'source': None}
+            for url in urls
+        ]
+        catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
+        callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
+        session = SimpleNamespace(transport=lambda: (None, None))
+        with patch.object(providers, 'plan_resources', return_value=resources), \
+                patch.object(providers, 'plan_catalog', return_value=catalog), \
+                patch.object(providers.YouTubeProvider, 'build',
+                             lambda self, ctx, resource: callbacks[resource['url']]):
+            result = svc.fetch(self.root, args(kind=['youtube']), session)
+
+        self.assertTrue(result['complete'], result)
+        self.assertEqual(max_in_flight, cap)
+        self.assertNotIn(main_tid, worker_threads)
+        self.assertEqual(len(worker_threads), cap)
+        expected_ids = [resource_id('youtube', url) for url in urls]
+        self.assertEqual([row['resource_id'] for row in result['results']], expected_ids)
+        self.assertTrue(all(row['status'] == 'downloaded' for row in result['results']))
+        with Store(self.root) as db:
+            self.assertEqual(db.pending_ids(), [])
+            self.assertEqual(len(db.files()), count)
+        staging_root = self.root / '_blackboard/staging'
+        self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
+
+    def test_youtube_concurrent_run_handles_cached_reuse_and_partial_failure(self):
+        from blackboard.runtime import CommandExecutionError
+
+        self.capture()
+        urls = [f'https://www.youtube.com/watch?v=mix0000000{i}' for i in range(4)]
+        resources = [
+            {'resource_id': resource_id('youtube', url), 'kind': 'youtube', 'url': url, 'metadata': {}, 'source': None}
+            for url in urls
+        ]
+        catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
+        session = SimpleNamespace(transport=lambda: (None, None))
+
+        # Pre-archive video 0 so it is reused on the second fetch.
+        def seed_cb(stage: Path) -> dict:
+            out = stage / '_blackboard/youtube/mix0/transcript_en.md'
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text('# Cached\n', encoding='utf-8')
+            return {'status': 'downloaded'}
+
+        with patch.object(providers, 'plan_resources', return_value=resources[:1]), \
+                patch.object(providers, 'plan_catalog', return_value=catalog[:1]), \
+                patch.object(providers.YouTubeProvider, 'build', lambda self, ctx, resource: seed_cb):
+            seeded = svc.fetch(self.root, args(kind=['youtube']), session)
+        self.assertTrue(seeded['complete'], seeded)
+
+        called: list[int] = []
+        lock = threading.Lock()
+
+        def make_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                with lock:
+                    called.append(idx)
+                if idx == 1:
+                    raise CommandExecutionError('yt-dlp failed for video 1')
+                out = stage / f'_blackboard/youtube/mix{idx}/transcript_en.md'
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(f'# Transcript {idx}\n', encoding='utf-8')
+                return {'status': 'downloaded'}
+            return cb
+
+        callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
+        with patch.object(providers, 'plan_resources', return_value=resources), \
+                patch.object(providers, 'plan_catalog', return_value=catalog), \
+                patch.object(providers.YouTubeProvider, 'build',
+                             lambda self, ctx, resource: callbacks[resource['url']]):
+            result = svc.fetch(self.root, args(kind=['youtube']), session)
+
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['outcome'], 'partial')
+        self.assertEqual(sorted(called), [1, 2, 3])
+        self.assertEqual([row['status'] for row in result['results']], ['skipped', 'failed', 'downloaded', 'downloaded'])
+        with Store(self.root) as db:
+            self.assertEqual(db.pending_ids(), [])
+            self.assertEqual(len(db.files()), 3)
+        staging_root = self.root / '_blackboard/staging'
+        self.assertFalse(staging_root.exists() and any(staging_root.iterdir()))
+
+    def test_external_docs_and_youtube_use_separate_per_kind_pools_and_caps(self):
+        self.capture()
+        ext_urls = [f'https://docs.example.org/doc_{i}.pdf' for i in range(3)]
+        yt_urls = [f'https://www.youtube.com/watch?v=sep0000000{i}' for i in range(4)]
+        resources = [
+            {'resource_id': resource_id('external-docs', url), 'kind': 'external-docs', 'url': url,
+             'metadata': {}, 'source': None}
+            for url in ext_urls
+        ] + [
+            {'resource_id': resource_id('youtube', url), 'kind': 'youtube', 'url': url,
+             'metadata': {}, 'source': None}
+            for url in yt_urls
+        ]
+        catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
+
+        ext_barrier = threading.Barrier(3, timeout=5)
+        yt_barrier = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        in_flight = {'external-docs': 0, 'youtube': 0}
+        max_in_flight = {'external-docs': 0, 'youtube': 0}
+        mixed_pool_detected = False
+        events: list[tuple[str, str]] = []
+
+        def make_ext_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                nonlocal mixed_pool_detected
+                with lock:
+                    in_flight['external-docs'] += 1
+                    max_in_flight['external-docs'] = max(max_in_flight['external-docs'], in_flight['external-docs'])
+                    if in_flight['youtube'] > 0:
+                        mixed_pool_detected = True
+                    events.append(('start', 'external-docs'))
+                try:
+                    ext_barrier.wait()
+                    out = stage / f'doc_{idx}.pdf'
+                    out.write_bytes(PDF + f'ext-{idx}'.encode())
+                    return {'status': 'downloaded'}
+                finally:
+                    with lock:
+                        in_flight['external-docs'] -= 1
+                        events.append(('end', 'external-docs'))
+            return cb
+
+        def make_yt_cb(idx: int):
+            def cb(stage: Path) -> dict:
+                nonlocal mixed_pool_detected
+                with lock:
+                    in_flight['youtube'] += 1
+                    max_in_flight['youtube'] = max(max_in_flight['youtube'], in_flight['youtube'])
+                    if in_flight['external-docs'] > 0:
+                        mixed_pool_detected = True
+                    events.append(('start', 'youtube'))
+                try:
+                    if idx < 2:
+                        yt_barrier.wait()
+                    time.sleep(0.02)
+                    out = stage / f'_blackboard/youtube/sep{idx}/transcript_en.md'
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(f'# Transcript {idx}\n', encoding='utf-8')
+                    return {'status': 'downloaded'}
+                finally:
+                    with lock:
+                        in_flight['youtube'] -= 1
+                        events.append(('end', 'youtube'))
+            return cb
+
+        ext_callbacks = {url: make_ext_cb(i) for i, url in enumerate(ext_urls)}
+        yt_callbacks = {url: make_yt_cb(i) for i, url in enumerate(yt_urls)}
+        session = SimpleNamespace(transport=lambda: (None, None))
+        with patch.object(svc, '_DOWNLOAD_WORKERS', 3), \
+                patch.object(svc, '_YOUTUBE_WORKERS', 2), \
+                patch.object(providers, 'plan_resources', return_value=resources), \
+                patch.object(providers, 'plan_catalog', return_value=catalog), \
+                patch.object(providers.ExternalDocsProvider, 'warm_transport', lambda self, ctx: None), \
+                patch.object(providers.ExternalDocsProvider, 'build',
+                             lambda self, ctx, resource: ext_callbacks[resource['url']]), \
+                patch.object(providers.YouTubeProvider, 'build',
+                             lambda self, ctx, resource: yt_callbacks[resource['url']]):
+            result = svc.fetch(self.root, args(kind=['external-docs', 'youtube']), session)
+
+        self.assertTrue(result['complete'], result)
+        self.assertFalse(mixed_pool_detected)
+        self.assertEqual(max_in_flight['external-docs'], 3)
+        self.assertEqual(max_in_flight['youtube'], 2)
+        last_ext_end = max(i for i, ev in enumerate(events) if ev == ('end', 'external-docs'))
+        first_yt_start = min(i for i, ev in enumerate(events) if ev == ('start', 'youtube'))
+        self.assertLess(last_ext_end, first_yt_start)
+        expected_ids = [row['resource_id'] for row in resources]
+        self.assertEqual([row['resource_id'] for row in result['results']], expected_ids)
 
     def test_materialize_batches_checked_snapshot_and_runs_probes_concurrently(self):
         urls = [f'{EXAMPLE_SITE.origin}/bbcswebdav/file_{i}.pdf' for i in range(3)]

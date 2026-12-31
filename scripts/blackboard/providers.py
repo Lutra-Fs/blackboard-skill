@@ -137,7 +137,7 @@ class Provider:
     """Per-kind acquisition knowledge; see the module docstring."""
 
     kind: str
-    #: HTTP-only kinds may download in worker threads; browser-backed kinds stay sequential.
+    #: Stateless HTTP/subprocess kinds may download in worker threads; browser-backed kinds stay sequential.
     supports_concurrent_download: bool = False
     #: The kind's item list is completed live (``expand``) before anything is built.
     has_dynamic_discovery: bool = False
@@ -502,6 +502,7 @@ class ExternalDocsProvider(Provider):
 
 class YouTubeProvider(Provider):
     kind = 'youtube'
+    supports_concurrent_download = True
 
     def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         return [_record('youtube', yt.canonical_viewer_url(link.url), link)

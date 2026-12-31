@@ -356,16 +356,27 @@ def _partition_selected(work: list[providers.WorkItem], selected_ids: list[str] 
 
 
 _DOWNLOAD_WORKERS = 3
+_YOUTUBE_WORKERS = 3
+
+
+def _download_workers_for(kind: str) -> int:
+    """Return the per-kind worker cap for concurrent materialization runs."""
+    if kind == 'youtube':
+        return _YOUTUBE_WORKERS
+    return _DOWNLOAD_WORKERS
 
 
 def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
-                                run: list[providers.WorkItem]) -> list[dict[str, Any]]:
+                                run: list[providers.WorkItem],
+                                *, max_workers: int | None = None) -> list[dict[str, Any]]:
     """Download a run of concurrent-capable resources while serializing Store writes.
 
     ``warm_transport`` runs on the main thread before the first worker, and each
     worker records into its own attempt's evidence dict, so no locking is needed.
     """
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    worker_cap = max(1, _DOWNLOAD_WORKERS if max_workers is None else max_workers)
 
     registry = providers.REGISTRY
     slots: dict[int, dict[str, Any]] = {}
@@ -414,8 +425,8 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
                 break
             key = item.key
             # Never submit two concurrent attempts for the same resource_id, and
-            # keep at most _DOWNLOAD_WORKERS in-flight downloads.
-            while active and (key in active_keys or len(active) >= _DOWNLOAD_WORKERS):
+            # keep at most worker_cap in-flight downloads.
+            while active and (key in active_keys or len(active) >= worker_cap):
                 _drain_one()
                 if stop_submitting:
                     break
@@ -434,7 +445,7 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
                 warmed.add(item.kind)
                 provider.warm_transport(ctx)
             if pool is None:
-                pool = ThreadPoolExecutor(max_workers=min(_DOWNLOAD_WORKERS, len(run)))
+                pool = ThreadPoolExecutor(max_workers=min(worker_cap, len(run)))
             record = db.begin_acquisition(key, ctx.snapshot)
             active_keys.add(key)
             fut = pool.submit(run_in_stage, record.stage, item.callback,
@@ -474,16 +485,19 @@ def _materialize_work(db: Store, ctx: providers.FetchContext, work: list[provide
                 provider = registry[item.kind]
                 if provider.supports_concurrent_download:
                     j = i + 1
-                    while j < len(work) and registry[work[j].kind].supports_concurrent_download:
+                    while j < len(work) and work[j].kind == item.kind:
                         j += 1
                     if j - i >= 2:
-                        for run_item in work[i:j]:
-                            if run_item.kind not in prefetched:
-                                prefetched.add(run_item.kind)
-                                registry[run_item.kind].prefetch(
-                                    db, ctx, [later for later in work[i:] if later.kind == run_item.kind]
-                                )
-                        results.extend(_materialize_concurrent_run(db, ctx, work[i:j]))
+                        if item.kind not in prefetched:
+                            prefetched.add(item.kind)
+                            provider.prefetch(
+                                db, ctx, [later for later in work[i:] if later.kind == item.kind]
+                            )
+                        results.extend(
+                            _materialize_concurrent_run(
+                                db, ctx, work[i:j], max_workers=_download_workers_for(item.kind)
+                            )
+                        )
                         i = j
                         continue
                 if item.kind not in prefetched:
