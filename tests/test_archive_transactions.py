@@ -670,6 +670,203 @@ class MetadataGenerationTests(unittest.TestCase):
                 [],
             )
 
+    def test_markdown_heading_and_marker_delimiters_round_trip_and_validate(self) -> None:
+        from blackboard.content_rules import normalize_block
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            tricky_description = (
+                "Summary line\n\n"
+                "## Details\n\n"
+                "More info\n\n"
+                "## Body\n\n"
+                "Fake body injected inside description\n\n"
+                "## Blackboard Metadata\n\n"
+                "<!-- blackboard-section:body:start:0123456789abcdef -->\n"
+                "<!-- blackboard-section:description:end:0123456789abcdef -->\n"
+                "<!-- blackboard-section-boundary: 0123456789abcdef -->\n"
+                "```markdown\n## Code Heading\n```"
+            )
+            tricky_body = (
+                "Intro line\n\n"
+                "## Notes\n\n"
+                "Second line\n\n"
+                "## Body\n\n"
+                "Fake nested body\n\n"
+                "## Description\n\n"
+                "Fake description inside body\n\n"
+                "## Blackboard Metadata\n\n"
+                "- Fake due date\n"
+                "<!-- blackboard-section:body:end:0123456789abcdef -->\n"
+                "<!-- blackboard-section-boundary: 0123456789abcdef -->\n"
+                "````\nclosing fence\n````"
+            )
+            page = replace(
+                self.page("_10_1", "Week 1"),
+                body_text=tricky_body,
+                description_text=tricky_description,
+                due_at="2026-09-11T13:59:00.000Z",
+            )
+            result = course_service.capture(
+                root,
+                "_1_1",
+                session=None,
+                site_config=EXAMPLE_SITE,
+                pages=[page],
+                source_status={"rest": {"errors": []}},
+            )
+            self.assertTrue(result["published"])
+
+            validation = course_service.validate(root, site_config=EXAMPLE_SITE)
+            self.assertTrue(validation["ok"])
+
+            state = ArchiveState(root)
+            loaded = state.load_tree_pages(state.existing_tree)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].body_text, normalize_block(tricky_body))
+            self.assertEqual(loaded[0].description_text, normalize_block(tricky_description))
+
+    def test_bbml_parsed_heading_lines_pass_cli_validate(self) -> None:
+        from blackboard.bbml import parse_body
+
+        raw_body_html = "<p>Intro line</p>\n<p>## Notes</p>\n<p>Second line</p>"
+        raw_desc_html = "<p>Summary</p>\n<p>## Details</p>\n<p>More info</p>"
+        body_text = parse_body(raw_body_html, site_config=EXAMPLE_SITE).text
+        desc_text = parse_body(raw_desc_html, site_config=EXAMPLE_SITE).text
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            page = replace(
+                self.page("_20_1", "Announcement"),
+                body_text=body_text,
+                description_text=desc_text,
+            )
+            result = course_service.capture(
+                root,
+                "_1_1",
+                session=None,
+                site_config=EXAMPLE_SITE,
+                pages=[page],
+                source_status={"rest": {"errors": []}},
+            )
+            self.assertTrue(result["published"])
+            self.assertEqual(main(["validate", "--root", str(root)]), 0)
+
+            state = ArchiveState(root)
+            loaded = state.load_tree_pages(state.existing_tree)
+            self.assertEqual(len(loaded), 1)
+            self.assertIn("## Notes", loaded[0].body_text)
+            self.assertIn("## Details", loaded[0].description_text)
+            self.assertEqual(loaded[0].body_text, body_text)
+            self.assertEqual(loaded[0].description_text, desc_text)
+
+    def test_empty_and_literal_placeholder_body_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            empty_page = replace(
+                self.page("_30_1", "Empty Page"),
+                body_text="",
+                description_text="   \n  ",
+            )
+            literal_page = replace(
+                self.page("_30_2", "Literal Placeholder Page"),
+                body_text="No visible body text extracted.",
+                description_text="",
+            )
+            result = course_service.capture(
+                root,
+                "_1_1",
+                session=None,
+                site_config=EXAMPLE_SITE,
+                pages=[empty_page, literal_page],
+                source_status={"rest": {"errors": []}},
+            )
+            self.assertTrue(result["published"])
+            self.assertTrue(course_service.validate(root, site_config=EXAMPLE_SITE)["ok"])
+
+            state = ArchiveState(root)
+            loaded_by_id = {p.content_id: p for p in state.load_tree_pages(state.existing_tree)}
+            self.assertEqual(loaded_by_id["_30_1"].body_text, "")
+            self.assertEqual(loaded_by_id["_30_1"].description_text, "")
+            self.assertEqual(loaded_by_id["_30_2"].body_text, "No visible body text extracted.")
+
+    def test_legacy_page_markdown_without_boundary_markers_still_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            page = replace(
+                self.page("_40_1", "Legacy Week"),
+                body_text="Legacy body text",
+                description_text="Legacy description text",
+                due_at="2026-09-11T13:59:00.000Z",
+            )
+            result = course_service.capture(
+                root,
+                "_1_1",
+                session=None,
+                site_config=EXAMPLE_SITE,
+                pages=[page],
+                source_status={"rest": {"errors": []}},
+            )
+            self.assertTrue(result["published"])
+            tree = json.loads((root / "_blackboard/course-tree.json").read_text(encoding="utf-8"))
+            page_md = root / tree["nodes"][0]["page_dir"] / "page.md"
+            page_md.write_text(
+                "# Legacy Week\n\n"
+                "- Content ID: `_40_1`\n\n"
+                "## Description\n\n"
+                "Legacy description text\n\n"
+                "## Body\n\n"
+                "Legacy body text\n\n"
+                "## Blackboard Metadata\n\n"
+                "- Due (UTC source): `2026-09-11T13:59:00.000Z`\n",
+                encoding="utf-8",
+            )
+
+            self.assertTrue(course_service.validate(root, site_config=EXAMPLE_SITE)["ok"])
+            state = ArchiveState(root)
+            loaded = state.load_tree_pages(state.existing_tree)[0]
+            self.assertEqual(loaded.body_text, "Legacy body text")
+            self.assertEqual(loaded.description_text, "Legacy description text")
+
+    def test_validate_staged_page_rejects_round_trip_hash_mismatch(self) -> None:
+        from blackboard.content_rules import sha256_text
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = ArchiveState(root)
+            writer = MetadataWriter(state, "_1_1", run_id="run-stage-check", site_config=EXAMPLE_SITE)
+            page = replace(
+                self.page("_50_1", "Staged"),
+                body_text="Expected body",
+                description_text="Expected description",
+            )
+            page_hash = sha256_text("Expected body")
+            desc_hash = sha256_text("Expected description")
+            source = writer._source_for(page, page_hash, description_hash=desc_hash)
+            links = {"attachments": [], "child_pages": [], "external_links": [], "unresolved_embedded_assets": []}
+
+            with self.assertRaisesRegex(ArchiveIntegrityError, "body round-trip"):
+                writer._validate_staged_page(
+                    page,
+                    page_hash,
+                    desc_hash,
+                    root / "staged",
+                    markdown="# Staged\n\n## Description\n\nExpected description\n\n## Body\n\nTruncated\n",
+                    source=source,
+                    links=links,
+                )
+
+            with self.assertRaisesRegex(ArchiveIntegrityError, "description round-trip"):
+                writer._validate_staged_page(
+                    page,
+                    page_hash,
+                    desc_hash,
+                    root / "staged",
+                    markdown="# Staged\n\n## Description\n\nTruncated\n\n## Body\n\nExpected body\n",
+                    source=source,
+                    links=links,
+                )
+
 
 def test_unmodified_stage_keeps_bytes_and_verified_evidence(tmp_path):
     with store.Store(tmp_path, create=True) as db:
@@ -884,4 +1081,41 @@ def test_secret_key_cache_preserves_non_string_dict_keys():
     assert is_secret_key('access_token')
     assert is_secret_key.cache_info().hits == 1
     assert is_secret_key.cache_info().maxsize == 4096
+
+
+def test_write_page_artifacts_cleans_up_staging_dir_on_error(tmp_path):
+    state = ArchiveState(tmp_path)
+    gen_dir = tmp_path / "_blackboard" / "generations"
+
+    bad_page = Page(
+        content_id="x" * 260,
+        title="Overlong ID",
+        parent_title=None,
+        parent_id=None,
+        depth=0,
+        breadcrumbs=["Overlong ID"],
+        url="https://learn.example.edu/ultra/courses/_1_1/outline",
+        body_text="body",
+    )
+    writer = MetadataWriter(state, "_1_1", run_id="gen-overlong", site_config=EXAMPLE_SITE)
+    with pytest.raises(ArchiveIntegrityError):
+        writer.write_page_artifacts([bad_page], {"safe_to_replace": True})
+    assert not gen_dir.exists() or not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
+
+    ok_page = Page(
+        content_id="_1_1",
+        title="Good Page",
+        parent_title=None,
+        parent_id=None,
+        depth=0,
+        breadcrumbs=["Good Page"],
+        url="https://learn.example.edu/ultra/courses/_1_1/outline",
+        body_text="body",
+    )
+    writer2 = MetadataWriter(state, "_1_1", run_id="gen-oserror", site_config=EXAMPLE_SITE)
+    with patch.object(archive_repository.os, "replace", side_effect=OSError("simulated replace failure")):
+        with pytest.raises(OSError, match="simulated replace failure"):
+            writer2.write_page_artifacts([ok_page], {"safe_to_replace": True})
+    assert not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
+
 

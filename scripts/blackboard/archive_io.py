@@ -37,6 +37,7 @@ class ArchiveIntegrityError(AcquisitionError):
 # C0 controls, DEL and Unicode BiDi controls: NUL breaks ``open()`` and BiDi controls
 # let a server-supplied name disguise its extension.
 _UNSAFE_FILENAME_CHARS = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+MAX_PATH_COMPONENT_BYTES = 255
 
 
 def strip_unsafe_filename_chars(text: str | None) -> str:
@@ -196,6 +197,10 @@ def safe_archive_path(
     for idx, part in enumerate(parts):
         if part == ".":
             continue
+        if len(part.encode("utf-8")) > MAX_PATH_COMPONENT_BYTES:
+            raise ArchiveIntegrityError(
+                f"Invalid {label}: path component exceeds {MAX_PATH_COMPONENT_BYTES} bytes: {part!r}"
+            )
         cur = os.path.join(cur, part)
         if idx < last_idx and verified_dirs is not None:
             if cur in verified_dirs:
@@ -225,6 +230,13 @@ def is_dataless(path: Path) -> bool:
 
 def safe_path_component(value: str, *, label: str) -> str:
     value = (value or "").strip()
-    if not value or value in {".", ".."} or "/" in value or "\\" in value or "\x00" in value:
+    if (
+        not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or len(value.encode("utf-8")) > MAX_PATH_COMPONENT_BYTES
+    ):
         raise ArchiveIntegrityError(f"Invalid {label}: {value!r}")
     return value

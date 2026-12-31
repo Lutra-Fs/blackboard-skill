@@ -261,15 +261,27 @@ def _prepare_materialize(db: Store, item: providers.WorkItem, ctx: providers.Fet
     return key, provider.check_revision(db, ctx, item, reusable, batch_save=batch_save)
 
 
+def _is_primary_origin_rate_limit(exc: RateLimitedError, site: SiteConfig) -> bool:
+    """Return whether *exc* originated from the primary Blackboard origin (or is unattributed)."""
+    return exc.origin is None or site.matches_origin(exc.origin)
+
+
 def materialize(db: Store, item: providers.WorkItem, ctx: providers.FetchContext, provider: providers.Provider,
                 *, refresh: bool = False, batch_save: bool = False) -> dict[str, Any]:
     """Download one resource unless the provider's reusable earlier success still covers it."""
     key, early = _prepare_materialize(db, item, ctx, provider, refresh=refresh, batch_save=batch_save)
     if early is not None:
         return early
+    rate_limited_exc: RateLimitedError | None = None
     with db.acquisition(key, ctx.snapshot) as acquisition:
-        acquisition.result = item.callback(acquisition.stage)
+        try:
+            acquisition.result = item.callback(acquisition.stage)
+        except RateLimitedError as caught:
+            rate_limited_exc = caught
+            raise
     assert acquisition.outcome is not None
+    if rate_limited_exc is not None and _is_primary_origin_rate_limit(rate_limited_exc, ctx.site):
+        return {**acquisition.outcome, 'rate_limited': True}
     return acquisition.outcome
 
 
@@ -380,7 +392,7 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
                     first_exc = finalize_exc
                 stop_submitting = True
             else:
-                if isinstance(exc, RateLimitedError):
+                if isinstance(exc, RateLimitedError) and _is_primary_origin_rate_limit(exc, ctx.site):
                     outcome = {**outcome, 'rate_limited': True}
                     stop_submitting = True
                 slots[idx] = outcome

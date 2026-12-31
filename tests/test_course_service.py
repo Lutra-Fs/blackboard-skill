@@ -1598,6 +1598,102 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
         with self.assertRaises(ArchiveIntegrityError):
             file_evidence(not_a_zip)
 
+        padded_whitespace_epub = self.root / 'whitespace.epub'
+        with zipfile.ZipFile(padded_whitespace_epub, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('mimetype', b'  application/epub+zip\r\n')
+            zf.writestr('META-INF/container.xml', '<container/>')
+        ev = file_evidence(padded_whitespace_epub)
+        self.assertEqual(ev['validation'], 'signature-container')
+
+    def test_file_evidence_rejects_oversized_epub_mimetype_with_bounded_memory(self):
+        import struct
+        import tracemalloc
+
+        oversized_payload = b' ' * (20 * 1024 * 1024) + b'application/epub+zip'
+        pad_bytes = b'A' * (250 * 1024)
+
+        honest_epub = self.root / 'oversized_mimetype.epub'
+        with zipfile.ZipFile(honest_epub, 'w') as zf:
+            zf.writestr('mimetype', oversized_payload, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr('pad.bin', pad_bytes, compress_type=zipfile.ZIP_STORED)
+
+        spoofed_epub = self.root / 'spoofed_mimetype.epub'
+        raw = bytearray(honest_epub.read_bytes())
+        orig_size_bytes = struct.pack('<I', len(oversized_payload))
+        spoofed_size_bytes = struct.pack('<I', len(b'application/epub+zip'))
+        self.assertGreaterEqual(raw.count(orig_size_bytes), 2)
+        spoofed_epub.write_bytes(bytes(raw.replace(orig_size_bytes, spoofed_size_bytes)))
+        with zipfile.ZipFile(spoofed_epub) as zf:
+            self.assertEqual(zf.getinfo('mimetype').file_size, len(b'application/epub+zip'))
+
+        for label, epub_path, expect_mimetype_msg in (
+            ('honest', honest_epub, True),
+            ('spoofed_header', spoofed_epub, False),
+        ):
+            with self.subTest(case=label):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(ArchiveIntegrityError) as ctx:
+                        file_evidence(epub_path)
+                finally:
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                if expect_mimetype_msg:
+                    self.assertIn('mimetype', str(ctx.exception).lower())
+                self.assertLess(peak_bytes, 10 * 1024 * 1024)
+
+        # Also verify the bounded read guard directly when info.file_size is spoofed
+        # to <= MAX_EPUB_MIMETYPE_BYTES while the decompressed member stream is oversized.
+        read_sizes: list[int] = []
+
+        class _SpoofedMember:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                if size < 0:
+                    return b' ' * (20 * 1024 * 1024) + b'application/epub+zip'
+                return b' ' * size
+
+        fake_info = SimpleNamespace(filename='mimetype', file_size=len(b'application/epub+zip'))
+
+        class _FakeZipFile:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def getinfo(self, name: str):
+                if name != 'mimetype':
+                    raise KeyError(name)
+                return fake_info
+
+            def open(self, info, mode: str = 'r'):
+                return _SpoofedMember()
+
+        with (
+            patch.object(resource_store.zipfile, 'ZipFile', _FakeZipFile),
+            patch.object(resource_store, '_validate_zip_container', return_value=None),
+        ):
+            tracemalloc.start()
+            try:
+                with self.assertRaises(ArchiveIntegrityError) as ctx:
+                    file_evidence(honest_epub)
+            finally:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+        self.assertIn('mimetype', str(ctx.exception).lower())
+        self.assertEqual(read_sizes, [resource_store.MAX_EPUB_MIMETYPE_BYTES + 1])
+        self.assertLess(peak_bytes, 10 * 1024 * 1024)
+
     def test_validate_file_signature_rejects_encrypted_zip_office_and_epub_members(self):
 
         def _mark_encrypted(raw: bytes) -> bytes:
@@ -2613,6 +2709,151 @@ class ConcurrentDownloadTests(unittest.TestCase):
         with Store(self.root) as db:
             self.assertEqual(db.pending_ids(), [])
 
+    def test_third_party_redirect_429_does_not_abort_materialize_work(self):
+        import httpx
+        from blackboard.safe_fetch import HttpFetcher
+        from http_fixture import mock_response
+
+        _snap, urls = self._capture_attachments(2)
+        att1_url, att2_url = urls
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == att1_url:
+                return mock_response(302, headers={'Location': 'https://93.184.216.34/redirected.pdf'})
+            if request.url.host == '93.184.216.34':
+                return mock_response(429, headers={'Retry-After': '31'})
+            if str(request.url) == att2_url:
+                return mock_response(200, body=PDF + b'benign-ok')
+            return mock_response(404)
+
+        fetcher = HttpFetcher(
+            auth_origin=EXAMPLE_SITE.origin,
+            site_config=EXAMPLE_SITE,
+            transport=httpx.MockTransport(handler),
+        )
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        followup_called = False
+
+        def followup_cb(stage: Path) -> dict:
+            nonlocal followup_called
+            followup_called = True
+            out = stage / 'transcript.md'
+            out.write_text('# Transcript\n', encoding='utf-8')
+            return {'status': 'downloaded'}
+
+        yt_url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        with Store(self.root, writable=True) as db:
+            ctx = providers.FetchContext(
+                root=self.root, tree={}, pages=[], site=EXAMPLE_SITE,
+                request=args(), snapshot=_snap, session_factory=lambda: session,
+            )
+            att_provider = providers.REGISTRY['attachments']
+            work = [
+                providers.WorkItem(
+                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att1_url),
+                        'kind': 'attachments', 'url': att1_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem(
+                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att2_url),
+                        'kind': 'attachments', 'url': att2_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem('youtube', yt_url, {}, followup_cb),
+            ]
+            with patch('blackboard.safe_fetch.time.sleep'):
+                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+            self.assertEqual(db.pending_ids(), [])
+        fetcher.close()
+
+        self.assertTrue(failed)
+        self.assertEqual(outcome, 'partial')
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0]['status'], 'failed')
+        self.assertFalse(results[0].get('rate_limited'))
+        self.assertEqual(results[1]['status'], 'downloaded')
+        self.assertEqual(results[2]['status'], 'downloaded')
+        self.assertTrue(followup_called)
+
+    def test_primary_origin_429_trips_breaker_and_stops_materialize_work(self):
+        import httpx
+        from blackboard.safe_fetch import HttpFetcher, RateLimitedError
+        from http_fixture import mock_response
+
+        _snap, urls = self._capture_attachments(2)
+        att1_url, att2_url = urls
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return mock_response(429, headers={'Retry-After': '31'})
+
+        fetcher = HttpFetcher(
+            auth_origin=EXAMPLE_SITE.origin,
+            site_config=EXAMPLE_SITE,
+            transport=httpx.MockTransport(handler),
+        )
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        followup_called = False
+
+        def followup_cb(stage: Path) -> dict:
+            nonlocal followup_called
+            followup_called = True
+            return {'status': 'downloaded'}
+
+        yt_url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        with Store(self.root, writable=True) as db:
+            ctx = providers.FetchContext(
+                root=self.root, tree={}, pages=[], site=EXAMPLE_SITE,
+                request=args(), snapshot=_snap, session_factory=lambda: session,
+            )
+            att_provider = providers.REGISTRY['attachments']
+            work = [
+                providers.WorkItem(
+                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att1_url),
+                        'kind': 'attachments', 'url': att1_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem(
+                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att2_url),
+                        'kind': 'attachments', 'url': att2_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem('youtube', yt_url, {}, followup_cb),
+            ]
+            with patch('blackboard.safe_fetch.time.sleep'):
+                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+            self.assertEqual(db.pending_ids(), [])
+            # Blackboard origin breaker is open after primary-origin 429.
+            with self.assertRaises(RateLimitedError) as ctx_err:
+                fetcher.fetch_json(f'{EXAMPLE_SITE.origin}/learn/api/public/v1/courses')
+            self.assertIn('circuit breaker open', str(ctx_err.exception))
+            self.assertEqual(ctx_err.exception.origin, EXAMPLE_SITE.origin)
+        fetcher.close()
+
+        self.assertTrue(failed)
+        self.assertEqual(outcome, 'partial')
+        self.assertTrue(any(row.get('rate_limited') for row in results))
+        self.assertFalse(followup_called)
+
     def test_concurrent_duplicate_resource_id_never_runs_simultaneously(self):
         _snap, urls = self._capture_attachments(2)
         dup_url = urls[0]
@@ -2810,6 +3051,80 @@ class AttachmentPlanTests(unittest.TestCase):
         plans = plan_unique_attachments([admin, week], lambda page: page.bucket)
         self.assertEqual(len(plans), 1)
         self.assertEqual(plans[0].destination, Path("13_Week_03/file.pdf"))
+
+
+class DeepDiscussionCaptureTests(unittest.TestCase):
+    def test_capture_publishes_20_deep_discussion_reply_chain_without_orphaned_staging(self) -> None:
+        from blackboard.archive_repository import ArchiveState
+
+        course_id = "_100_1"
+        forum_id = "_200_1"
+        msg_ids = [f"_{1000000000 + i}_1" for i in range(1, 21)]
+        responses: dict[str, object] = {
+            f"/learn/api/public/v1/courses/{course_id}/announcements": {"results": []},
+            f"/learn/api/public/v1/calendars/items?courseId={course_id}": {"results": []},
+            f"/learn/api/public/v1/lti/placements?courseId={course_id}&type=Application": {"results": []},
+            f"/learn/api/public/v1/courses/{course_id}/contents?recursive=true": {"results": []},
+            f"/learn/api/v1/courses/{course_id}/contents/INTERACTIVE/children": {
+                "results": [
+                    {
+                        "id": "_fl1_1",
+                        "title": "Deep Thread Forum",
+                        "contentHandler": {"id": "resource/x-bb-forumlink"},
+                        "contentDetailUrl": f"/learn/api/v1/courses/{course_id}/discussionboards/_conf1_1/forums/{forum_id}",
+                    }
+                ]
+            },
+            f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages": {
+                "results": [
+                    {
+                        "id": msg_ids[0],
+                        "subject": "Root Message",
+                        "body": {"rawText": "<p>Root body</p>"},
+                        "userId": "_9001_1",
+                        "postDate": "2026-07-20T10:00:00.000Z",
+                        "messageStatus": {"numberOfChildren": 1},
+                    }
+                ]
+            },
+        }
+        for idx in range(len(msg_ids) - 1):
+            responses[
+                f"/learn/api/v1/courses/{course_id}/discussionboards/default/forums/{forum_id}/messages/{msg_ids[idx]}/replies"
+            ] = {
+                "results": [
+                    {
+                        "id": msg_ids[idx + 1],
+                        "subject": f"Reply {idx + 2}",
+                        "body": {"rawText": f"<p>Reply body {idx + 2}</p>"},
+                        "givenName": "Student",
+                        "familyName": f"User{idx + 2}",
+                        "postDate": "2026-07-20T11:00:00.000Z",
+                        "messageStatus": {"numberOfChildren": 1 if idx + 2 < len(msg_ids) else 0},
+                    }
+                ]
+            }
+
+        def fetch_json(url: str, *, url_policy=None):
+            for path, payload in responses.items():
+                if url == f"{EXAMPLE_SITE.origin}{path}":
+                    return payload
+            raise AssertionError(f"Unexpected REST call: {url}")
+
+        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(fetch_json=fetch_json)))
+        with tempfile.TemporaryDirectory() as tmp:
+            course_root = Path(tmp)
+            result = svc.capture(course_root, course_id, session, site_config=EXAMPLE_SITE)
+            self.assertTrue(result["published"])
+            gen_dir = course_root / "_blackboard" / "generations"
+            self.assertEqual([p for p in gen_dir.iterdir() if p.name.endswith(".staging")], [])
+            state = ArchiveState(course_root)
+            verified_pages = state.verify_snapshot(state.existing_tree, verify_page_files=True)
+            msg_pages = [p for p in verified_pages if p.node_type == "discussion_message"]
+            self.assertEqual(len(msg_pages), 20)
+            by_id = {p.content_id: p for p in verified_pages}
+            for msg in msg_pages:
+                self.assertIn(msg.parent_id, by_id)
 
 
 if __name__=='__main__': unittest.main()

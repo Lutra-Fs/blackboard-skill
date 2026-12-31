@@ -35,6 +35,7 @@ from blackboard.archive_io import (
     ArchiveIntegrityError,
     safe_archive_path,
     safe_artifact_name,
+    safe_path_component,
     strip_unsafe_filename_chars,
 )
 from blackboard.archive_repository import ArchiveState, MetadataWriter
@@ -49,6 +50,7 @@ from blackboard.url_policy import (
     is_resolved_public_https_url,
     is_safe_public_https_url,
     parse_course_id,
+    require_blackboard_id,
 )
 from http_fixture import ScriptedTransport, mock_response
 from site_fixture import EXAMPLE_SITE
@@ -454,6 +456,27 @@ class SafeArchivePathTests(unittest.TestCase):
             root = Path(tmp)
             self.assertEqual(safe_archive_path(root, "00_Admin/guide.pdf"), root.resolve() / "00_Admin" / "guide.pdf")
 
+    def test_overlong_path_component_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exact_ascii = "a" * 255
+            too_long_ascii = "a" * 256
+            # 86 CJK characters = 258 UTF-8 bytes (> 255 bytes despite len() == 86).
+            too_long_utf8 = "\u4e2d" * 86
+            self.assertEqual(safe_path_component(exact_ascii, label="component"), exact_ascii)
+            self.assertEqual(
+                safe_archive_path(root, f"00_Admin/{exact_ascii}"),
+                root.resolve() / "00_Admin" / exact_ascii,
+            )
+            for bad in (too_long_ascii, too_long_utf8):
+                with self.subTest(byte_len=len(bad.encode("utf-8"))):
+                    with self.assertRaises(ArchiveIntegrityError):
+                        safe_path_component(bad, label="component")
+                    with self.assertRaises(ArchiveIntegrityError):
+                        safe_archive_path(root, f"00_Admin/{bad}")
+                    with self.assertRaises(ArchiveIntegrityError):
+                        safe_archive_path(root, f"{bad}/guide.pdf")
+
 
 class AttachmentDownloadRegressionTests(unittest.TestCase):
     """The real fetch path: a hostile Content-Disposition must not crash acquisition."""
@@ -527,6 +550,15 @@ class ArchiveBoundaryTests(unittest.TestCase):
                 "_9007_1?other=true",
                 site_config=EXAMPLE_SITE,
             )
+
+    def test_require_blackboard_id_enforces_max_length(self) -> None:
+        exact_128 = f"_{'a' * 125}_1"
+        self.assertEqual(len(exact_128), 128)
+        self.assertEqual(require_blackboard_id(exact_128), exact_128)
+        for overlong in (f"_{'a' * 126}_1", f"_{'a' * 260}_1"):
+            with self.subTest(length=len(overlong)):
+                with self.assertRaises(ValueError):
+                    require_blackboard_id(overlong)
 
 
 class ReadingListRegressionTests(unittest.TestCase):

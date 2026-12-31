@@ -49,6 +49,7 @@ MAX_ZIP_COMPRESSION_RATIO = 100
 ZIP_RATIO_MIN_UNCOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB floor for small Office XML docs
 _ZIP_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_IN_MEMORY_TEXT_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory text/JSON reads
+MAX_EPUB_MIMETYPE_BYTES = 64  # EPUB mimetype is 20 bytes ("application/epub+zip"); allow minor whitespace
 
 
 _active_stage: ContextVar[Path | None] = ContextVar('active_stage', default=None)
@@ -278,10 +279,14 @@ def validate_file_signature(path: Path, expected_name: str | None = None) -> int
             with zipfile.ZipFile(path) as z:
                 _validate_zip_container(z, size)
                 try:
-                    mimetype_bytes = z.read('mimetype')
+                    info = z.getinfo('mimetype')
                 except KeyError as exc:
                     raise ArchiveIntegrityError('Expected EPUB mimetype entry') from exc
-                if mimetype_bytes.strip() != b'application/epub+zip':
+                if info.file_size > MAX_EPUB_MIMETYPE_BYTES:
+                    raise ArchiveIntegrityError('Expected EPUB mimetype entry')
+                with z.open(info, 'r') as member:
+                    mimetype_bytes = member.read(MAX_EPUB_MIMETYPE_BYTES + 1)
+                if len(mimetype_bytes) > MAX_EPUB_MIMETYPE_BYTES or mimetype_bytes.strip() != b'application/epub+zip':
                     raise ArchiveIntegrityError('Expected EPUB mimetype entry')
         except ArchiveIntegrityError:
             raise

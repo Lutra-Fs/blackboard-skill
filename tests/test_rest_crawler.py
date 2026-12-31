@@ -537,7 +537,7 @@ class RestCrawlerTests(unittest.TestCase):
         self.assertIn("Author: _9005_1", top_msg.body_text)
         self.assertIn("2026-07-20", top_msg.title)
 
-        reply = [m for m in messages if m.content_id == "discussion-forum-_f1_1-_m1_1-_r1_1"][0]
+        reply = [m for m in messages if m.content_id == "discussion-forum-_f1_1-_r1_1"][0]
         self.assertEqual(reply.parent_id, "discussion-forum-_f1_1-_m1_1")
         self.assertIn("due in Week 5", reply.body_text)
         self.assertIn("Example Instructor", reply.body_text)
@@ -603,8 +603,9 @@ class RestCrawlerTests(unittest.TestCase):
         messages = [p for p in pages if p.node_type == "discussion_message"]
         self.assertEqual(
             [m.content_id for m in messages],
-            ["discussion-forum-_f1_1-_10_1", "discussion-forum-_f1_1-_10_1-_10_2"],
+            ["discussion-forum-_f1_1-_10_1", "discussion-forum-_f1_1-_10_2"],
         )
+        self.assertEqual(messages[1].parent_id, "discussion-forum-_f1_1-_10_1")
         base = "/learn/api/v1/courses/_1_1/discussionboards/default/forums/"
         self.assertEqual(fetcher.calls.count(base + reply_10), 1)
         self.assertEqual(fetcher.calls.count(base + reply_20), 1)
@@ -664,6 +665,62 @@ class RestCrawlerTests(unittest.TestCase):
         self.assertEqual(crawler.rest_status["errors"], [])
         completeness = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
         self.assertTrue(completeness["safe_to_replace"], completeness)
+
+    def test_discussion_20_deep_reply_chain_keeps_bounded_ids_and_parent_links(self) -> None:
+        course_id = "_100_1"
+        forum_id = "_200_1"
+        msg_ids = [f"_{1000000000 + i}_1" for i in range(1, 21)]
+        replies = {
+            f"{forum_id}/messages/{msg_ids[i]}/replies": [
+                _message(msg_ids[i + 1], f"Reply {i + 2}", f"Body {i + 2}", children=1 if i + 2 < len(msg_ids) else 0)
+            ]
+            for i in range(len(msg_ids) - 1)
+        }
+        responses = _discussion_responses(
+            course_id,
+            [(forum_id, "Deep Chain Forum")],
+            messages={forum_id: [_message(msg_ids[0], "Root Post", "Body 1", children=1)]},
+            replies=replies,
+        )
+        crawler, _ = _scripted_crawler(responses, course_id=course_id)
+        pages = crawler.crawl()
+
+        messages = [p for p in pages if p.node_type == "discussion_message"]
+        self.assertEqual(len(messages), 20)
+        self.assertEqual(len({m.content_id for m in messages}), 20)
+        for msg in messages:
+            self.assertLessEqual(len(msg.content_id.encode("utf-8")), 180)
+        self.assertEqual(messages[0].parent_id, f"discussion-forum-{forum_id}")
+        for parent, child in zip(messages, messages[1:], strict=False):
+            self.assertEqual(child.parent_id, parent.content_id)
+
+    def test_discussion_long_valid_ids_are_deterministically_hashed(self) -> None:
+        course_id = "_100_1"
+        forum_id = f"_{'f' * 125}_1"
+        msg_id = f"_{'m' * 125}_1"
+        reply_id = f"_{'r' * 125}_1"
+        self.assertEqual(len(forum_id), 128)
+        self.assertEqual(len(msg_id), 128)
+        responses = _discussion_responses(
+            course_id,
+            [(forum_id, "Long ID Forum")],
+            messages={forum_id: [_message(msg_id, "Top", "Top body", children=1)]},
+            replies={f"{forum_id}/messages/{msg_id}/replies": [_message(reply_id, "Reply", "Reply body", children=0)]},
+        )
+        crawler1, _ = _scripted_crawler(responses, course_id=course_id)
+        crawler2, _ = _scripted_crawler(responses, course_id=course_id)
+        pages1 = crawler1.crawl()
+        pages2 = crawler2.crawl()
+
+        msgs1 = [p for p in pages1 if p.node_type == "discussion_message"]
+        msgs2 = [p for p in pages2 if p.node_type == "discussion_message"]
+        self.assertEqual(len(msgs1), 2)
+        self.assertEqual([m.content_id for m in msgs1], [m.content_id for m in msgs2])
+        for msg in msgs1:
+            self.assertTrue(msg.content_id.startswith("discussion-forum-sha256-"))
+            self.assertLessEqual(len(msg.content_id.encode("utf-8")), 180)
+        self.assertEqual(msgs1[0].parent_id, f"discussion-forum-{forum_id}")
+        self.assertEqual(msgs1[1].parent_id, msgs1[0].content_id)
 
     def test_books_and_tools_via_rest(self) -> None:
         # Panopto + Reading List (both allowStudents=true, Application type).
@@ -772,6 +829,82 @@ class RestCrawlerTests(unittest.TestCase):
         self.assertEqual(leaf.breadcrumbs, ["Top", "Middle", "Leaf"])
         self.assertEqual(leaf.parent_title, "Middle")
         self.assertEqual(leaf.parent_id, "_2_1")
+
+    def test_breadcrumbs_deep_reverse_ordered_parent_chain_avoids_recursion_error(self) -> None:
+        # Deepest-first 1,200-node linear parentId chain exceeds Python's default
+        # recursion limit (~1000) and must resolve iteratively with accurate metadata.
+        depth_count = 1200
+        nodes = [
+            _make_node(
+                f"_{i}_1",
+                f"Node {i}",
+                handler="resource/x-bb-folder",
+                parent_id=f"_{i - 1}_1" if i > 1 else None,
+            )
+            for i in range(depth_count, 0, -1)
+        ]
+        crawler, _ = _scripted_crawler(_recursive_response("_1_1", nodes), course_id="_1_1")
+        pages = crawler.crawl()
+
+        content_pages = [p for p in pages if p.node_type != "route"]
+        self.assertEqual(len(content_pages), depth_count)
+        self.assertEqual(crawler.rest_status["errors"], [])
+
+        by_id = {p.content_id: p for p in content_pages}
+        root = by_id["_1_1"]
+        self.assertEqual(root.depth, 0)
+        self.assertEqual(root.breadcrumbs, ["Node 1"])
+        self.assertIsNone(root.parent_id)
+        self.assertIsNone(root.parent_title)
+
+        mid = by_id["_600_1"]
+        self.assertEqual(mid.depth, 599)
+        self.assertEqual(mid.parent_id, "_599_1")
+        self.assertEqual(mid.parent_title, "Node 599")
+        self.assertEqual(mid.breadcrumbs[0], "Node 1")
+        self.assertEqual(mid.breadcrumbs[-1], "Node 600")
+        self.assertEqual(len(mid.breadcrumbs), 600)
+
+        leaf = by_id[f"_{depth_count}_1"]
+        self.assertEqual(leaf.depth, depth_count - 1)
+        self.assertEqual(leaf.parent_id, f"_{depth_count - 1}_1")
+        self.assertEqual(leaf.parent_title, f"Node {depth_count - 1}")
+        self.assertEqual(leaf.breadcrumbs, [f"Node {i}" for i in range(1, depth_count + 1)])
+
+        gate = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
+        self.assertTrue(gate["complete"], gate)
+
+    def test_breadcrumbs_cycle_and_reverse_boundary_parent_semantics(self) -> None:
+        # Reverse-ordered child before boundary-parent root must still preserve
+        # parent_title == parent_id on the cache hit for the boundary root.
+        boundary_nodes = [
+            _make_node("_2_1", "Child", handler="resource/x-bb-document", parent_id="_1_1"),
+            _make_node("_1_1", "Root Under Container", handler="resource/x-bb-folder", parent_id="_container_1"),
+        ]
+        crawler, _ = _scripted_crawler(_recursive_response("_1_1", boundary_nodes), course_id="_1_1")
+        pages = crawler.crawl()
+        by_id = {p.content_id: p for p in pages}
+        self.assertEqual(by_id["_1_1"].breadcrumbs, ["Root Under Container"])
+        self.assertEqual(by_id["_1_1"].depth, 0)
+        self.assertEqual(by_id["_1_1"].parent_title, "_container_1")
+        self.assertEqual(by_id["_2_1"].breadcrumbs, ["Root Under Container", "Child"])
+        self.assertEqual(by_id["_2_1"].depth, 1)
+        self.assertEqual(by_id["_2_1"].parent_title, "Root Under Container")
+        gate = evaluate_crawl_completeness(pages, {"rest": crawler.rest_status})
+        self.assertTrue(gate["complete"], gate)
+        self.assertEqual(gate["boundary_parent_ids"], ["_container_1"])
+
+        # Cyclic parentId graph must terminate cleanly and surface parent-cycle.
+        cycle_nodes = [
+            _make_node("_1_1", "Node A", handler="resource/x-bb-folder", parent_id="_2_1"),
+            _make_node("_2_1", "Node B", handler="resource/x-bb-folder", parent_id="_1_1"),
+        ]
+        cycle_crawler, _ = _scripted_crawler(_recursive_response("_1_1", cycle_nodes), course_id="_1_1")
+        cycle_pages = cycle_crawler.crawl()
+        self.assertEqual(cycle_crawler.rest_status["errors"], [])
+        cycle_gate = evaluate_crawl_completeness(cycle_pages, {"rest": cycle_crawler.rest_status})
+        self.assertFalse(cycle_gate["complete"])
+        self.assertIn("parent-cycle", cycle_gate["reasons"])
 
     def test_bucket_derived_from_breadcrumbs(self) -> None:
         # REST-derived pages flow through the same bucket logic as DOM pages.
