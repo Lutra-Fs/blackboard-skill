@@ -1,6 +1,8 @@
 # Repository style hooks for `prek` (or pre-commit). The Python hooks use the
-# system interpreter; the ruff and vulture hooks prefer `.venv/bin/<tool>` and
-# fall back to `uvx`, so a clone without a virtualenv still lints.
+# system interpreter; the pyrefly, ruff, and vulture hooks use
+# `.github/scripts/run_tool.sh`, which prefers `.venv/bin/<tool>` and falls
+# back to `uv run --with-requirements requirements-dev.txt`, so a clone without
+# a virtualenv still lints.
 # `prek install` installs both the pre-commit and commit-msg stages.
 default_install_hook_types: [pre-commit, commit-msg]
 

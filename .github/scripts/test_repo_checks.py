@@ -446,5 +446,137 @@ class CheckImportsTests(TempDirTestCase):
             self.assertEqual(check_imports.main(), 0)
 
 
+def pre_commit_hooks(config_text: str) -> dict[str, str]:
+    """Map hook ``id`` to its ``entry`` string in ``.pre-commit-config.yaml``."""
+    hooks: dict[str, str] = {}
+    current_id: str | None = None
+    for line in config_text.splitlines():
+        id_match = re.match(r"^\s*-\s+id:\s*(?P<id>\S+)\s*$", line)
+        if id_match is not None:
+            current_id = id_match.group("id")
+            continue
+        entry_match = re.match(r"^\s*entry:\s*(?P<entry>.+?)\s*$", line)
+        if entry_match is not None and current_id is not None:
+            hooks[current_id] = entry_match.group("entry")
+    return hooks
+
+
+class RunToolTests(TempDirTestCase):
+    RUN_TOOL = SCRIPTS_DIR / "run_tool.sh"
+
+    def make_stub(self, relative: str, label: str, *, exit_code: int = 0, executable: bool = True) -> Path:
+        script = (
+            "#!/bin/sh\n"
+            f"printf '%s\\n' '{label}'\n"
+            "for arg in \"$@\"; do\n"
+            "    printf '%s\\n' \"$arg\"\n"
+            "done\n"
+            f"exit {exit_code}\n"
+        )
+        path = self.write(relative, script)
+        path.chmod(0o755 if executable else 0o644)
+        return path
+
+    def invoke(self, *args: str, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+        if shutil.which("sh") is None:
+            self.skipTest("sh is not installed")
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        return subprocess.run(
+            [str(self.RUN_TOOL), *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_prefers_executable_venv_tool_with_all_arguments(self) -> None:
+        stub_bin = self.root / "bin"
+        self.make_stub(".venv/bin/mytool", "venv-mytool")
+        self.make_stub("bin/uv", "uv-fallback")
+        proc = self.invoke("mytool", "--flag", "arg with spaces", bin_dir=stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["venv-mytool", "--flag", "arg with spaces"])
+
+    def test_falls_back_to_uv_run_when_venv_is_absent(self) -> None:
+        stub_bin = self.root / "bin"
+        self.make_stub("bin/uv", "uv-fallback")
+        proc = self.invoke("mytool", "--flag", "arg with spaces", bin_dir=stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                "uv-fallback",
+                "run",
+                "--no-project",
+                "--with-requirements",
+                "requirements-dev.txt",
+                "mytool",
+                "--flag",
+                "arg with spaces",
+            ],
+        )
+
+    def test_falls_back_to_uv_run_when_venv_tool_is_not_executable(self) -> None:
+        stub_bin = self.root / "bin"
+        self.make_stub(".venv/bin/mytool", "venv-mytool", executable=False)
+        self.make_stub("bin/uv", "uv-fallback")
+        proc = self.invoke("mytool", "check", bin_dir=stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                "uv-fallback",
+                "run",
+                "--no-project",
+                "--with-requirements",
+                "requirements-dev.txt",
+                "mytool",
+                "check",
+            ],
+        )
+
+    def test_propagates_nonzero_exit_code_from_venv_tool(self) -> None:
+        stub_bin = self.root / "bin"
+        self.make_stub(".venv/bin/mytool", "venv-mytool", exit_code=7)
+        self.make_stub("bin/uv", "uv-fallback", exit_code=0)
+        proc = self.invoke("mytool", "check", bin_dir=stub_bin)
+        self.assertEqual(proc.returncode, 7)
+
+    def test_propagates_nonzero_exit_code_from_uv_fallback(self) -> None:
+        stub_bin = self.root / "bin"
+        self.make_stub("bin/uv", "uv-fallback", exit_code=9)
+        proc = self.invoke("mytool", "check", bin_dir=stub_bin)
+        self.assertEqual(proc.returncode, 9)
+
+
+class PreCommitConfigTests(unittest.TestCase):
+    def test_hooks_wire_to_github_scripts_entrypoints(self) -> None:
+        config_text = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hooks = pre_commit_hooks(config_text)
+        expected_prefixes = {
+            "check-docs": "python3 .github/scripts/check_docs.py",
+            "check-imports": "python3 .github/scripts/check_imports.py",
+            "test-repo-checks": "python3 .github/scripts/test_repo_checks.py",
+            "pyrefly": ".github/scripts/run_tool.sh pyrefly ",
+            "ruff": ".github/scripts/run_tool.sh ruff ",
+            "vulture": ".github/scripts/run_tool.sh vulture ",
+            "conventional-commit": "python3 .github/scripts/check_conventional_commit.py",
+        }
+        for hook_id, prefix in expected_prefixes.items():
+            with self.subTest(hook=hook_id):
+                self.assertIn(hook_id, hooks)
+                entry = hooks[hook_id]
+                if prefix.endswith(" "):
+                    self.assertTrue(entry.startswith(prefix), f"{hook_id} entry {entry!r} does not start with {prefix!r}")
+                else:
+                    self.assertEqual(entry, prefix)
+                script_match = re.search(r"\.github/scripts/\S+", entry)
+                self.assertIsNotNone(script_match, f"{hook_id} entry {entry!r} missing .github/scripts/ path")
+                assert script_match is not None
+                self.assertTrue((REPO_ROOT / script_match.group(0)).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
