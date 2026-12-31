@@ -2109,7 +2109,15 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertEqual(full_checks, 1)
 
         with self.subTest('panopto-discovery-only-retry'):
-            discovered = [pan.PanoptoLink(recording_url, course_root=self.root, link_title='Lecture 1')]
+            recording_urls = [
+                recording_url,
+                f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=22222222-2222-2222-2222-222222222222',
+                f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=33333333-3333-3333-3333-333333333333',
+            ]
+            discovered = [
+                pan.PanoptoLink(url, course_root=self.root, link_title=f'Lecture {idx}')
+                for idx, url in enumerate(recording_urls, start=1)
+            ]
             with patch.object(pan, 'discover_course_menu_panopto_links', return_value=discovered):
                 res, inits, full_checks = run_counted(
                     lambda: svc.fetch(
@@ -2123,7 +2131,9 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertEqual(inits, [True])
             self.assertEqual(full_checks, 1)
             with Store(self.root) as db:
-                self.assertIn(resource_id('panopto', recording_url), db.registered_resources())
+                registered = db.registered_resources()
+                for url in recording_urls:
+                    self.assertIn(resource_id('panopto', url), registered)
 
         with self.subTest('decided-only'):
             self.exclude([attachment_key], 'excluded for test')
@@ -2134,6 +2144,157 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             self.assertEqual(res['results'][0]['status'], 'exclude')
             self.assertEqual(inits, [True])
             self.assertEqual(full_checks, 1)
+
+    def test_panopto_discovery_batches_recording_registration_saves(self):
+        from blackboard import panopto_transcripts as pan, providers
+        from blackboard.archive_repository import ArchiveState
+        from blackboard.url_policy import canonical_ultra_course_url
+
+        self.capture()
+        discovery_url = canonical_ultra_course_url('_1_1', site_config=EXAMPLE_SITE)
+        discovery_key = resource_id('panopto-discovery', discovery_url)
+        recording_urls = [
+            f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id={idx:08x}-1111-1111-1111-111111111111'
+            for idx in range(1, 6)
+        ]
+        session = SimpleNamespace(
+            transport=lambda: (MagicMock(), MagicMock()),
+            runner=MagicMock(),
+            close=lambda: None,
+        )
+        orig_save = Store.save
+        provider = providers.PanoptoProvider()
+        archive = ArchiveState(self.root)
+        tree = archive.existing_tree
+        assert tree is not None
+        pages = archive.verify_snapshot(tree, verify_page_files=False)
+        snapshot = 'snap-1'
+
+        def count_expand_registration_saves(*, pass_db: bool, urls: list[str], dry_run: bool = False) -> tuple[int, list[dict[str, object]]]:
+            links = [
+                pan.PanoptoLink(url, course_root=self.root, link_title=f'Lecture {idx}')
+                for idx, url in enumerate(urls, start=1)
+            ]
+            # Prime cached discovery so expand only executes the registration block.
+            with Store(self.root, create=True) as prime_db:
+                dkey = prime_db.resource('panopto-discovery', discovery_url)
+                attempt = prime_db.start(dkey, snapshot)
+                prime_db.finish(attempt, 'complete', {
+                    'links': [{'url': pan.canonical_viewer_url(link.url, site_config=EXAMPLE_SITE),
+                               'title': link.link_title} for link in links],
+                })
+            ctx = providers.FetchContext(
+                root=self.root,
+                tree=tree,
+                site=EXAMPLE_SITE,
+                request=args(kind=['panopto'], resource=[discovery_key], dry_run=dry_run),
+                snapshot=snapshot,
+                pages=pages,
+                session_factory=lambda: session,
+            )
+            save_calls = 0
+
+            def wrapped_save(store_self, *a, **kw):
+                nonlocal save_calls
+                save_calls += 1
+                return orig_save(store_self, *a, **kw)
+
+            if pass_db:
+                with Store(self.root, create=True) as db:
+                    with patch.object(Store, 'save', wrapped_save):
+                        _, results = provider.expand(ctx, [], catalog={}, decisions={}, db=db)
+                    self.assertFalse(db._dirty)
+            else:
+                with patch.object(Store, 'save', wrapped_save):
+                    _, results = provider.expand(ctx, [], catalog={}, decisions={}, db=None)
+            return save_calls, results
+
+        with self.subTest('caller-supplied-db-batches-into-single-save'):
+            saves, results = count_expand_registration_saves(pass_db=True, urls=recording_urls)
+            self.assertEqual(saves, 1)
+            self.assertEqual(results, [{'resource_id': discovery_key, 'kind': 'panopto-discovery',
+                                        'url': discovery_url, 'status': 'complete'}])
+            with Store(self.root) as db:
+                registered = db.registered_resources()
+                for url in recording_urls:
+                    self.assertIn(resource_id('panopto', url), registered)
+
+        with self.subTest('reregistering-existing-recordings-triggers-zero-saves'):
+            saves, results = count_expand_registration_saves(pass_db=True, urls=recording_urls)
+            self.assertEqual(saves, 0)
+            self.assertEqual(results[0]['status'], 'complete')
+
+        with self.subTest('db-none-persists-all-recordings-with-single-save'):
+            more_urls = [
+                f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id={idx:08x}-2222-2222-2222-222222222222'
+                for idx in range(1, 5)
+            ]
+            saves, results = count_expand_registration_saves(pass_db=False, urls=more_urls)
+            self.assertEqual(saves, 1)
+            self.assertEqual(results[0]['status'], 'complete')
+            with Store(self.root) as db:
+                registered = db.registered_resources()
+                for url in more_urls:
+                    self.assertIn(resource_id('panopto', url), registered)
+
+        with self.subTest('dry-run-triggers-zero-saves'):
+            dry_urls = [
+                f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=99999999-3333-3333-3333-333333333333'
+            ]
+            saves, results = count_expand_registration_saves(pass_db=True, urls=dry_urls, dry_run=True)
+            self.assertEqual(saves, 0)
+            self.assertEqual(results[0]['status'], 'planned')
+            with Store(self.root) as db:
+                self.assertNotIn(resource_id('panopto', dry_urls[0]), db.registered_resources())
+
+        with self.subTest('fetch-discovery-only-retry-batches-registration-save'):
+            fresh_urls = [
+                f'{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id={idx:08x}-4444-4444-4444-444444444444'
+                for idx in range(1, 6)
+            ]
+            fresh_discovered = [
+                pan.PanoptoLink(url, course_root=self.root, link_title=f'Fresh {idx}')
+                for idx, url in enumerate(fresh_urls, start=1)
+            ]
+            save_calls_during_registration = 0
+            orig_expand = providers.PanoptoProvider.expand
+
+            def wrapped_expand(prov_self, *a, **kw):
+                nonlocal save_calls_during_registration
+                orig_finish = Store.finish
+                after_discovery_finish = False
+
+                def tracked_finish(store_self, *fa, **fkw):
+                    nonlocal after_discovery_finish
+                    res = orig_finish(store_self, *fa, **fkw)
+                    after_discovery_finish = True
+                    return res
+
+                def tracked_save(store_self, *sa, **skw):
+                    nonlocal save_calls_during_registration
+                    if after_discovery_finish:
+                        save_calls_during_registration += 1
+                    return orig_save(store_self, *sa, **skw)
+
+                with patch.object(Store, 'finish', tracked_finish), patch.object(Store, 'save', tracked_save):
+                    return orig_expand(prov_self, *a, **kw)
+
+            with (
+                patch.object(pan, 'discover_course_menu_panopto_links', return_value=fresh_discovered),
+                patch.object(providers.PanoptoProvider, 'expand', wrapped_expand),
+            ):
+                res = svc.fetch(
+                    self.root,
+                    args(kind=['panopto'], resource=[discovery_key], refresh=True),
+                    session,
+                    site_config=EXAMPLE_SITE,
+                )
+            self.assertEqual(res['outcome'], 'complete')
+            self.assertEqual(save_calls_during_registration, 1)
+            with Store(self.root) as db:
+                registered = db.registered_resources()
+                for url in fresh_urls:
+                    self.assertIn(resource_id('panopto', url), registered)
 
     def test_cli_fetch_loads_archive_state_and_store_once(self):
         from blackboard.archive_repository import ArchiveState
