@@ -1542,10 +1542,118 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
             with self.assertRaises(RateLimitedError) as ctx:
                 fetcher.fetch_json("https://example.com/1")
             self.assertEqual(ctx.exception.retry_after, 300.0)
-            with self.assertRaises(RateLimitedError):
+            self.assertEqual(ctx.exception.origin, "https://example.com")
+            with self.assertRaises(RateLimitedError) as ctx2:
                 fetcher.fetch_json("https://example.com/2")
+            self.assertEqual(ctx2.exception.origin, "https://example.com")
         mock_sleep.assert_not_called()
         self.assertEqual(len(mock.requests), 1)
+
+    def test_429_retry_after_on_one_origin_does_not_block_unrelated_origin(self) -> None:
+        seen_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if request.url.host == "93.184.216.34" and (request.url.port or 443) == 443:
+                return mock_response(429, headers={"Retry-After": "31"})
+            return mock_response(200, body=b"%PDF-1.4\nok\n%%EOF\n")
+
+        fetcher = HttpFetcher(transport=httpx.MockTransport(handler))
+        with tempfile.TemporaryDirectory() as tmp, patch("blackboard.safe_fetch.time.sleep") as mock_sleep:
+            with self.assertRaises(RateLimitedError) as ctx:
+                fetcher.download("https://93.184.216.34/doc.pdf", Path(tmp) / "a.pdf")
+            self.assertEqual(ctx.exception.retry_after, 31.0)
+            self.assertEqual(ctx.exception.origin, "https://93.184.216.34")
+
+            # Same origin (including explicit default port) fails fast without hitting transport.
+            for same_origin_url in ("https://93.184.216.34/other.pdf", "https://93.184.216.34:443/other.pdf"):
+                with self.assertRaises(RateLimitedError) as tripped_ctx:
+                    fetcher.download(same_origin_url, Path(tmp) / "a2.pdf")
+                self.assertEqual(tripped_ctx.exception.origin, "https://93.184.216.34")
+
+            # Unrelated origin and distinct port on the same host still succeed.
+            dest_b = Path(tmp) / "b.pdf"
+            fetcher.download("https://93.184.216.35/lecture.pdf", dest_b)
+            self.assertEqual(dest_b.read_bytes(), b"%PDF-1.4\nok\n%%EOF\n")
+
+            dest_port = Path(tmp) / "port.pdf"
+            fetcher.download("https://93.184.216.34:8443/doc.pdf", dest_port)
+            self.assertEqual(dest_port.read_bytes(), b"%PDF-1.4\nok\n%%EOF\n")
+
+        mock_sleep.assert_not_called()
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://93.184.216.34/doc.pdf",
+                "https://93.184.216.35/lecture.pdf",
+                "https://93.184.216.34:8443/doc.pdf",
+            ],
+        )
+
+    def test_redirect_hop_429_trips_only_redirect_target_origin(self) -> None:
+        from site_fixture import EXAMPLE_SITE
+
+        seen_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if str(request.url) == "https://learn.example.edu/bbcswebdav/xid-1":
+                return mock_response(302, headers={"Location": "https://93.184.216.34/redirected.pdf"})
+            if request.url.host == "93.184.216.34":
+                return mock_response(429, headers={"Retry-After": "31"})
+            return mock_response(200, body=b"%PDF-1.4\nok\n%%EOF\n")
+
+        fetcher = HttpFetcher(
+            auth_origin=EXAMPLE_SITE.origin,
+            site_config=EXAMPLE_SITE,
+            transport=httpx.MockTransport(handler),
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch("blackboard.safe_fetch.time.sleep"):
+            with self.assertRaises(RateLimitedError) as ctx:
+                fetcher.download("https://learn.example.edu/bbcswebdav/xid-1", Path(tmp) / "a.pdf")
+            self.assertEqual(ctx.exception.origin, "https://93.184.216.34")
+
+            # Blackboard origin was not tripped and still succeeds.
+            dest_bb = Path(tmp) / "b.pdf"
+            fetcher.download("https://learn.example.edu/bbcswebdav/xid-2", dest_bb)
+            self.assertEqual(dest_bb.read_bytes(), b"%PDF-1.4\nok\n%%EOF\n")
+
+            # Redirect target origin remains tripped and fails fast.
+            with self.assertRaises(RateLimitedError) as ctx2:
+                fetcher.download("https://93.184.216.34/another.pdf", Path(tmp) / "c.pdf")
+            self.assertEqual(ctx2.exception.origin, "https://93.184.216.34")
+
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://learn.example.edu/bbcswebdav/xid-1",
+                "https://93.184.216.34/redirected.pdf",
+                "https://learn.example.edu/bbcswebdav/xid-2",
+            ],
+        )
+
+    def test_per_origin_rate_limit_map_is_bounded_and_preserves_auth_origin(self) -> None:
+        from blackboard.safe_fetch import _RATE_LIMIT_MAX_ORIGINS
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return mock_response(429, headers={"Retry-After": "31"})
+
+        auth_origin = "https://learn.example.edu"
+        fetcher = HttpFetcher(auth_origin=auth_origin, transport=httpx.MockTransport(handler))
+        with patch("blackboard.safe_fetch.time.sleep"):
+            with self.assertRaises(RateLimitedError):
+                fetcher.fetch_json(f"{auth_origin}/api")
+            for idx in range(_RATE_LIMIT_MAX_ORIGINS + 10):
+                octet_c = idx // 250
+                octet_d = (idx % 250) + 1
+                with self.assertRaises(RateLimitedError):
+                    fetcher.fetch_json(f"https://93.184.{octet_c}.{octet_d}/doc.json")
+            self.assertLessEqual(len(fetcher._rate_limit_states), _RATE_LIMIT_MAX_ORIGINS)
+            # Auth origin breaker was preserved across external host eviction.
+            with self.assertRaises(RateLimitedError) as ctx:
+                fetcher.fetch_json(f"{auth_origin}/api2")
+            self.assertIn("circuit breaker open", str(ctx.exception))
+            self.assertEqual(ctx.exception.origin, auth_origin)
 
 
 if __name__ == "__main__":
