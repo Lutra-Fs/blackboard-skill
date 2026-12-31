@@ -220,11 +220,8 @@ class ArchiveState:
             if not markdown_path.is_file():
                 raise ArchiveIntegrityError(f"Published page markdown is missing: {markdown_path}")
             markdown = markdown_path.read_text(encoding="utf-8")
-            body = _markdown_section(markdown, "Body")
-            description = _markdown_section(markdown, "Description")
             expected_hash = str(source.get("page_text_sha256") or "")
-            if body == "No visible body text extracted." and expected_hash == sha256_text(""):
-                body = ""
+            body, description = _extract_page_texts(markdown, expected_body_hash=expected_hash)
             if not expected_hash or sha256_text(normalize_block(body)) != expected_hash:
                 raise ArchiveIntegrityError(f"Published page text hash mismatch: {page_dir}")
             expected_description_hash = str(source.get("description_text_sha256") or "")
@@ -433,6 +430,14 @@ class MetadataWriter:
     ) -> None:
         if not markdown.startswith(f"# {page.title}\n"):
             raise ArchiveIntegrityError(f"Staged page markdown failed validation: {page_dir / 'page.md'}")
+        extracted_body, extracted_description = _extract_page_texts(
+            markdown,
+            expected_body_hash=page_hash,
+        )
+        if sha256_text(normalize_block(extracted_body)) != page_hash:
+            raise ArchiveIntegrityError(f"Staged page body round-trip failed validation: {page_dir / 'page.md'}")
+        if sha256_text(normalize_block(extracted_description)) != description_hash:
+            raise ArchiveIntegrityError(f"Staged page description round-trip failed validation: {page_dir / 'page.md'}")
         if source.get("content_id") != page.content_id or source.get("page_text_sha256") != page_hash:
             raise ArchiveIntegrityError(f"Staged page source identity failed validation: {page_dir}")
         expected_description_hash = str(source.get("description_text_sha256") or "")
@@ -526,24 +531,98 @@ class MetadataWriter:
             f"- Breadcrumbs: {' > '.join(page.breadcrumbs)}",
             f"- Unresolved Embedded Assets: `{len(page.unresolved_assets)}`",
         ]
-        if page.description_text:
-            normalized_description = (
-                description_text if description_text is not None else normalize_block(page.description_text)
-            )
-            lines.extend(["", "## Description", "", normalized_description])
-        lines.extend(["", "## Body", "", text or "No visible body text extracted."])
+        normalized_description = (
+            description_text if description_text is not None else normalize_block(page.description_text)
+        )
+        body_content = text or "No visible body text extracted."
         metadata: list[str] = []
         if page.due_at:
             metadata.append(f"- Due ({self.site.display_timezone}): `{_local_due_display(page.due_at, self.site.display_timezone)}`")
             metadata.append(f"- Due (UTC source): `{page.due_at}`")
+        token = _section_boundary_token(
+            "\n".join(lines),
+            normalized_description,
+            body_content,
+            "\n".join(metadata),
+        )
+        if normalized_description:
+            lines.extend([
+                "",
+                "## Description",
+                "",
+                _section_start_marker("description", token),
+                normalized_description,
+                _section_end_marker("description", token),
+            ])
+        lines.extend([
+            "",
+            "## Body",
+            "",
+            _section_start_marker("body", token),
+            body_content,
+            _section_end_marker("body", token),
+        ])
         if metadata:
             lines.extend(["", "## Blackboard Metadata", "", *metadata])
-        lines.append("")
+        lines.extend(["", f"<!-- blackboard-section-boundary: {token} -->", ""])
         return "\n".join(lines)
+
+
+_SECTION_BOUNDARY_RE = re.compile(r"^<!-- blackboard-section-boundary: ([0-9a-f]+) -->$")
+
+
+def _section_boundary_token(*parts: str) -> str:
+    """Return a deterministic hex token guaranteed not to appear in any part."""
+    seed = "\0".join(parts)
+    counter = 0
+    while True:
+        candidate = sha256_text(f"{seed}\0{counter}")[:16]
+        if all(candidate not in part for part in parts):
+            return candidate
+        counter += 1
+
+
+def _section_start_marker(section_key: str, token: str) -> str:
+    return f"<!-- blackboard-section:{section_key}:start:{token} -->"
+
+
+def _section_end_marker(section_key: str, token: str) -> str:
+    return f"<!-- blackboard-section:{section_key}:end:{token} -->"
+
+
+def _extract_page_texts(markdown: str, *, expected_body_hash: str) -> tuple[str, str]:
+    """Extract normalized-ready body and description sections from ``page.md``."""
+    body = _markdown_section(markdown, "Body")
+    description = _markdown_section(markdown, "Description")
+    if body == "No visible body text extracted." and expected_body_hash == sha256_text(""):
+        body = ""
+    return body, description
 
 
 def _markdown_section(markdown: str, heading: str) -> str:
     """Read one generated ``##`` section without consuming later sections."""
+    trimmed = markdown.rstrip("\n")
+    last_line = trimmed.rsplit("\n", 1)[-1] if trimmed else ""
+    match = _SECTION_BOUNDARY_RE.match(last_line)
+    if match:
+        token = match.group(1)
+        section_key = heading.lower()
+        start_marker = f"\n{_section_start_marker(section_key, token)}\n"
+        end_marker = f"\n{_section_end_marker(section_key, token)}\n"
+        start_idx = markdown.find(start_marker)
+        if start_idx < 0:
+            return ""
+        content_start = start_idx + len(start_marker)
+        if markdown.find(start_marker, content_start) >= 0:
+            raise ArchiveIntegrityError(f"Duplicate {heading} section start marker in page markdown")
+        end_idx = markdown.find(end_marker, content_start)
+        if end_idx < 0:
+            raise ArchiveIntegrityError(f"Missing {heading} section end marker in page markdown")
+        if markdown.find(end_marker, end_idx + len(end_marker)) >= 0:
+            raise ArchiveIntegrityError(f"Duplicate {heading} section end marker in page markdown")
+        return markdown[content_start:end_idx]
+
+    # Legacy fallback for archives written before collision-proof section markers.
     marker = f"\n## {heading}\n\n"
     if marker not in markdown:
         return ""
