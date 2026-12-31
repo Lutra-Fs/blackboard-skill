@@ -22,7 +22,7 @@ VIDEO_HOSTS = frozenset({
 
 def require_blackboard_id(value: str, *, label: str = "Blackboard id") -> str:
     value = (value or "").strip()
-    if not re.fullmatch(r"_[A-Za-z0-9-]+_\d+", value):
+    if not re.fullmatch(r"_[A-Za-z0-9][A-Za-z0-9_-]*_\d+", value):
         raise ValueError(f"Invalid {label}: {value!r}")
     return value
 

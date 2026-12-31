@@ -12,6 +12,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse, urlsplit
 
+from .archive_io import ArchiveIntegrityError, safe_path_component, strip_unsafe_filename_chars
 from .bbml import classify_content_handler, parse_body
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
@@ -151,8 +152,13 @@ class RestCrawler:
         pages: list[Page] = []
         route_title = _route_title("announcements")
         for item in results:
-            ann_id = str(item.get("id") or "").strip()
-            if not ann_id:
+            raw_ann_id = str(item.get("id") or "").strip()
+            if not raw_ann_id:
+                continue
+            try:
+                ann_id = require_blackboard_id(raw_ann_id, label="Blackboard announcement id")
+            except ValueError as exc:
+                errors.append({"phase": "announcements", "error": str(exc)})
                 continue
             title = str(item.get("title") or ann_id).strip()
             body_html = item.get("body") if isinstance(item.get("body"), str) else ""
@@ -184,8 +190,13 @@ class RestCrawler:
         pages: list[Page] = []
         route_title = _route_title("calendar")
         for item in results:
-            cal_id = str(item.get("id") or "").strip()
-            if not cal_id:
+            raw_cal_id = str(item.get("id") or "").strip()
+            if not raw_cal_id:
+                continue
+            try:
+                cal_id = require_blackboard_id(raw_cal_id, label="Blackboard calendar id")
+            except ValueError as exc:
+                errors.append({"phase": "calendar", "error": str(exc)})
                 continue
             title = str(item.get("title") or cal_id).strip()
             cal_type = str(item.get("calendarType") or "").strip()
@@ -371,13 +382,34 @@ class RestCrawler:
             availability = placement.get("availability")
             if isinstance(availability, dict) and str(availability.get("available") or "").lower() != "yes":
                 continue
-            placement_id = normalize_inline(str(placement.get("id") or ""))
-            handle = normalize_inline(str(placement.get("handle") or ""))
+            raw_placement_id = str(placement.get("id") or "")
+            raw_handle = str(placement.get("handle") or "")
+            placement_id = normalize_inline(raw_placement_id)
+            handle = normalize_inline(raw_handle)
             launch_link = str(placement.get("launchLink") or "")
             launch_url = build_lti_launch_url(launch_link, self.course_id, site_config=self.site)
             if not handle or launch_url is None:
                 continue
-            content_id = f"ultra-lti-{placement_id}" if placement_id else f"ultra-lti-{handle}"
+            try:
+                if placement_id:
+                    safe_placement_id = _validate_lti_identifier(
+                        raw_placement_id, label="Blackboard LTI placement id"
+                    )
+                    content_id = safe_path_component(
+                        f"ultra-lti-{safe_placement_id}", label="Blackboard LTI content id"
+                    )
+                    placement_id = safe_placement_id
+                else:
+                    safe_handle = _validate_lti_identifier(
+                        raw_handle, label="Blackboard LTI handle"
+                    )
+                    content_id = safe_path_component(
+                        f"ultra-lti-{safe_handle}", label="Blackboard LTI content id"
+                    )
+                    handle = safe_handle
+            except (ArchiveIntegrityError, ValueError) as exc:
+                errors.append({"phase": "books_and_tools", "error": str(exc)})
+                continue
             title = normalize_inline(str(placement.get("name") or handle)) or handle
             description = normalize_inline(str(placement.get("description") or ""))
             provider_url = str(placement.get("url") or "").strip()
@@ -432,11 +464,19 @@ class RestCrawler:
         if not results:
             return
 
-        id_to_node: dict[str, dict[str, Any]] = {
-            str(node.get("id")): node
-            for node in results
-            if node.get("id")
-        }
+        valid_nodes: list[tuple[str, dict[str, Any]]] = []
+        id_to_node: dict[str, dict[str, Any]] = {}
+        for node in results:
+            raw_id = str(node.get("id") or "").strip()
+            if not raw_id:
+                continue
+            try:
+                content_id = require_blackboard_id(raw_id, label="Blackboard content id")
+            except ValueError as exc:
+                errors.append({"phase": "contents-recursive", "error": str(exc)})
+                continue
+            valid_nodes.append((content_id, node))
+            id_to_node.setdefault(content_id, node)
 
         # The attachments endpoint returns HTTP 400 for Ultra document nodes on this
         # Blackboard instance, so it is queried only for x-bb-file nodes; document
@@ -487,11 +527,8 @@ class RestCrawler:
             breadcrumb_cache[nid] = crumbs
             return crumbs, len(crumbs) - 1, parent_title
 
-        for node in results:
-            content_id = str(node.get("id") or "")
-            if not content_id:
-                continue
-            title = id_to_title.get(content_id, content_id)
+        for content_id, node in valid_nodes:
+            title = str(node.get("title") or content_id).strip()
             crumbs, depth, parent_title = breadcrumbs_for(content_id)
             parent_id = node.get("parentId") or None
             handler_id = _handler_id(node)
@@ -803,6 +840,16 @@ class RestError(RuntimeError):
     def __init__(self, message: str, *, http_status: int | None = None) -> None:
         super().__init__(message)
         self.http_status = http_status
+
+
+def _validate_lti_identifier(raw_value: str, *, label: str) -> str:
+    """Validate an LTI placement ID or handle for safe use in page content IDs."""
+    if strip_unsafe_filename_chars(raw_value) != raw_value:
+        raise ValueError(f"Invalid {label}: {raw_value!r}")
+    value = normalize_inline(raw_value)
+    if ".." in value:
+        raise ValueError(f"Invalid {label}: {raw_value!r}")
+    return safe_path_component(value, label=label)
 
 
 def _handler_id(node: dict[str, Any]) -> str | None:
