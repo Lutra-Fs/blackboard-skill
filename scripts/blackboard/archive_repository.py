@@ -313,68 +313,72 @@ class MetadataWriter:
             )
         staging_root.mkdir(parents=True, exist_ok=False)
 
-        for page in pages:
-            text = normalize_block(page.body_text)
-            description_text = normalize_block(page.description_text)
-            page_hash = sha256_text(text)
-            description_hash = sha256_text(description_text)
-            if page.content_id not in self.state.old_hashes:
-                new_pages += 1
-            elif self.state.old_hashes.get(page.content_id) != page_hash:
-                changed_pages += 1
+        try:
+            for page in pages:
+                text = normalize_block(page.body_text)
+                description_text = normalize_block(page.description_text)
+                page_hash = sha256_text(text)
+                description_hash = sha256_text(description_text)
+                if page.content_id not in self.state.old_hashes:
+                    new_pages += 1
+                elif self.state.old_hashes.get(page.content_id) != page_hash:
+                    changed_pages += 1
 
-            content_id = safe_path_component(page.content_id, label="Blackboard content id")
-            page_dir = published_root / "pages" / content_id
-            staged_page_dir = staging_root / "pages" / content_id
-            source = self._source_for(page, page_hash, description_hash=description_hash)
-            links = {
-                "attachments": [attachment.to_dict() for attachment in page.attachments],
-                "child_pages": page.child_links,
-                "external_links": page.external_links,
-                "unresolved_embedded_assets": page.unresolved_assets,
+                content_id = safe_path_component(page.content_id, label="Blackboard content id")
+                page_dir = published_root / "pages" / content_id
+                staged_page_dir = staging_root / "pages" / content_id
+                source = self._source_for(page, page_hash, description_hash=description_hash)
+                links = {
+                    "attachments": [attachment.to_dict() for attachment in page.attachments],
+                    "child_pages": page.child_links,
+                    "external_links": page.external_links,
+                    "unresolved_embedded_assets": page.unresolved_assets,
+                }
+                markdown = self._page_markdown(page, text, description_text=description_text)
+                self._validate_staged_page(
+                    page,
+                    page_hash,
+                    description_hash,
+                    staged_page_dir,
+                    markdown=markdown,
+                    source=source,
+                    links=links,
+                )
+                staged_page_dir.mkdir(parents=True, exist_ok=False)
+                # Staging is private and unpublished until os.replace(staging_root, published_root),
+                # so direct writes avoid thousands of redundant per-file fsync() calls on APFS/iCloud.
+                (staged_page_dir / "page.md").write_text(markdown, encoding="utf-8")
+                with (staged_page_dir / "links.json").open("w", encoding="utf-8") as handle:
+                    json.dump(links, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                with (staged_page_dir / "source.json").open("w", encoding="utf-8") as handle:
+                    json.dump(source, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                nodes.append(self._node_for(page, page_hash, page_dir, source=source, links=links))
+
+            nodes.sort(key=lambda node: (node.get("breadcrumbs") or [], node.get("title") or ""))
+            tree_payload = {
+                "schema_version": 2,
+                "course_id": self.course_id,
+                "site_origin": self.site.origin,
+                "site_config": self.site.to_dict(),
+                "run_id": self.run_id,
+                "generation_id": self.generation_id,
+                "generated_at": utc_now_iso(),
+                "previous_snapshot": self.state.existing_tree.get("generation_id"),
+                "generator": "scripts/blackboard_cli.py",
+                "crawl": crawl_status,
+                "nodes": nodes,
             }
-            markdown = self._page_markdown(page, text, description_text=description_text)
-            self._validate_staged_page(
-                page,
-                page_hash,
-                description_hash,
-                staged_page_dir,
-                markdown=markdown,
-                source=source,
-                links=links,
-            )
-            staged_page_dir.mkdir(parents=True, exist_ok=False)
-            # Staging is private and unpublished until os.replace(staging_root, published_root),
-            # so direct writes avoid thousands of redundant per-file fsync() calls on APFS/iCloud.
-            (staged_page_dir / "page.md").write_text(markdown, encoding="utf-8")
-            with (staged_page_dir / "links.json").open("w", encoding="utf-8") as handle:
-                json.dump(links, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            with (staged_page_dir / "source.json").open("w", encoding="utf-8") as handle:
-                json.dump(source, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            nodes.append(self._node_for(page, page_hash, page_dir, source=source, links=links))
-
-        nodes.sort(key=lambda node: (node.get("breadcrumbs") or [], node.get("title") or ""))
-        tree_payload = {
-            "schema_version": 2,
-            "course_id": self.course_id,
-            "site_origin": self.site.origin,
-            "site_config": self.site.to_dict(),
-            "run_id": self.run_id,
-            "generation_id": self.generation_id,
-            "generated_at": utc_now_iso(),
-            "previous_snapshot": self.state.existing_tree.get("generation_id"),
-            "generator": "scripts/blackboard_cli.py",
-            "crawl": crawl_status,
-            "nodes": nodes,
-        }
-        if not safe_to_replace:
-            tree_payload["rejected_as_shallow"] = True
-            tree_payload["preserved_course_tree"] = str(self.state.course_tree_path)
-        atomic_write_json(staging_root / "course-tree.json", tree_payload)
-        self.state.blackboard_root.mkdir(parents=True, exist_ok=True)
-        os.replace(staging_root, published_root)
+            if not safe_to_replace:
+                tree_payload["rejected_as_shallow"] = True
+                tree_payload["preserved_course_tree"] = str(self.state.course_tree_path)
+            atomic_write_json(staging_root / "course-tree.json", tree_payload)
+            self.state.blackboard_root.mkdir(parents=True, exist_ok=True)
+            os.replace(staging_root, published_root)
+        except BaseException:
+            shutil.rmtree(staging_root, ignore_errors=True)
+            raise
         fsync_directory(published_root.parent)
         self.last_generation_id = self.generation_id
         self.last_tree_payload = tree_payload

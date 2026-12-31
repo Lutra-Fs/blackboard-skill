@@ -918,3 +918,40 @@ def test_secret_key_cache_preserves_non_string_dict_keys():
     assert is_secret_key.cache_info().hits == 1
     assert is_secret_key.cache_info().maxsize == 4096
 
+
+def test_write_page_artifacts_cleans_up_staging_dir_on_error(tmp_path):
+    state = ArchiveState(tmp_path)
+    gen_dir = tmp_path / "_blackboard" / "generations"
+
+    bad_page = Page(
+        content_id="x" * 260,
+        title="Overlong ID",
+        parent_title=None,
+        parent_id=None,
+        depth=0,
+        breadcrumbs=["Overlong ID"],
+        url="https://learn.example.edu/ultra/courses/_1_1/outline",
+        body_text="body",
+    )
+    writer = MetadataWriter(state, "_1_1", run_id="gen-overlong", site_config=EXAMPLE_SITE)
+    with pytest.raises(ArchiveIntegrityError):
+        writer.write_page_artifacts([bad_page], {"safe_to_replace": True})
+    assert not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
+
+    ok_page = Page(
+        content_id="_1_1",
+        title="Good Page",
+        parent_title=None,
+        parent_id=None,
+        depth=0,
+        breadcrumbs=["Good Page"],
+        url="https://learn.example.edu/ultra/courses/_1_1/outline",
+        body_text="body",
+    )
+    writer2 = MetadataWriter(state, "_1_1", run_id="gen-oserror", site_config=EXAMPLE_SITE)
+    with patch.object(archive_repository.os, "replace", side_effect=OSError("simulated replace failure")):
+        with pytest.raises(OSError, match="simulated replace failure"):
+            writer2.write_page_artifacts([ok_page], {"safe_to_replace": True})
+    assert not [p for p in gen_dir.iterdir() if p.name.endswith(".staging")]
+
+
