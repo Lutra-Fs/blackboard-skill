@@ -1656,5 +1656,96 @@ class RateLimitKeepAliveAndDnsCacheTests(unittest.TestCase):
             self.assertEqual(ctx.exception.origin, auth_origin)
 
 
+class FetchTextTests(unittest.TestCase):
+    def test_fetch_text_enforces_url_policy_on_initial_and_redirect_targets(self) -> None:
+        mock = ScriptedTransport(mock_response(200, body=b"<html>ok</html>"))
+        fetcher = HttpFetcher(auth_origin="https://learn.example.edu", transport=mock.transport)
+        with self.assertRaises(FetchError):
+            fetcher.fetch_text(
+                "https://evil.example/courseMenu.jsp",
+                url_policy=lambda u: u.startswith("https://learn.example.edu/"),
+            )
+        self.assertEqual(mock.requests, [])
+
+        redirect_mock = ScriptedTransport(
+            mock_response(302, headers={"Location": "https://evil.example/redirect"}),
+        )
+        redirect_fetcher = HttpFetcher(auth_origin="https://learn.example.edu", transport=redirect_mock.transport)
+        with self.assertRaises(FetchError) as ctx:
+            redirect_fetcher.fetch_text(
+                "https://learn.example.edu/webapps/blackboard/content/courseMenu.jsp?course_id=_1_1",
+                url_policy=lambda u: u.startswith("https://learn.example.edu/"),
+            )
+        self.assertEqual(ctx.exception.code, "redirect_rejected")
+        self.assertEqual(len(redirect_mock.requests), 1)
+
+    def test_fetch_text_enforces_byte_limits_and_decodes_gzip(self) -> None:
+        html = "<html><body><a href='/webapps/blackboard/execute/blti/launchPlacement'>Panopto — café</a></body></html>"
+        compressed = gzip.compress(html.encode("utf-8"))
+        mock = ScriptedTransport(
+            mock_response(
+                200,
+                body=compressed,
+                headers={"Content-Encoding": "gzip", "Content-Type": "text/html; charset=utf-8"},
+            ),
+        )
+        fetcher = HttpFetcher(auth_origin="https://learn.example.edu", transport=mock.transport)
+        self.assertEqual(
+            fetcher.fetch_text(
+                "https://learn.example.edu/webapps/blackboard/content/courseMenu.jsp?course_id=_1_1",
+                url_policy=lambda u: u.startswith("https://learn.example.edu/"),
+            ),
+            html,
+        )
+        self.assertEqual(mock.requests[0].headers.get("Accept-Encoding"), "gzip")
+
+        # Decoded gzip size exceeding max_bytes raises FetchError.
+        bomb = gzip.compress(b"A" * 4096)
+        mock_overflow = ScriptedTransport(
+            mock_response(200, body=bomb, headers={"Content-Encoding": "gzip"}),
+        )
+        fetcher_overflow = HttpFetcher(auth_origin="https://learn.example.edu", transport=mock_overflow.transport)
+        with self.assertRaises(FetchError) as ctx:
+            fetcher_overflow.fetch_text(
+                "https://learn.example.edu/webapps/blackboard/content/courseMenu.jsp",
+                url_policy=lambda u: True,
+                max_bytes=256,
+            )
+        self.assertIn("size limit", str(ctx.exception))
+
+        # Per-call max_bytes cannot weaken instance max_bytes and must be positive.
+        mock_cap = ScriptedTransport(mock_response(200, body=b"x" * 200))
+        fetcher_cap = HttpFetcher(max_bytes=100, auth_origin="https://learn.example.edu", transport=mock_cap.transport)
+        with self.assertRaises(FetchError):
+            fetcher_cap.fetch_text(
+                "https://learn.example.edu/webapps/blackboard/content/courseMenu.jsp",
+                url_policy=lambda u: True,
+                max_bytes=1024,
+            )
+        with self.assertRaises(ValueError):
+            fetcher_cap.fetch_text("https://learn.example.edu/page", url_policy=lambda u: True, max_bytes=0)
+
+    def test_fetch_text_raises_session_required_on_401_login_redirect_and_missing_cookies(self) -> None:
+        origin = "https://learn.example.edu"
+        menu_url = f"{origin}/webapps/blackboard/content/courseMenu.jsp?course_id=_1_1"
+        for reply in (
+            mock_response(401),
+            mock_response(302, headers={"Location": f"{origin}/webapps/login/"}),
+            mock_response(302, headers={"Location": f"{origin}/ultra?new_loc=/webapps/blackboard/content/courseMenu.jsp"}),
+        ):
+            with self.subTest(status=reply.status_code, loc=reply.headers.get("Location")):
+                fetcher = HttpFetcher(auth_origin=origin, transport=ScriptedTransport(reply).transport)
+                with self.assertRaises(SessionRequired):
+                    fetcher.fetch_text(menu_url, url_policy=lambda u: u.startswith(origin))
+
+        empty_store = MagicMock()
+        empty_store.cookie_header.return_value = ""
+        mock = ScriptedTransport(mock_response(200, body=b"never"))
+        fetcher = HttpFetcher(cookie_store=empty_store, auth_origin=origin, transport=mock.transport)
+        with self.assertRaises(SessionRequired):
+            fetcher.fetch_text(menu_url, url_policy=lambda u: u.startswith(origin))
+        self.assertEqual(mock.requests, [])
+
+
 if __name__ == "__main__":
     unittest.main()

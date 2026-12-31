@@ -516,6 +516,161 @@ class NodeJsScriptExecutionTests(unittest.TestCase):
         self.assertEqual(cli.traces[0]["sleeps"], [250, 250])
         self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(EXAMPLE_SITE)), ".ASPXAUTH=fresh")
 
+    def test_panopto_tool_links_captures_cookies_inline_in_single_script(self) -> None:
+        harness = f"""
+        let virtualNow = 1000;
+        Date.now = () => virtualNow;
+        global.setTimeout = (fn, ms) => {{ __trace.sleeps.push(ms); virtualNow += ms; fn(); }};
+        const reads = [
+          {{ url: {json.dumps(self.panopto_launch)}, title: "Launch", links: [], iframes: [] }},
+          {{ url: {json.dumps(self.recording_url)}, title: "Lecture 1", links: [], iframes: [] }},
+        ];
+        global.taskSpace = async () => ({{
+          page: () => ({{
+            goto: async (u) => {{ __trace.gotos.push(u); }},
+            evaluate: async () => {{ __trace.evals += 1; return JSON.stringify(reads.shift()); }},
+            cdp: async (method, params) => {{
+              __trace.cdpCalls.push({{ method, urls: params.urls }});
+              return {{
+                cookies: [{{ name: ".ASPXAUTH", value: "lti-inline", domain: "example.au.panopto.com", path: "/", secure: true }}],
+              }};
+            }},
+          }}),
+        }});
+        """
+        cli = _NodeBackedEgoCli(harness)
+        browser = BrowserSession(session="t")
+        store = CookieStore(browser, domains=EXAMPLE_SITE.cookie_origins())
+        with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
+             patch.object(browser_backend, "_run_cli", side_effect=cli):
+            links = pan.resolve_panopto_tool_links(
+                browser,
+                self.root,
+                self.panopto_launch,
+                wait_seconds=2.0,
+                retry_count=2,
+                site_config=EXAMPLE_SITE,
+                cookie_store=store,
+            )
+        self.assertEqual(len(cli.calls), 1)
+        self.assertEqual([l.url for l in links], [self.recording_url])
+        self.assertEqual(len(cli.traces[0]["cdpCalls"]), 1)
+        self.assertEqual(
+            store.cached_cookie_header(pan.delivery_info_url(EXAMPLE_SITE)),
+            ".ASPXAUTH=lti-inline",
+        )
+
+
+class PanoptoExpandSubprocessRegressionTests(unittest.TestCase):
+    """Verify PanoptoProvider.expand spawns 0/1/1 ego-browser subprocesses across scenarios."""
+
+    def test_expand_subprocess_counts_for_empty_archived_and_menu_discovered_courses(self) -> None:
+        from blackboard.sync_models import Page
+        from http_fixture import ScriptedTransport, mock_response
+
+        launch_url = f"{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1"
+        viewer_url = f"{EXAMPLE_SITE.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-expand-1"
+        warm_bb_cookies = [
+            {"name": "BbRouter", "value": "bb-1", "domain": "learn.example.edu", "path": "/", "secure": True},
+        ]
+        minted_panopto_cookies = [
+            *warm_bb_cookies,
+            {"name": ".ASPXAUTH", "value": "panopto-fresh", "domain": "example.au.panopto.com", "path": "/", "secure": True},
+        ]
+
+        scenarios = (
+            ("empty-course", [], [mock_response(200, body=b"<html><body><a href='/home'>Home</a></body></html>"), mock_response(200, body=b'{"results": []}')], 0, 0),
+            (
+                "archived-tool",
+                [Page("p1", "Panopto", None, None, 0, ["Panopto"], "", "", external_links=[
+                    {"text": "Panopto", "href": launch_url, "kind": "lti_launch", "handle": "panopto", "placement_id": "_1173_1"},
+                ])],
+                [],
+                1,
+                1,
+            ),
+            (
+                "menu-discovered-tool",
+                [],
+                [
+                    mock_response(404, body=b"Not Found"),
+                    mock_response(200, body=json.dumps({
+                        "results": [{
+                            "id": "_1173_1",
+                            "name": "Panopto",
+                            "handle": "panopto",
+                            "allowStudents": True,
+                            "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1",
+                        }],
+                    }).encode("utf-8")),
+                ],
+                1,
+                1,
+            ),
+        )
+
+        for name, pages, responses, expected_subprocesses, expected_links in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cli_calls = 0
+
+                def fake_cli(cmd, *, timeout, input_text=None):
+                    nonlocal cli_calls
+                    cli_calls += 1
+                    return _marker({
+                        "ok": True,
+                        "settled": True,
+                        "value": {"url": viewer_url, "title": "Lecture 1", "links": []},
+                        "cookies": minted_panopto_cookies,
+                    })
+
+                browser = BrowserSession(session="bench")
+                store = CookieStore(browser, domains=EXAMPLE_SITE.cookie_origins())
+                store.update(warm_bb_cookies)
+                transport = ScriptedTransport(*responses) if responses else ScriptedTransport()
+                fetcher = HttpFetcher(
+                    cookie_store=store,
+                    auth_origin=EXAMPLE_SITE.origin,
+                    site_config=EXAMPLE_SITE,
+                    transport=transport.transport,
+                )
+                refresh_calls = 0
+
+                def fake_refresh(store=store):
+                    nonlocal refresh_calls
+                    refresh_calls += 1
+                    store.refresh()
+
+                session = SimpleNamespace(
+                    transport=lambda browser=browser, fetcher=fetcher: (browser, fetcher),
+                    refresh_credentials=fake_refresh,
+                )
+                ctx = providers.FetchContext(
+                    root=root,
+                    tree={"course_id": "_9007_1"},
+                    pages=pages,
+                    site=EXAMPLE_SITE,
+                    request=FetchRequest(kinds=("panopto",)),
+                    snapshot="snap-1",
+                    session_factory=lambda session=session: session,
+                )
+                try:
+                    with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
+                         patch.object(browser_backend, "_run_cli", side_effect=fake_cli):
+                        items, results = providers.PanoptoProvider().expand(ctx, [], catalog={}, decisions={})
+                finally:
+                    fetcher.close()
+
+                self.assertEqual(cli_calls, expected_subprocesses)
+                self.assertEqual(refresh_calls, 0)
+                self.assertEqual(len(items), expected_links)
+                self.assertEqual(results, [])
+                if expected_links:
+                    self.assertEqual(
+                        store.cached_cookie_header(pan.delivery_info_url(EXAMPLE_SITE)),
+                        ".ASPXAUTH=panopto-fresh",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

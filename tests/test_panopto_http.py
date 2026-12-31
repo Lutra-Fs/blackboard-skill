@@ -937,5 +937,274 @@ class PanoptoProviderBuildTests(unittest.TestCase):
             self.assertEqual(saved_data, {"Delivery": {"ok": True}})
 
 
+class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.site = EXAMPLE_SITE
+        self.classic_launch = (
+            f"{self.site.origin}/webapps/blackboard/execute/blti/launchPlacement"
+            "?blti_placement_id=_1173_1&course_id=_9007_1"
+        )
+        self.tool_id_launch = (
+            f"{self.site.origin}/webapps/blackboard/content/launchLink.jsp"
+            "?course_id=_9007_1&tool_id=_8082_1"
+        )
+        self.ultra_launch = (
+            f"{self.site.origin}/webapps/blackboard/execute/blti/launchPlacement"
+            "?blti_placement_id=_2200_1&course_id=_9007_1&from_ultra=true"
+        )
+        self.recording_url = f"{self.site.panopto_origin}/Panopto/Pages/Viewer.aspx?id=rec-menu-1"
+
+    def test_python_menu_parsers_match_course_menu_rules_and_deduplicate_order(self) -> None:
+        classic_html = """
+        <html><body>
+          <ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=_9007_1">Course Content</a></li>
+            <li><a href="/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1&amp;course_id=_9007_1">
+              <span>Panopto</span>  Video
+            </a></li>
+            <li><a href="webapps/blackboard/content/launchLink.jsp?course_id=_9007_1&amp;tool_id=_8082_1">Lecture Recordings</a></li>
+            <li><a href="http://[::1">Panopto Broken</a></li>
+            <li><a href="">Panopto Empty</a></li>
+            <li><a href="javascript:void(0)">Panopto JS</a></li>
+          </ul>
+        </body></html>
+        """
+        ultra_payload = {
+            "results": [
+                {
+                    "id": "_1173_1",
+                    "name": "Panopto Duplicate",
+                    "handle": "panopto",
+                    "allowStudents": True,
+                    "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1",
+                },
+                {
+                    "id": "_9999_1",
+                    "name": "Panopto Staff Only",
+                    "handle": "panopto",
+                    "allowStudents": False,
+                    "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_9999_1",
+                },
+                {
+                    "id": "_2200_1",
+                    "name": "Lecture Capture",
+                    "handle": "panopto_lti",
+                    "allowStudents": True,
+                    "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_2200_1",
+                },
+                {
+                    "id": "_3300_1",
+                    "name": "Reading List",
+                    "handle": "leganto_reading_list",
+                    "allowStudents": True,
+                    "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_3300_1",
+                },
+            ]
+        }
+        classic_tools = pan.parse_classic_course_menu_panopto_tools(classic_html, site_config=self.site)
+        self.assertEqual(
+            [(t["text"], t["href"], t["source"]) for t in classic_tools],
+            [
+                ("Panopto Video", self.classic_launch, "classic-course-menu"),
+                ("Lecture Recordings", self.tool_id_launch, "classic-course-menu"),
+                ("Panopto Broken", "", "classic-course-menu"),
+                ("Panopto Empty", "", "classic-course-menu"),
+                ("Panopto JS", "javascript:void(0)", "classic-course-menu"),
+            ],
+        )
+
+        ultra_tools = pan.parse_ultra_lti_panopto_tools(ultra_payload, course_id="_9007_1", site_config=self.site)
+        self.assertEqual(
+            [(t["text"], t["href"], t["placementId"], t["source"]) for t in ultra_tools],
+            [
+                (
+                    "Panopto Duplicate",
+                    f"{self.site.origin}/webapps/blackboard/execute/blti/launchPlacement"
+                    "?blti_placement_id=_1173_1&course_id=_9007_1&from_ultra=true",
+                    "_1173_1",
+                    "ultra-books-and-tools",
+                ),
+                ("Lecture Capture", self.ultra_launch, "_2200_1", "ultra-books-and-tools"),
+            ],
+        )
+
+        # Deduplication preserves classic-before-ultra order and drops empty hrefs.
+        fetcher = SimpleNamespace(
+            fetch_text=MagicMock(return_value=classic_html),
+            fetch_json=MagicMock(return_value={
+                "results": [
+                    {
+                        "id": "_1173_1",
+                        "name": "Panopto",
+                        "handle": "panopto",
+                        "allowStudents": True,
+                        "launchLink": f"{self.classic_launch}",
+                    },
+                    {
+                        "id": "_2200_1",
+                        "name": "Lecture Capture",
+                        "handle": "panopto_lti",
+                        "allowStudents": True,
+                        "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_2200_1",
+                    },
+                ]
+            }),
+        )
+        combined = pan._discover_course_menu_panopto_tools_http(fetcher, course_id="_9007_1", site_config=self.site)
+        self.assertEqual(
+            [t["href"] for t in combined],
+            [
+                self.classic_launch,
+                self.tool_id_launch,
+                "javascript:void(0)",
+                f"{self.classic_launch}&from_ultra=true",
+                self.ultra_launch,
+            ],
+        )
+        # Origin policy must be passed to both HTTP requests.
+        self.assertEqual(fetcher.fetch_text.call_args.kwargs["url_policy"], self.site.matches_origin)
+        self.assertEqual(fetcher.fetch_json.call_args.kwargs["url_policy"], self.site.matches_origin)
+
+    def test_http_menu_discovery_degrades_gracefully_on_404_and_propagates_session_required(self) -> None:
+        from blackboard.safe_fetch import FetchError
+
+        fetcher_404_classic = SimpleNamespace(
+            fetch_text=MagicMock(side_effect=FetchError("Not Found", http_status=404)),
+            fetch_json=MagicMock(return_value={
+                "results": [
+                    {
+                        "id": "_2200_1",
+                        "name": "Panopto",
+                        "handle": "panopto",
+                        "allowStudents": True,
+                        "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_2200_1",
+                    }
+                ]
+            }),
+        )
+        tools = pan._discover_course_menu_panopto_tools_http(
+            fetcher_404_classic, course_id="_9007_1", site_config=self.site
+        )
+        self.assertEqual([t["href"] for t in tools], [self.ultra_launch])
+
+        fetcher_404_ultra = SimpleNamespace(
+            fetch_text=MagicMock(return_value=f'<a href="{self.classic_launch}">Panopto</a>'),
+            fetch_json=MagicMock(side_effect=FetchError("Not Found", http_status=404)),
+        )
+        tools2 = pan._discover_course_menu_panopto_tools_http(
+            fetcher_404_ultra, course_id="_9007_1", site_config=self.site
+        )
+        self.assertEqual([t["href"] for t in tools2], [self.classic_launch])
+
+        fetcher_auth_err = SimpleNamespace(
+            fetch_text=MagicMock(return_value="<html></html>"),
+            fetch_json=MagicMock(side_effect=SessionRequired("Blackboard session expired")),
+        )
+        with self.assertRaises(SessionRequired):
+            pan._discover_course_menu_panopto_tools_http(
+                fetcher_auth_err, course_id="_9007_1", site_config=self.site
+            )
+
+    def test_resolve_panopto_tool_links_passes_cookie_urls_and_updates_cookie_store_inline(self) -> None:
+        minted = [
+            {"name": ".ASPXAUTH", "value": "inline-1", "domain": "example.au.panopto.com", "path": "/", "secure": True},
+        ]
+        browser = SimpleNamespace(
+            open_and_poll_json=MagicMock(return_value=(
+                {"url": self.recording_url, "title": "Lecture 1", "links": []},
+                minted,
+            )),
+        )
+        store = CookieStore(browser, domains=self.site.cookie_origins())  # type: ignore[arg-type]
+        links = pan.resolve_panopto_tool_links(
+            browser,  # type: ignore[arg-type]
+            self.root,
+            self.classic_launch,
+            wait_seconds=2.0,
+            retry_count=2,
+            site_config=self.site,
+            cookie_store=store,
+        )
+        self.assertEqual([l.url for l in links], [self.recording_url])
+        call = browser.open_and_poll_json.call_args
+        self.assertEqual(call.kwargs["cookie_urls"], list(store.domains))
+        self.assertEqual(
+            store.cached_cookie_header(pan.delivery_info_url(self.site)),
+            ".ASPXAUTH=inline-1",
+        )
+
+    def test_expand_skips_refresh_when_inline_capture_available_and_refreshes_in_fallback_modes(self) -> None:
+        discovered = [pan.PanoptoLink(self.recording_url, course_root=self.root, link_title="Lecture 1")]
+
+        # Case 1: browser has open_and_poll_json and cookie_store has domains + update -> skip refresh_credentials.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            browser = SimpleNamespace(open_and_poll_json=MagicMock())
+            store = CookieStore(browser, domains=self.site.cookie_origins())  # type: ignore[arg-type]
+            fetcher = SimpleNamespace(cookie_store=store)
+            refresh = MagicMock()
+            session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=refresh)
+            ctx = providers.FetchContext(
+                root=root,
+                tree={"course_id": "_9007_1"},
+                pages=[],
+                site=self.site,
+                request=_fetch_request(),
+                snapshot="snap-1",
+                session_factory=lambda: session,
+            )
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=discovered) as disc:
+                items, results = providers.PanoptoProvider().expand(ctx, [], catalog={}, decisions={})
+            self.assertEqual(len(items), 1)
+            self.assertEqual(results, [])
+            self.assertIs(disc.call_args.kwargs["fetcher"], fetcher)
+            self.assertIs(disc.call_args.kwargs["cookie_store"], store)
+            refresh.assert_not_called()
+
+        # Case 2: browser lacks open_and_poll_json -> fallback calls refresh_credentials.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_browser = SimpleNamespace()
+            store = CookieStore(legacy_browser, domains=self.site.cookie_origins())  # type: ignore[arg-type]
+            fetcher = SimpleNamespace(cookie_store=store)
+            refresh = MagicMock()
+            session = SimpleNamespace(transport=lambda: (legacy_browser, fetcher), refresh_credentials=refresh)
+            ctx = providers.FetchContext(
+                root=root,
+                tree={"course_id": "_9007_1"},
+                pages=[],
+                site=self.site,
+                request=_fetch_request(),
+                snapshot="snap-1",
+                session_factory=lambda: session,
+            )
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=discovered):
+                providers.PanoptoProvider().expand(ctx, [], catalog={}, decisions={})
+            refresh.assert_called_once()
+
+        # Case 3: no recordings discovered -> skip refresh_credentials even without cookie_store.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_browser = SimpleNamespace()
+            fetcher = SimpleNamespace(cookie_store=None)
+            refresh = MagicMock()
+            session = SimpleNamespace(transport=lambda: (legacy_browser, fetcher), refresh_credentials=refresh)
+            ctx = providers.FetchContext(
+                root=root,
+                tree={"course_id": "_9007_1"},
+                pages=[],
+                site=self.site,
+                request=_fetch_request(),
+                snapshot="snap-1",
+                session_factory=lambda: session,
+            )
+            with patch.object(pan, "discover_course_menu_panopto_links", return_value=[]):
+                providers.PanoptoProvider().expand(ctx, [], catalog={}, decisions={})
+            refresh.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

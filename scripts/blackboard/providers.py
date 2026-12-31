@@ -611,13 +611,16 @@ class PanoptoProvider(Provider):
                     attempt = discovery_db.start(discovery_key, ctx.snapshot)
                     try:
                         session = ctx.session_factory()
-                        browser, _ = session.transport()
+                        browser, fetcher = session.transport()
+                        cookie_store = getattr(fetcher, 'cookie_store', None)
                         discovered = pan.discover_course_menu_panopto_links(
                             ctx.root, browser, wait_seconds=2, retry_count=2,
-                            course_id=ctx.tree['course_id'], pages=ctx.pages, site_config=ctx.site)
-                        refresh = getattr(session, 'refresh_credentials', None)
-                        if callable(refresh):
-                            refresh()
+                            course_id=ctx.tree['course_id'], pages=ctx.pages, site_config=ctx.site,
+                            fetcher=fetcher, cookie_store=cookie_store)
+                        if discovered and not pan.supports_inline_cookie_capture(browser, cookie_store):
+                            refresh = getattr(session, 'refresh_credentials', None)
+                            if callable(refresh):
+                                refresh()
                         for link in discovered:
                             links.setdefault(pan.canonical_viewer_url(link.url, site_config=ctx.site), link)
                         discovery_db.finish(attempt, 'complete', {

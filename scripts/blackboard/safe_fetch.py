@@ -112,7 +112,9 @@ def _at_origin(url: str, origin: str | None) -> bool:
 
 
 def _protected(url: str, origin: str | None) -> bool:
-    return _at_origin(url, origin) and urlsplit(url).path.startswith(('/learn/api/', '/bbcswebdav/'))
+    return _at_origin(url, origin) and urlsplit(url).path.startswith(
+        ('/learn/api/', '/bbcswebdav/', '/webapps/blackboard/')
+    )
 
 
 def _login_target(url: str, origin: str | None) -> bool:
@@ -201,6 +203,8 @@ _MAX_REDIRECT_HOPS = 10
 _DRAIN_LIMIT = 65536
 # Parsed JSON never legitimately approaches this size.
 _JSON_LIMIT = 32 * 1024 * 1024
+# Bounded cap for in-memory text/HTML fetches (e.g. classic course menu pages).
+_TEXT_LIMIT = 8 * 1024 * 1024
 # httpcore's exact wording when a pooled connection was closed by the server
 # before any response bytes arrived. If that wording ever changes the retry
 # below simply stops happening; nothing else depends on it.
@@ -770,6 +774,46 @@ class HttpFetcher:
             raise FetchError(f"JSON response exceeds nesting depth limit: {exc}", http_status=http_status) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FetchError(f"non-JSON response: {exc}", http_status=http_status, code="non_json") from exc
+
+    def fetch_text(
+        self,
+        url: str,
+        *,
+        url_policy: Callable[[str], bool] = is_safe_public_https_url,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+        max_bytes: int | None = None,
+    ) -> str:
+        """GET a text/HTML endpoint with cookie auth under an explicit ``url_policy`` and size cap."""
+        if max_bytes is not None and max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        limit = min(self.max_bytes, _TEXT_LIMIT)
+        if max_bytes is not None:
+            limit = min(limit, max_bytes)
+        if not self._is_allowed_target(url, url_policy):
+            raise FetchError("URL rejected by HTTPS origin policy")
+        merged = httpx.Headers({"Accept": "text/html, text/plain, */*; q=0.1", "Accept-Encoding": "gzip"})
+        merged.update(headers)
+        request = self._build_request(url, headers=merged, timeout=timeout)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
+        http_status = response.status_code
+        chunks: list[bytes] = []
+        try:
+            self._read_body(
+                response, limit, chunks.append,
+                wire_overflow="Text response exceeds size limit",
+                decoded_overflow="Text response exceeds size limit",
+                incomplete="Incomplete gzip response",
+                http_status=http_status,
+            )
+            encoding = response.charset_encoding or "utf-8"
+        finally:
+            response.close()
+        raw = b"".join(chunks)
+        try:
+            return raw.decode(encoding, errors="replace")
+        except LookupError:
+            return raw.decode("utf-8", errors="replace")
 
     def fetch_json(
         self,

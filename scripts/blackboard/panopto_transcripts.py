@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
 from .archive_io import (
     atomic_write_json,
@@ -22,6 +24,7 @@ from .url_policy import canonical_ultra_course_url, is_blackboard_url, is_panopt
 
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
+    from .cookie_store import CookieStore
     from .safe_fetch import HttpFetcher
 
 
@@ -263,6 +266,161 @@ def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) ->
     return list(links.values())
 
 
+class _CourseMenuAnchorParser(HTMLParser):
+    """Extract ``(text, raw_href)`` pairs from ``<a>`` elements in classic course-menu HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.anchors: list[tuple[str, str]] = []
+        self._in_anchor = False
+        self._current_href = ""
+        self._current_text: list[str] = []
+
+    def _flush(self) -> None:
+        if not self._in_anchor:
+            return
+        text = re.sub(r"\s+", " ", "".join(self._current_text)).strip()
+        self.anchors.append((text, self._current_href))
+        self._in_anchor = False
+        self._current_href = ""
+        self._current_text = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a":
+            return
+        self._flush()
+        raw_href = ""
+        for key, value in attrs:
+            if key.lower() == "href" and value:
+                raw_href = value
+                break
+        self._in_anchor = True
+        self._current_href = raw_href
+        self._current_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_anchor:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a":
+            self._flush()
+
+    def close(self) -> None:
+        self._flush()
+        super().close()
+
+
+def _resolve_origin_href(raw_href: str, origin: str) -> str:
+    cleaned = (raw_href or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return urljoin(origin.rstrip("/") + "/", cleaned)
+    except ValueError:
+        return ""
+
+
+def parse_classic_course_menu_panopto_tools(html: str, *, site_config: SiteConfig) -> list[dict[str, Any]]:
+    """Parse classic ``courseMenu.jsp`` HTML for Panopto tool links (parity with ``blackboard_course_menu_script``)."""
+    parser = _CourseMenuAnchorParser()
+    parser.feed(html or "")
+    parser.close()
+    tools: list[dict[str, Any]] = []
+    for text, raw_href in parser.anchors:
+        href = _resolve_origin_href(raw_href, site_config.origin)
+        haystack = f"{text} {href}".lower()
+        if (
+            "panopto" in haystack
+            or "tool_id=_8082_1" in haystack
+            or ("launchplacement" in haystack and "panopto" in haystack)
+        ):
+            tools.append({"text": text, "href": href, "source": "classic-course-menu"})
+    return tools
+
+
+def parse_ultra_lti_panopto_tools(payload: Any, *, course_id: str, site_config: SiteConfig) -> list[dict[str, Any]]:
+    """Parse ``/learn/api/public/v1/lti/placements`` JSON for Panopto tool launches."""
+    if not isinstance(payload, dict):
+        return []
+    placements = payload.get("results")
+    if not isinstance(placements, list):
+        return []
+    base = site_config.origin.rstrip("/") + "/"
+    tools: list[dict[str, Any]] = []
+    for item in placements:
+        if not isinstance(item, dict):
+            continue
+        if item.get("allowStudents") is False:
+            continue
+        haystack = f"{item.get('name') or ''} {item.get('handle') or ''} {item.get('url') or ''}".lower()
+        if "panopto" not in haystack:
+            continue
+        raw_launch = str(item.get("launchLink") or "").strip()
+        try:
+            resolved = urljoin(base, raw_launch)
+            parsed = urlparse(resolved)
+        except ValueError:
+            continue
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        params["course_id"] = course_id
+        params["from_ultra"] = "true"
+        href = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, urlencode(params), parsed.fragment))
+        tools.append({
+            "text": str(item.get("name") or "Panopto"),
+            "href": href,
+            "placementId": str(item.get("id") or ""),
+            "handle": str(item.get("handle") or ""),
+            "source": "ultra-books-and-tools",
+        })
+    return tools
+
+
+def _discover_course_menu_panopto_tools_http(
+    fetcher: HttpFetcher,
+    *,
+    course_id: str,
+    site_config: SiteConfig,
+) -> list[dict[str, Any]]:
+    """Query classic course menu HTML and Ultra LTI placements over ``HttpFetcher``."""
+    origin = site_config.origin.rstrip("/")
+    encoded_course_id = _encode_uri_component(course_id)
+    classic_url = f"{origin}/webapps/blackboard/content/courseMenu.jsp?course_id={encoded_course_id}"
+    ultra_url = f"{origin}/learn/api/public/v1/lti/placements?courseId={encoded_course_id}&type=Application"
+
+    try:
+        classic_html = fetcher.fetch_text(classic_url, url_policy=site_config.matches_origin)
+        classic_tools = parse_classic_course_menu_panopto_tools(classic_html, site_config=site_config)
+    except FetchError:
+        classic_tools = []
+
+    try:
+        ultra_payload = fetcher.fetch_json(ultra_url, url_policy=site_config.matches_origin)
+        ultra_tools = parse_ultra_lti_panopto_tools(ultra_payload, course_id=course_id, site_config=site_config)
+    except FetchError:
+        ultra_tools = []
+
+    seen: set[str] = set()
+    panopto_tools: list[dict[str, Any]] = []
+    for item in (*classic_tools, *ultra_tools):
+        href = str(item.get("href") or "")
+        if not href or href in seen:
+            continue
+        seen.add(href)
+        panopto_tools.append(item)
+    return panopto_tools
+
+
+def supports_inline_cookie_capture(browser: Any, cookie_store: Any) -> bool:
+    """Return True when ``browser`` and ``cookie_store`` support inline LTI cookie capture."""
+    return (
+        callable(getattr(browser, "open_and_poll_json", None))
+        and cookie_store is not None
+        and hasattr(cookie_store, "domains")
+        and callable(getattr(cookie_store, "update", None))
+    )
+
+
 def resolve_panopto_tool_links(
     browser: BrowserSession,
     root: Path,
@@ -271,10 +429,12 @@ def resolve_panopto_tool_links(
     wait_seconds: float,
     retry_count: int,
     site_config: SiteConfig,
+    cookie_store: CookieStore | None = None,
 ) -> list[PanoptoLink]:
     """Open one LTI tool and read its recording links in one ego-browser subprocess.
 
     Reads repeat within ``wait_seconds * retry_count``; no sleep follows the last read.
+    With ``cookie_store``, LTI-minted Panopto cookies are captured and injected inline.
     """
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
@@ -301,15 +461,25 @@ def resolve_panopto_tool_links(
             {"origin": site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
         ],
     }
-    final_info, _ = browser.open_and_poll_json(
+    can_capture_cookies = cookie_store is not None and supports_inline_cookie_capture(browser, cookie_store)
+    poll_kwargs: dict[str, Any] = {
+        "ready_js": ready_js,
+        "timeout_seconds": budget,
+        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+        "iframe_follow": iframe_follow,
+    }
+    if can_capture_cookies and cookie_store is not None:
+        poll_kwargs["cookie_urls"] = list(cookie_store.domains)
+    final_info, cookies = browser.open_and_poll_json(
         tool_url,
         panopto_page_info_script(),
-        ready_js=ready_js,
-        timeout_seconds=budget,
-        poll_interval_seconds=POLL_INTERVAL_SECONDS,
-        iframe_follow=iframe_follow,
+        **poll_kwargs,
     )
-    return _page_links(final_info, root, site_config=site) if isinstance(final_info, dict) else []
+    if not isinstance(final_info, dict):
+        return []
+    if can_capture_cookies and cookie_store is not None and cookies is not None:
+        cookie_store.update(cookies)
+    return _page_links(final_info, root, site_config=site)
 
 
 def discover_course_menu_panopto_links(
@@ -321,33 +491,51 @@ def discover_course_menu_panopto_links(
     course_id: str,
     pages: list[Page],
     site_config: SiteConfig,
+    fetcher: HttpFetcher | None = None,
+    cookie_store: CookieStore | None = None,
 ) -> list[PanoptoLink]:
     site = site_config
     links: dict[str, PanoptoLink] = {}
+    effective_cookie_store = cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
     tools = archived_panopto_tools(pages, site_config=site)
     if not tools:
-        # The Ultra outline menu settles after navigation; poll within the same budget.
-        outline_url = canonical_ultra_course_url(course_id, site_config=site)
-        menu_script = blackboard_course_menu_script(course_id)
-        menu_info, _ = browser.open_and_poll_json(
-            outline_url,
-            menu_script,
-            ready_js=(
-                "(data) => Boolean("
-                "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
-                " || data.settled === true"
-                " || (data.classicStatus === 200 && data.ultraStatus === 200))"
-                ")"
-            ),
-            timeout_seconds=wait_seconds,
-            poll_interval_seconds=POLL_INTERVAL_SECONDS,
-        )
-        tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
+        if (
+            fetcher is not None
+            and callable(getattr(fetcher, "fetch_text", None))
+            and callable(getattr(fetcher, "fetch_json", None))
+        ):
+            tools = _discover_course_menu_panopto_tools_http(fetcher, course_id=course_id, site_config=site)
+        else:
+            # Fallback for callers without HttpFetcher: run the menu fetch script in the browser.
+            outline_url = canonical_ultra_course_url(course_id, site_config=site)
+            menu_script = blackboard_course_menu_script(course_id)
+            menu_info, _ = browser.open_and_poll_json(
+                outline_url,
+                menu_script,
+                ready_js=(
+                    "(data) => Boolean("
+                    "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
+                    " || data.settled === true"
+                    " || (data.classicStatus === 200 && data.ultraStatus === 200))"
+                    ")"
+                ),
+                timeout_seconds=wait_seconds,
+                poll_interval_seconds=POLL_INTERVAL_SECONDS,
+            )
+            tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
     for tool in tools:
         href = tool.get("href") or ""
         if not href:
             continue
-        for link in resolve_panopto_tool_links(browser, root.resolve(), href, wait_seconds=wait_seconds, retry_count=retry_count, site_config=site):
+        for link in resolve_panopto_tool_links(
+            browser,
+            root.resolve(),
+            href,
+            wait_seconds=wait_seconds,
+            retry_count=retry_count,
+            site_config=site,
+            cookie_store=effective_cookie_store,
+        ):
             add_unique_link(links, link, site_config=site)
     return list(links.values())
 
