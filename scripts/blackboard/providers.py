@@ -629,11 +629,14 @@ class PanoptoProvider(Provider):
                                         'error': redact_urls_for_error(str(exc)),
                                         'needs_action': needs_action(exc)})
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
-            if not ctx.request.dry_run:
+            if not ctx.request.dry_run and links:
                 # Discovery-only retries must still expose unacquired recordings.
                 with (contextlib.nullcontext(db) if db is not None else Store(ctx.root, create=True)) as inventory_db:
-                    for url in links:
-                        inventory_db.resource('panopto', url)
+                    try:
+                        for url in links:
+                            inventory_db.resource('panopto', url, save=False)
+                    finally:
+                        inventory_db.flush()
             results.append({'resource_id': discovery_key, 'kind': 'panopto-discovery',
                             'url': discovery_url,
                             'status': 'planned' if ctx.request.dry_run else 'complete'})
