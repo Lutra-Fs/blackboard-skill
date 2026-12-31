@@ -67,8 +67,37 @@ class RateLimitedError(FetchError):
         *,
         http_status: int = 429,
         retry_after: float | None = None,
+        origin: str | None = None,
     ) -> None:
         super().__init__(message, http_status=http_status, retry_after=retry_after)
+        self.origin: str | None = origin
+
+
+OriginKey = tuple[str, str, int]
+
+
+def _origin_key(url: str) -> OriginKey:
+    """Normalize *url* to ``(scheme, hostname, port)`` for per-origin rate-limit scoping."""
+    try:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
+    except ValueError:
+        return ("", "", 0)
+    return (scheme, host, port)
+
+
+def _format_origin(origin_key: OriginKey) -> str | None:
+    scheme, host, port = origin_key
+    if not scheme or not host:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    if port and port != default_port:
+        netloc = f"{netloc}:{port}"
+    return f"{scheme}://{netloc}"
 
 
 def _at_origin(url: str, origin: str | None) -> bool:
@@ -178,12 +207,21 @@ _JSON_LIMIT = 32 * 1024 * 1024
 _STALE_CONNECTION_MESSAGE = "Server disconnected without sending a response."
 # Raised by httpx computing `response.next_request` (never used here) for an unparseable Location.
 _INVALID_LOCATION_PREFIX = "Invalid URL in location header"
-# Shared rate-limit (HTTP 429 / Retry-After) guardrails across worker threads so
-# institutional WAFs are never hammered after a throttle response.
+# Per-origin rate-limit (HTTP 429 / Retry-After) guardrails across worker threads so
+# institutional WAFs are never hammered after a throttle response without letting one
+# external host poison unrelated origins.
 _RATE_LIMIT_MAX_RETRIES = 2
 _RATE_LIMIT_BASE_DELAY_SECONDS = 1.0
 _RATE_LIMIT_MAX_DELAY_SECONDS = 30.0
 _RATE_LIMIT_TRIP_THRESHOLD = 2
+_RATE_LIMIT_MAX_ORIGINS = 256
+
+
+@dataclass
+class _OriginRateLimitState:
+    until: float = 0.0
+    consecutive: int = 0
+    tripped: bool = False
 # Per-fetcher DNS validation cache so repeated hops to the same CDN host skip getaddrinfo.
 _DNS_CACHE_TTL_SECONDS = 60.0
 _DNS_CACHE_MAX_ENTRIES = 256
@@ -241,9 +279,7 @@ class HttpFetcher:
         # jar never replays Set-Cookie: only the per-hop scoped Cookie header is sent.
         self._client = httpx.Client(transport=transport, follow_redirects=False)
         self._rate_limit_lock = threading.Lock()
-        self._rate_limit_until: float = 0.0
-        self._consecutive_rate_limits: int = 0
-        self._rate_limit_tripped: bool = False
+        self._rate_limit_states: dict[OriginKey, _OriginRateLimitState] = {}
         self._dns_lock = threading.Lock()
         self._dns_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 
@@ -293,16 +329,52 @@ class HttpFetcher:
             return False
         return policy(url) or (selected and policy is is_safe_public_https_url)
 
-    def _wait_rate_limit_cooldown(self) -> None:
-        """Respect shared 429 cooldown across threads and fail fast once tripped."""
+    def _evict_rate_limit_states_locked(self, now: float) -> None:
+        if len(self._rate_limit_states) < _RATE_LIMIT_MAX_ORIGINS:
+            return
+        expired = [
+            key for key, state in self._rate_limit_states.items()
+            if not state.tripped and state.until <= now
+        ]
+        for key in expired:
+            del self._rate_limit_states[key]
+        if len(self._rate_limit_states) < _RATE_LIMIT_MAX_ORIGINS:
+            return
+        for key, state in list(self._rate_limit_states.items()):
+            if not state.tripped:
+                del self._rate_limit_states[key]
+                if len(self._rate_limit_states) < _RATE_LIMIT_MAX_ORIGINS:
+                    return
+        auth_key = _origin_key(self.auth_origin) if self.auth_origin else None
+        for key in list(self._rate_limit_states):
+            if key != auth_key:
+                del self._rate_limit_states[key]
+                if len(self._rate_limit_states) < _RATE_LIMIT_MAX_ORIGINS:
+                    return
+
+    def _get_or_create_rate_limit_state_locked(self, key: OriginKey, now: float) -> _OriginRateLimitState:
+        state = self._rate_limit_states.get(key)
+        if state is None:
+            self._evict_rate_limit_states_locked(now)
+            state = _OriginRateLimitState()
+            self._rate_limit_states[key] = state
+        return state
+
+    def _wait_rate_limit_cooldown(self, url: str) -> None:
+        """Respect per-origin 429 cooldown across threads and fail fast once tripped."""
+        key = _origin_key(url)
         slept_until = 0.0
         while True:
             with self._rate_limit_lock:
-                if self._rate_limit_tripped:
+                state = self._rate_limit_states.get(key)
+                if state is None:
+                    return
+                if state.tripped:
                     raise RateLimitedError(
-                        "Rate limit circuit breaker open after repeated HTTP 429 responses"
+                        "Rate limit circuit breaker open after repeated HTTP 429 responses",
+                        origin=_format_origin(key),
                     )
-                until = self._rate_limit_until
+                until = state.until
             if until <= slept_until:
                 return
             wait = until - time.monotonic()
@@ -311,23 +383,35 @@ class HttpFetcher:
             time.sleep(wait)
             slept_until = until
 
-    def _schedule_rate_limit_cooldown(self, delay: float) -> None:
+    def _schedule_rate_limit_cooldown(self, url: str, delay: float) -> None:
         if delay <= 0:
             return
-        deadline = time.monotonic() + delay
+        key = _origin_key(url)
+        now = time.monotonic()
+        deadline = now + delay
         with self._rate_limit_lock:
-            if deadline > self._rate_limit_until:
-                self._rate_limit_until = deadline
+            state = self._get_or_create_rate_limit_state_locked(key, now)
+            if deadline > state.until:
+                state.until = deadline
 
-    def _record_rate_limit_exhausted(self, *, trip_immediately: bool = False) -> None:
+    def _record_rate_limit_exhausted(self, url: str, *, trip_immediately: bool = False) -> None:
+        key = _origin_key(url)
+        now = time.monotonic()
         with self._rate_limit_lock:
-            self._consecutive_rate_limits += 1
-            if trip_immediately or self._consecutive_rate_limits >= _RATE_LIMIT_TRIP_THRESHOLD:
-                self._rate_limit_tripped = True
+            state = self._get_or_create_rate_limit_state_locked(key, now)
+            state.consecutive += 1
+            if trip_immediately or state.consecutive >= _RATE_LIMIT_TRIP_THRESHOLD:
+                state.tripped = True
 
-    def _record_non_rate_limited(self) -> None:
+    def _record_non_rate_limited(self, url: str) -> None:
+        key = _origin_key(url)
+        now = time.monotonic()
         with self._rate_limit_lock:
-            self._consecutive_rate_limits = 0
+            state = self._rate_limit_states.get(key)
+            if state is not None:
+                state.consecutive = 0
+                if not state.tripped and state.until <= now:
+                    del self._rate_limit_states[key]
 
     @staticmethod
     def _new_request(
@@ -452,12 +536,13 @@ class HttpFetcher:
         rate_retries = 0
         hops = 0
         while hops <= _MAX_REDIRECT_HOPS:
-            self._wait_rate_limit_cooldown()
+            self._wait_rate_limit_cooldown(current_url)
             response = self._dispatch(current)
             location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
             if location:
                 new_url = urljoin(current_url, location)
                 self._discard(response)
+                self._record_non_rate_limited(current_url)
                 if _protected(current_url, self.auth_origin) and _login_target(new_url, self.auth_origin):
                     raise SessionRequired('Blackboard redirected a protected request to sign-in')
                 if not self._is_allowed_target(new_url, url_policy):
@@ -465,6 +550,8 @@ class HttpFetcher:
                 current = self._redirect_request(
                     current, response.status_code, new_url, from_url=current_url, timeout=timeout,
                 )
+                if _origin_key(new_url) != _origin_key(current_url):
+                    rate_retries = 0
                 current_url = new_url
                 hops += 1
                 continue
@@ -472,11 +559,13 @@ class HttpFetcher:
                 reason = response.reason_phrase
                 retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                 self._discard(response)
+                origin = _format_origin(_origin_key(current_url))
                 if retry_after is not None and retry_after > _RATE_LIMIT_MAX_DELAY_SECONDS:
-                    self._record_rate_limit_exhausted(trip_immediately=True)
+                    self._record_rate_limit_exhausted(current_url, trip_immediately=True)
                     raise RateLimitedError(
                         f"{reason or 'HTTP 429'} (Retry-After {int(retry_after)}s exceeds limit)",
                         retry_after=retry_after,
+                        origin=origin,
                     )
                 if rate_retries < _RATE_LIMIT_MAX_RETRIES:
                     delay = (
@@ -485,10 +574,10 @@ class HttpFetcher:
                         else _RATE_LIMIT_BASE_DELAY_SECONDS * (2 ** rate_retries)
                     )
                     rate_retries += 1
-                    self._schedule_rate_limit_cooldown(delay)
+                    self._schedule_rate_limit_cooldown(current_url, delay)
                     continue
-                self._record_rate_limit_exhausted()
-                raise RateLimitedError(reason or "HTTP 429", retry_after=retry_after)
+                self._record_rate_limit_exhausted(current_url)
+                raise RateLimitedError(reason or "HTTP 429", retry_after=retry_after, origin=origin)
             if response.status_code >= 400:
                 status_code, reason = response.status_code, response.reason_phrase
                 retry_after = _parse_retry_after(response.headers.get("Retry-After"))
@@ -497,7 +586,7 @@ class HttpFetcher:
                         and _protected(current_url, self.auth_origin)):
                     raise SessionRequired('Blackboard rejected the browser session (HTTP 401)')
                 raise FetchError(reason or f"HTTP {status_code}", http_status=status_code, retry_after=retry_after)
-            self._record_non_rate_limited()
+            self._record_non_rate_limited(current_url)
             return response, current_url
         raise FetchError("Too many HTTP redirects")
 

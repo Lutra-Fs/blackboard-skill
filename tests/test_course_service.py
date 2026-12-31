@@ -2613,6 +2613,151 @@ class ConcurrentDownloadTests(unittest.TestCase):
         with Store(self.root) as db:
             self.assertEqual(db.pending_ids(), [])
 
+    def test_third_party_redirect_429_does_not_abort_materialize_work(self):
+        import httpx
+        from blackboard.safe_fetch import HttpFetcher
+        from http_fixture import mock_response
+
+        _snap, urls = self._capture_attachments(2)
+        att1_url, att2_url = urls
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == att1_url:
+                return mock_response(302, headers={'Location': 'https://93.184.216.34/redirected.pdf'})
+            if request.url.host == '93.184.216.34':
+                return mock_response(429, headers={'Retry-After': '31'})
+            if str(request.url) == att2_url:
+                return mock_response(200, body=PDF + b'benign-ok')
+            return mock_response(404)
+
+        fetcher = HttpFetcher(
+            auth_origin=EXAMPLE_SITE.origin,
+            site_config=EXAMPLE_SITE,
+            transport=httpx.MockTransport(handler),
+        )
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        followup_called = False
+
+        def followup_cb(stage: Path) -> dict:
+            nonlocal followup_called
+            followup_called = True
+            out = stage / 'transcript.md'
+            out.write_text('# Transcript\n', encoding='utf-8')
+            return {'status': 'downloaded'}
+
+        yt_url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        with Store(self.root, writable=True) as db:
+            ctx = providers.FetchContext(
+                root=self.root, tree={}, pages=[], site=EXAMPLE_SITE,
+                request=args(), snapshot=_snap, session_factory=lambda: session,
+            )
+            att_provider = providers.REGISTRY['attachments']
+            work = [
+                providers.WorkItem(
+                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att1_url),
+                        'kind': 'attachments', 'url': att1_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem(
+                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att2_url),
+                        'kind': 'attachments', 'url': att2_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem('youtube', yt_url, {}, followup_cb),
+            ]
+            with patch('blackboard.safe_fetch.time.sleep'):
+                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+            self.assertEqual(db.pending_ids(), [])
+        fetcher.close()
+
+        self.assertTrue(failed)
+        self.assertEqual(outcome, 'partial')
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0]['status'], 'failed')
+        self.assertFalse(results[0].get('rate_limited'))
+        self.assertEqual(results[1]['status'], 'downloaded')
+        self.assertEqual(results[2]['status'], 'downloaded')
+        self.assertTrue(followup_called)
+
+    def test_primary_origin_429_trips_breaker_and_stops_materialize_work(self):
+        import httpx
+        from blackboard.safe_fetch import HttpFetcher, RateLimitedError
+        from http_fixture import mock_response
+
+        _snap, urls = self._capture_attachments(2)
+        att1_url, att2_url = urls
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return mock_response(429, headers={'Retry-After': '31'})
+
+        fetcher = HttpFetcher(
+            auth_origin=EXAMPLE_SITE.origin,
+            site_config=EXAMPLE_SITE,
+            transport=httpx.MockTransport(handler),
+        )
+        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        followup_called = False
+
+        def followup_cb(stage: Path) -> dict:
+            nonlocal followup_called
+            followup_called = True
+            return {'status': 'downloaded'}
+
+        yt_url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        with Store(self.root, writable=True) as db:
+            ctx = providers.FetchContext(
+                root=self.root, tree={}, pages=[], site=EXAMPLE_SITE,
+                request=args(), snapshot=_snap, session_factory=lambda: session,
+            )
+            att_provider = providers.REGISTRY['attachments']
+            work = [
+                providers.WorkItem(
+                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att1_url),
+                        'kind': 'attachments', 'url': att1_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem(
+                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    att_provider.build(ctx, {
+                        'resource_id': resource_id('attachments', att2_url),
+                        'kind': 'attachments', 'url': att2_url, 'metadata': {},
+                        'source': providers.AttachmentPlan(
+                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                        ),
+                    }),
+                ),
+                providers.WorkItem('youtube', yt_url, {}, followup_cb),
+            ]
+            with patch('blackboard.safe_fetch.time.sleep'):
+                results, failed, outcome = svc._materialize_work(db, ctx, work, [])
+            self.assertEqual(db.pending_ids(), [])
+            # Blackboard origin breaker is open after primary-origin 429.
+            with self.assertRaises(RateLimitedError) as ctx_err:
+                fetcher.fetch_json(f'{EXAMPLE_SITE.origin}/learn/api/public/v1/courses')
+            self.assertIn('circuit breaker open', str(ctx_err.exception))
+            self.assertEqual(ctx_err.exception.origin, EXAMPLE_SITE.origin)
+        fetcher.close()
+
+        self.assertTrue(failed)
+        self.assertEqual(outcome, 'partial')
+        self.assertTrue(any(row.get('rate_limited') for row in results))
+        self.assertFalse(followup_called)
+
     def test_concurrent_duplicate_resource_id_never_runs_simultaneously(self):
         _snap, urls = self._capture_attachments(2)
         dup_url = urls[0]
