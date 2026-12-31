@@ -116,19 +116,33 @@ class BrowserSession:
     def __init__(self, *, session: str = "blackboard-sync") -> None:
         self.session = session
         self._closed = False
+        self._task_open = False
 
-    def _script(self, body: str) -> str:
-        return (
-            f"const task = await taskSpace({json.dumps(self.session)});\n"
-            f"const page = task.page({json.dumps(_EGO_PAGE_LABEL)});\n"
-            f"{body}"
-        )
+    def _script(self, body: str, *, include_page: bool = True) -> str:
+        lines = [f"const task = await taskSpace({json.dumps(self.session)});"]
+        if include_page:
+            lines.append(f"const page = task.page({json.dumps(_EGO_PAGE_LABEL)});")
+        lines.append(body)
+        return "\n".join(lines)
 
-    def _run(self, op: str, body: str, *, timeout: float = 90) -> dict[str, Any]:
+    def _run(
+        self,
+        op: str,
+        body: str,
+        *,
+        timeout: float = 90,
+        include_page: bool = True,
+        finish_inline: bool = False,
+    ) -> dict[str, Any]:
         tool = _resolve_tool()
         if not tool:
             raise BrowserUnavailable("ego-browser CLI not found on PATH or in ~/.local/bin")
-        result = _run_cli([tool, "nodejs"], timeout=timeout, input_text=self._script(body))
+        self._task_open = True
+        result = _run_cli(
+            [tool, "nodejs"],
+            timeout=timeout,
+            input_text=self._script(body, include_page=include_page),
+        )
         combined = _combined_output(result)
         if result.returncode != 0:
             raise RuntimeError(
@@ -145,29 +159,46 @@ class BrowserSession:
             raise RuntimeError(
                 f"ego-browser {op} failed: {redact_urls_for_error(_excerpt(payload.get('error')))}"
             )
+        if finish_inline:
+            self._task_open = False
         return payload
 
     def close(self) -> None:
         """Finish the task space once; repeat calls and transport failures are no-ops."""
-        if self._closed:
+        if self._closed or not self._task_open:
+            self._closed = True
             return
         self._closed = True
+        self._task_open = False
         body = (
             "try { await task.finish({keep: []}); } catch (e) {}\n"
             'console.log("__BB_RESULT__ " + JSON.stringify({ok: true}));\n'
         )
         try:
-            self._run("close", body, timeout=30)
+            self._run("close", body, timeout=30, include_page=False, finish_inline=True)
         except RuntimeError:
             pass
+        finally:
+            self._task_open = False
 
     def cookies(self, urls: list[str]) -> list[dict[str, Any]]:
         """Read cookies for ``urls`` via the page's CDP passthrough."""
-        body = (
-            f"const res = await page.cdp('Network.getCookies', {{urls: {json.dumps(list(urls))}}});\n"
-            f'console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
-        )
-        payload = self._run("cookie fetch", body, timeout=30)
+        finish_inline = not self._task_open
+        if finish_inline:
+            body = (
+                "try {\n"
+                f"  const res = await page.cdp('Network.getCookies', {{urls: {json.dumps(list(urls))}}});\n"
+                f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
+                "} finally {\n"
+                "  try { await task.finish({keep: []}); } catch (e) {}\n"
+                "}\n"
+            )
+        else:
+            body = (
+                f"const res = await page.cdp('Network.getCookies', {{urls: {json.dumps(list(urls))}}});\n"
+                f'console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
+            )
+        payload = self._run("cookie fetch", body, timeout=30, finish_inline=finish_inline)
         return _extract_valid_cookies(payload, op="cookie fetch")
 
     def open_and_poll_json(
