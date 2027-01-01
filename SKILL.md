@@ -53,6 +53,6 @@ uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" pull \
 uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" decide --root DIR \
   --resource attachments:0123456789abcdef01234567 --decision exclude \
   --reason "v2 covers v1; v1 has no unique annotations" --dry-run
-uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" rm --root DIR Week01/old.pdf \
+uv run "<SKILL_ROOT>/scripts/blackboard_cli.py" rm --root DIR weeks/week-01/old.pdf \
   --reason "Superseded by v2" --dry-run
 ```

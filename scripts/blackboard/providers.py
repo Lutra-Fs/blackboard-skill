@@ -27,6 +27,7 @@ from .content_rules import (
 )
 from . import external_documents as ext
 from . import grades as gb
+from . import lti_http
 from . import panopto_transcripts as pan
 from . import reading_lists as rl
 from .redaction import redact_urls_for_error
@@ -39,7 +40,7 @@ from .resource_store import (
     record_stage_evidence,
     stable_url,
 )
-from .safe_fetch import FetchError, cdn_path_key, filename_from_content_disposition
+from .safe_fetch import FetchError, RateLimitedError, cdn_path_key, filename_from_content_disposition
 from .site_config import SiteConfig
 from .sync_models import Attachment, Page
 from .url_policy import (
@@ -661,16 +662,23 @@ class PanoptoProvider(Provider):
         tool_urls = [tool['href'] for tool in pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)]
         if not tool_urls and ctx.tree.get('course_id'):
             tool_urls = [
-                tool['href'] for tool in pan._discover_course_menu_panopto_tools_http(
+                tool['href'] for tool in pan.discover_course_menu_panopto_tools_http(
                     fetcher, course_id=ctx.tree['course_id'], site_config=ctx.site)
             ]
+        bootstrap_error = ''
         try:
             minted = pan.bootstrap_cookies_http(
                 tool_urls, fetcher=fetcher, site_config=ctx.site, cookie_store=cookie_store)
-        except (pan.lti_http.LtiHttpError, FetchError):
+        except (SessionRequired, RateLimitedError):
+            raise
+        except lti_http.LtiHttpError as exc:
+            # A refused hop or transfer failure is reported (redacted), not masked as an expired session.
+            minted = []
+            bootstrap_error = ': ' + redact_urls_for_error(str(exc))
+        except FetchError:
             minted = []
         if not minted:
-            raise SessionRequired('Panopto session expired; sign in to Blackboard and re-run')
+            raise SessionRequired('Panopto session expired; sign in to Blackboard and re-run' + bootstrap_error)
 
     def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
         """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""

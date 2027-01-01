@@ -22,7 +22,7 @@ from blackboard import providers
 from blackboard.browser_backend import SessionRequired
 from blackboard.cli_requests import FetchRequest
 from blackboard.cookie_store import CookieStore
-from blackboard.safe_fetch import FetchError, HttpFetcher
+from blackboard.safe_fetch import FetchError, HttpFetcher, RateLimitedError
 from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Page
 from http_fixture import start_local_http_server
@@ -648,7 +648,7 @@ class PanoptoResolutionTests(unittest.TestCase):
             external_links=[{"text": "Panopto", "href": self.launch_url,
                              "kind": "lti_launch", "handle": "panopto", "placement_id": "_1173_1"}],
         )
-        with patch.object(pan, "_discover_course_menu_panopto_tools_http",
+        with patch.object(pan, "discover_course_menu_panopto_tools_http",
                           side_effect=AssertionError("archived tools need no menu query")) as menu_query, \
                 patch.object(pan, "resolve_panopto_tool_links", return_value=[]) as resolve:
             self.assertEqual(self._discover(pages=[page]), [])
@@ -659,7 +659,7 @@ class PanoptoResolutionTests(unittest.TestCase):
     def test_no_archived_tools_queries_the_live_menu_and_resolves_its_tools(self) -> None:
         tool = {"text": "Panopto", "href": self.launch_url}
         discovered = [pan.PanoptoLink(self.recording_url, course_root=self.root, link_title="Lecture 1")]
-        with patch.object(pan, "_discover_course_menu_panopto_tools_http", return_value=[tool]) as menu_query, \
+        with patch.object(pan, "discover_course_menu_panopto_tools_http", return_value=[tool]) as menu_query, \
                 patch.object(pan, "resolve_panopto_tool_links", return_value=discovered) as resolve:
             self.assertEqual(self._discover(), discovered)
         self.assertEqual(menu_query.call_args.kwargs["course_id"], "_1_1")
@@ -699,7 +699,7 @@ class PanoptoResolutionTests(unittest.TestCase):
     def test_bootstrap_without_archived_tools_discovers_the_course_menu_first(self) -> None:
         tool = {"text": "Panopto", "href": self.launch_url}
         minted = [{"name": ".ASPXAUTH", "value": "fresh", "domain": "example.au.panopto.com", "path": "/", "secure": True}]
-        with patch.object(pan, "_discover_course_menu_panopto_tools_http", return_value=[tool]) as menu_query:
+        with patch.object(pan, "discover_course_menu_panopto_tools_http", return_value=[tool]) as menu_query:
             bootstrap, _store, _ctx = self._bootstrap(minted, tree={"course_id": "_1_1"})
         self.assertEqual(menu_query.call_args.kwargs["course_id"], "_1_1")
         self.assertEqual(bootstrap.call_args.args[0], [self.launch_url])
@@ -709,6 +709,45 @@ class PanoptoResolutionTests(unittest.TestCase):
             self._bootstrap([])
         self.assertIn("Panopto session expired; sign in to Blackboard and re-run", str(raised.exception))
 
+    def _bootstrap_failing(self, exc: BaseException) -> None:
+        fetcher = SimpleNamespace(cookie_store=self.store, transport=None)
+        session = SimpleNamespace(transport=lambda: (self.browser, fetcher))
+        ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=self.site, request=FetchRequest(),
+                                     snapshot="snap-1", session_factory=lambda: session)
+        with patch.object(pan, "bootstrap_cookies_http", side_effect=exc):
+            providers.PanoptoProvider().bootstrap_auth(ctx, pan.PanoptoLink(self.viewer_url, course_root=self.root))
+
+    def test_bootstrap_rate_limit_propagates_instead_of_reporting_an_expired_session(self) -> None:
+        with self.assertRaises(RateLimitedError):
+            self._bootstrap_failing(RateLimitedError("HTTP 429 Too Many Requests"))
+
+    def test_bootstrap_reports_the_redacted_lti_error_rather_than_masking_it(self) -> None:
+        with self.assertRaises(SessionRequired) as raised:
+            self._bootstrap_failing(pan.lti_http.LtiHttpError(
+                "LTI redirect target outside the allowed origins https://evil.example.org/hop?token=secret"))
+        self.assertIn("Panopto session expired", str(raised.exception))
+        self.assertIn("outside the allowed origins", str(raised.exception))
+        self.assertNotIn("secret", str(raised.exception))
+
+    def test_rate_limit_during_launch_or_menu_query_propagates(self) -> None:
+        rate_limited = RateLimitedError("HTTP 429 Too Many Requests")
+        with patch.object(pan.lti_http, "launch_lti_http", side_effect=rate_limited):
+            with self.assertRaises(RateLimitedError):
+                self._resolve()
+            with self.assertRaises(RateLimitedError):
+                pan.bootstrap_cookies_http([self.launch_url], fetcher=self.fetcher, site_config=self.site,
+                                           cookie_store=self.store)
+
+        def _raise(*_args: object, **_kwargs: object) -> object:
+            raise rate_limited
+
+        fetcher = SimpleNamespace(cookie_store=self.store, transport=None, fetch_text=_raise, fetch_json=_raise)
+        with self.assertRaises(RateLimitedError):
+            pan.discover_course_menu_panopto_tools_http(fetcher, course_id="_1_1", site_config=self.site)
+        with self.assertRaises(RateLimitedError):
+            pan.discover_course_menu_panopto_links(
+                self.root, fetcher, course_id="_1_1", pages=[], site_config=self.site)
+
     def test_bootstrap_without_a_cookie_store_fails_closed(self) -> None:
         """A fetcher without the session store could not carry minted cookies: a wiring error, not a sign-in."""
         with self.assertRaises(RuntimeError) as ctx:
@@ -716,13 +755,13 @@ class PanoptoResolutionTests(unittest.TestCase):
         self.assertIn("requires the session cookie store", str(ctx.exception))
 
     def test_bootstrap_mints_nothing_when_the_course_menu_has_no_panopto_tool(self) -> None:
-        with patch.object(pan, "_discover_course_menu_panopto_tools_http", return_value=[]) as menu_query:
+        with patch.object(pan, "discover_course_menu_panopto_tools_http", return_value=[]) as menu_query:
             with self.assertRaises(SessionRequired):
                 self._bootstrap([], tree={"course_id": "_1_1"})
         menu_query.assert_called_once()
 
     def test_bootstrap_without_an_archived_tool_and_without_a_course_id_mints_nothing(self) -> None:
-        with patch.object(pan, "_discover_course_menu_panopto_tools_http",
+        with patch.object(pan, "discover_course_menu_panopto_tools_http",
                           side_effect=AssertionError("no course id: no menu query")) as menu_query:
             with self.assertRaises(SessionRequired):
                 self._bootstrap([])
@@ -1043,7 +1082,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
                 ]
             }),
         )
-        combined = pan._discover_course_menu_panopto_tools_http(fetcher, course_id="_9007_1", site_config=self.site)
+        combined = pan.discover_course_menu_panopto_tools_http(fetcher, course_id="_9007_1", site_config=self.site)
         self.assertEqual(
             [t["href"] for t in combined],
             [
@@ -1075,7 +1114,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
                 ]
             }),
         )
-        tools = pan._discover_course_menu_panopto_tools_http(
+        tools = pan.discover_course_menu_panopto_tools_http(
             fetcher_404_classic, course_id="_9007_1", site_config=self.site
         )
         self.assertEqual([t["href"] for t in tools], [self.ultra_launch])
@@ -1084,7 +1123,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
             fetch_text=MagicMock(return_value=f'<a href="{self.classic_launch}">Panopto</a>'),
             fetch_json=MagicMock(side_effect=FetchError("Not Found", http_status=404)),
         )
-        tools2 = pan._discover_course_menu_panopto_tools_http(
+        tools2 = pan.discover_course_menu_panopto_tools_http(
             fetcher_404_ultra, course_id="_9007_1", site_config=self.site
         )
         self.assertEqual([t["href"] for t in tools2], [self.classic_launch])
@@ -1094,7 +1133,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
             fetch_json=MagicMock(side_effect=SessionRequired("Blackboard session expired")),
         )
         with self.assertRaises(SessionRequired):
-            pan._discover_course_menu_panopto_tools_http(
+            pan.discover_course_menu_panopto_tools_http(
                 fetcher_auth_err, course_id="_9007_1", site_config=self.site
             )
 

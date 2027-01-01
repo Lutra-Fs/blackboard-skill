@@ -317,6 +317,8 @@ def _collect_attempt_ids(
                 aid = str(row.get("id") or "").strip()
                 if aid and aid not in ordered:
                     ordered.append(aid)
+        except (SessionRequired, RateLimitedError):
+            raise
         except FetchError:
             pass
     for candidate in (first_id, last_id):
@@ -389,6 +391,8 @@ def fetch_gradebook(
                     cat = detail.get("gradebookCategory")
                     if isinstance(cat, dict):
                         category_name = normalize_inline(str(cat.get("title") or ""))
+            except (SessionRequired, RateLimitedError):
+                raise
             except FetchError:
                 pass
 
@@ -399,6 +403,8 @@ def fetch_gradebook(
                     _bb_url(site_config, f"/learn/api/v1/courses/{cid}/gradebook/attempts/{aid}"),
                     url_policy=site_config.matches_origin,
                 )
+            except (SessionRequired, RateLimitedError):
+                raise
             except FetchError:
                 continue
             if not isinstance(raw_attempt, dict):
@@ -646,18 +652,22 @@ def save_gradebook(
         item_dir.mkdir(parents=True, exist_ok=True)
 
         used_names: set[str] = {"feedback.md"}
-        for att_idx, att in enumerate(item.get("attempts") or [], start=1):
+        for att in item.get("attempts") or []:
             for f_entry in att.get("submission_files") or []:
                 url = str(f_entry.get("url") or "")
                 if not url or not is_trusted_attachment_source_url(url, site_config=site_config):
                     f_entry["download_error"] = "untrusted submission file URL"
                     continue
                 fname = safe_filename(str(f_entry.get("name") or "submission"), url)
-                if fname.lower() in {n.lower() for n in used_names}:
+                if fname.lower() in used_names:
                     stem = Path(fname).stem
                     ext = Path(fname).suffix
-                    fname = f"{stem}_attempt{att_idx}{ext}"
-                used_names.add(fname)
+                    # Same-name files within one attempt get a running suffix so none overwrites another.
+                    suffix = 2
+                    while f"{stem}_{suffix}{ext}".lower() in used_names:
+                        suffix += 1
+                    fname = f"{stem}_{suffix}{ext}"
+                used_names.add(fname.lower())
                 dest = safe_archive_path(item_dir, fname, label="submission file")
                 try:
                     fetcher.download(url, dest, url_policy=is_safe_public_https_url)

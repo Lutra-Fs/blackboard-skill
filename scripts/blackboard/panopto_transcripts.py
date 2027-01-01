@@ -14,10 +14,11 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
+from .browser_backend import SessionRequired
 from . import captions
 from . import lti_http
 from .resource_store import is_private_stage, write_stage_json
-from .safe_fetch import FetchError
+from .safe_fetch import FetchError, RateLimitedError
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
@@ -322,13 +323,17 @@ def parse_ultra_lti_panopto_tools(payload: Any, *, course_id: str, site_config: 
     return tools
 
 
-def _discover_course_menu_panopto_tools_http(
+def discover_course_menu_panopto_tools_http(
     fetcher: HttpFetcher,
     *,
     course_id: str,
     site_config: SiteConfig,
 ) -> list[dict[str, Any]]:
-    """Query classic course menu HTML and Ultra LTI placements over ``HttpFetcher``."""
+    """Query classic course menu HTML and Ultra LTI placements over ``HttpFetcher``.
+
+    ``SessionRequired``/``RateLimitedError`` propagate; another ``FetchError`` on either source
+    means that source contributes no tools.
+    """
     origin = site_config.origin.rstrip("/")
     encoded_course_id = _encode_uri_component(course_id)
     classic_url = f"{origin}/webapps/blackboard/content/courseMenu.jsp?course_id={encoded_course_id}"
@@ -337,12 +342,16 @@ def _discover_course_menu_panopto_tools_http(
     try:
         classic_html = fetcher.fetch_text(classic_url, url_policy=site_config.matches_origin)
         classic_tools = parse_classic_course_menu_panopto_tools(classic_html, site_config=site_config)
+    except (SessionRequired, RateLimitedError):
+        raise
     except FetchError:
         classic_tools = []
 
     try:
         ultra_payload = fetcher.fetch_json(ultra_url, url_policy=site_config.matches_origin)
         ultra_tools = parse_ultra_lti_panopto_tools(ultra_payload, course_id=course_id, site_config=site_config)
+    except (SessionRequired, RateLimitedError):
+        raise
     except FetchError:
         ultra_tools = []
 
@@ -387,6 +396,8 @@ def _resolve_panopto_tool_links_http(
         if not folder_id:
             return []
         return fetch_folder_sessions(fetcher, folder_id, root=root, site_config=site_config)
+    except (SessionRequired, RateLimitedError):
+        raise
     except (lti_http.LtiHttpError, FetchError):
         return []
 
@@ -415,6 +426,8 @@ def bootstrap_cookies_http(
                 cookie_store=cookie_store,
                 transport=lti_http.transport_for(fetcher),
             )
+        except (SessionRequired, RateLimitedError):
+            raise
         except (lti_http.LtiHttpError, FetchError):
             continue
         if result.cookies:
@@ -471,7 +484,7 @@ def discover_course_menu_panopto_links(
     """
     site = site_config
     links: dict[str, PanoptoLink] = {}
-    tools = archived_panopto_tools(pages, site_config=site) or _discover_course_menu_panopto_tools_http(
+    tools = archived_panopto_tools(pages, site_config=site) or discover_course_menu_panopto_tools_http(
         fetcher, course_id=course_id, site_config=site,
     )
     for tool in tools:

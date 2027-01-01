@@ -10,16 +10,17 @@ Scanned: git-tracked text files under ``scripts/``, ``tests/``, ``docs/``,
 ``.github/`` and the root ``*.md`` (binary files, ``.venv`` and
 ``__pycache__`` are skipped). Rules:
 
-* ``home-path``: no local home directories (``/Users/<name>/`` or
-  ``/home/<name>/``) other than the generic placeholders ``user``,
-  ``runner`` and ``example``.
+* ``home-path``: no local home directories (``/Users/<name>/``,
+  ``/home/<name>/`` or the Windows ``C:\\Users\\<name>\\``) other than the
+  generic placeholders ``user``, ``runner`` and ``example``.
 * ``academic-domain``: no ``.edu``, ``.edu.<cc>`` or ``.ac.<cc>`` hostnames
   unless the registrable domain is ``example.edu`` (or a subdomain of it).
 * ``course-code``: no four-capital-letter + four-digit course codes (such as
   ``SUBJ1234`` with a real department prefix) unless the letter prefix is a
   generic token such as ``TEST`` or ``UNIT``.
 * ``leganto-list-id``: no 15-19 digit Leganto list ID in a
-  ``/leganto/.../lists/<digits>`` URL unless it is obviously synthetic.
+  ``/leganto/.../lists/<digits>`` URL or as a bare ``"listId"`` JSON value
+  unless it is obviously synthetic.
 
 Exit status is 0 when every rule passes and 1 with ``file:line: rule: detail``
 lines otherwise.
@@ -38,6 +39,8 @@ SKIPPED_PARTS = frozenset({".git", ".venv", "__pycache__"})
 
 GENERIC_HOME_NAMES = frozenset({"user", "runner", "example"})
 HOME_PATH_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9_.-]+)/")
+# Windows paths are case-insensitive, so ``Users`` matches in any case.
+WINDOWS_HOME_PATH_RE = re.compile(r"\b[A-Za-z]:\\[Uu][Ss][Ee][Rr][Ss]\\([A-Za-z0-9_.-]+)\\")
 
 ACADEMIC_DOMAIN_RE = re.compile(r"\b((?:[a-z0-9-]+\.)+?(?:edu(?:\.[a-z]{2})?|ac\.[a-z]{2}))(?![a-z0-9-])", re.IGNORECASE)
 SYNTHETIC_DOMAIN_LABEL = "example"
@@ -52,6 +55,7 @@ GENERIC_CODE_PREFIXES = frozenset(
 )
 
 LEGANTO_LIST_ID_RE = re.compile(r"/leganto/\S*?/lists/(\d{15,19})(?!\d)")
+LEGANTO_JSON_LIST_ID_RE = re.compile(r'"listId"\s*:\s*"?(\d{15,19})"?(?!\d)')
 SYNTHETIC_LIST_ID = "12345678900000001"
 
 
@@ -97,6 +101,9 @@ def line_violations(line: str) -> Iterator[tuple[str, str]]:
     for match in HOME_PATH_RE.finditer(line):
         if match.group(1) not in GENERIC_HOME_NAMES:
             yield "home-path", f"local home path '{match.group(0)}'"
+    for match in WINDOWS_HOME_PATH_RE.finditer(line):
+        if match.group(1) not in GENERIC_HOME_NAMES:
+            yield "home-path", f"local home path '{match.group(0)}'"
     for match in ACADEMIC_DOMAIN_RE.finditer(line):
         if not is_synthetic_domain(match.group(1)):
             yield "academic-domain", f"non-synthetic academic domain '{match.group(1)}'"
@@ -104,6 +111,9 @@ def line_violations(line: str) -> Iterator[tuple[str, str]]:
         if match.group(1) not in GENERIC_CODE_PREFIXES:
             yield "course-code", f"real-looking course code '{match.group(0)}'"
     for match in LEGANTO_LIST_ID_RE.finditer(line):
+        if not is_synthetic_list_id(match.group(1)):
+            yield "leganto-list-id", f"non-synthetic Leganto list ID '{match.group(1)}'"
+    for match in LEGANTO_JSON_LIST_ID_RE.finditer(line):
         if not is_synthetic_list_id(match.group(1)):
             yield "leganto-list-id", f"non-synthetic Leganto list ID '{match.group(1)}'"
 

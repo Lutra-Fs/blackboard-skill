@@ -20,9 +20,12 @@ from blackboard import grades as gb  # noqa: E402
 from blackboard import providers  # noqa: E402
 from blackboard.archive_repository import ArchiveState  # noqa: E402
 from blackboard.browser_backend import SessionRequired  # noqa: E402
+from blackboard.cli_requests import UsageError  # noqa: E402
 from blackboard.cli_requests import FetchRequest  # noqa: E402
 from blackboard.cookie_store import CookieStore  # noqa: E402
-from blackboard.safe_fetch import FetchError, HttpFetcher  # noqa: E402
+from blackboard.safe_fetch import FetchError, HttpFetcher, RateLimitedError  # noqa: E402
+from blackboard.course_changes import _registered_files, remove_files  # noqa: E402
+from blackboard.resource_store import Store  # noqa: E402
 from blackboard.site_config import SiteConfig  # noqa: E402
 from blackboard.sync_models import Attachment, Page  # noqa: E402
 
@@ -357,6 +360,30 @@ def _save_payload(stage: Path, columns: list[dict], *, pages: list[Page] | None 
 
 
 class GradebookLayoutTests(unittest.TestCase):
+    def test_same_name_submission_files_in_one_attempt_never_overwrite_each_other(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            downloaded: dict[str, bytes] = {}
+
+            def _download(url: str, dest: Path, **_kwargs: object) -> None:
+                content = b"%PDF-1.4\n% " + url.encode("utf-8") + b"\n%%EOF\n"
+                downloaded[url] = content
+                dest.write_bytes(content)
+
+            column = _column("_51_1", "Assessment 1: Report")
+            column["attempts"][0]["submission_files"] = [
+                {"name": "report.pdf", "url": "https://files.example.edu/report.pdf"},
+                {"name": "report.pdf", "url": "https://files.example.edu/report-v2.pdf"},
+                {"name": "report.pdf", "url": "https://files.example.edu/report-v3.pdf"},
+            ]
+            payload = {"course_id": "_101_1", "revision_fingerprint": "fp-test", "items": [column]}
+            gb.save_gradebook(stage, payload, SimpleNamespace(download=_download), site_config=SITE)
+
+            files = payload["items"][0]["attempts"][0]["submission_files"]
+            self.assertEqual([f["local_name"] for f in files], ["report.pdf", "report_2.pdf", "report_3.pdf"])
+            for entry in files:
+                self.assertEqual((stage / entry["local_path"]).read_bytes(), downloaded[entry["url"]])
+
     def test_assignment_and_assessment_task_titles_map_to_numbered_assessment(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stage = Path(td)
@@ -487,6 +514,66 @@ class GradesProviderIntegrationTests(unittest.TestCase):
         self.assertIn("grades", providers.REGISTRY)
         self.assertIn("grades", providers.OPT_IN_KINDS)
         self.assertNotIn("grades", providers.DEFAULT_KINDS)
+
+    def test_rm_of_last_grades_file_requires_exclude_superseded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_archive(root)
+            fetcher, _ = _make_fetcher(_sample_routes())
+            session = SimpleNamespace(transport=lambda: (SimpleNamespace(), fetcher), close=lambda: None)
+            try:
+                with patch("blackboard.safe_fetch.is_resolved_public_https_url", return_value=True):
+                    svc.fetch(root, FetchRequest(kinds=("grades",)), session=session, site_config=SITE)
+            finally:
+                fetcher.close()
+            grades_json = "_blackboard/grades.json"
+            self.assertTrue((root / grades_json).is_file())
+            with Store(root) as db:
+                grades_files = sorted(
+                    rel for rel, rows in _registered_files(db).items()
+                    if any(row["kind"] == "grades" for row in rows)
+                )
+            self.assertIn(grades_json, grades_files)
+            self.assertGreater(len(grades_files), 1)
+            with self.assertRaises(UsageError) as error:
+                remove_files(root, grades_files, "reviewed")
+            self.assertIn("--exclude-superseded", str(error.exception))
+            self.assertIn("grades:", str(error.exception))
+            self.assertTrue((root / grades_json).is_file())
+            result = remove_files(root, grades_files, "reviewed", exclude_superseded=True)
+            self.assertTrue(any(row["resource_id"].startswith("grades:") for row in result["excluded_resources"]))
+            self.assertFalse((root / grades_json).exists())
+            self.assertTrue(svc.validate(root, site_config=SITE)["ok"])
+
+
+class GradebookRateLimitTests(unittest.TestCase):
+    """A 429 is never swallowed by the per-column/per-attempt fallbacks."""
+
+    @staticmethod
+    def _fetcher(rate_limited_fragment: str) -> SimpleNamespace:
+        def _fetch_json(url: str, **_kwargs: object) -> object:
+            if rate_limited_fragment in url:
+                raise RateLimitedError("HTTP 429 Too Many Requests", origin=SITE.origin)
+            if "gradebook/columns?" in url:
+                return {"results": [{"id": "_11_1", "columnName": "Assessment 1", "position": 0}]}
+            if "gradebook/grades?" in url:
+                return {"results": [{"columnId": "_11_1", "firstAttemptId": "_7_1", "lastAttemptId": "_8_1"}]}
+            return {"id": "_900_1"}
+
+        return SimpleNamespace(fetch_json=_fetch_json)
+
+    def test_rate_limit_in_column_detail_and_attempt_fetch_propagates(self) -> None:
+        for fragment in ("?expand=", "/gradebook/attempts/_7_1"):
+            with self.subTest(fragment=fragment):
+                with self.assertRaises(RateLimitedError):
+                    gb.fetch_gradebook(self._fetcher(fragment), "_101_1", site_config=SITE)
+
+    def test_rate_limit_in_multi_attempt_lookup_propagates(self) -> None:
+        with self.assertRaises(RateLimitedError):
+            gb._collect_attempt_ids(
+                self._fetcher("/attempts?"), "_101_1", "_11_1", "_900_1",
+                {"firstAttemptId": "_7_1", "lastAttemptId": "_8_1"}, site_config=SITE,
+            )
 
 
 if __name__ == "__main__":

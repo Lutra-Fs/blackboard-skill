@@ -463,12 +463,19 @@ class CheckPrivacyTests(TempDirTestCase):
 
     def test_rule_patterns(self) -> None:
         bad = {
-            "home-path": ["/Us" + "ers/alice/docs", "/ho" + "me/bob/archive"],
+            "home-path": [
+                "/Us" + "ers/alice/docs",
+                "/ho" + "me/bob/archive",
+                "C:\\Us" + "ers\\carol\\docs",
+                "d:\\US" + "ERS\\dave\\archive",
+            ],
             "academic-domain": ["campus.fakeuni." + "edu.au", "https://www.olduni." + "ac.uk/x.pdf"],
             "course-code": ["AB" + "CD1234", "TE" + "AC7116"],
             "leganto-list-id": [
                 "/leganto/nui/lists/" + "98765432109876543",
                 "/leganto/rl/files/ris/lists/" + "98765432101234567",
+                '"listId": ' + "98765432109876543",
+                '"listId"   :   "' + "98765432101234567\"",
             ],
         }
         for rule, samples in bad.items():
@@ -488,6 +495,9 @@ class CheckPrivacyTests(TempDirTestCase):
                 'course_root = tmp / "COURSE101"',
                 'list_url = "https://reading.example.edu/leganto/nui/lists/' + check_privacy.SYNTHETIC_LIST_ID + '"',
                 'stub = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/11111111111111111"',
+                'home_win = "C:\\\\Users\\\\user\\\\docs"',
+                'list_id = {"listId": "' + check_privacy.SYNTHETIC_LIST_ID + '"}',
+                'short = {"listId": "123456"}',
                 'doc = "https://docs.example.org/guides/getting-started.pdf"',
                 'mode = ("campus", "CAMPUS")',
             )

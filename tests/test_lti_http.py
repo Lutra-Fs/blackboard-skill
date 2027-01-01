@@ -696,10 +696,24 @@ class LtiHttpUnitTests(LtiHttpTestCase):
         self.assertEqual(browser.fetches, 1)
         self.assertEqual(store.cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=rotated")
         self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
-        # A later browser snapshot is authoritative again (minted cookies live only in this process).
+        # The 300 s TTL re-reads the browser, but minted cookies are overlaid again on top of it:
+        # a long Panopto/Leganto run never loses its minted cookies mid-run.
+        store._cache_at -= 301
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        self.assertEqual(browser.fetches, 2)
+        self.assertEqual(store.cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=rotated")
+        # An explicit ``update`` with a fresh browser snapshot is authoritative again (minted cookies
+        # live only in this process); an expired minted cookie is dropped from the overlay.
+        store.merge([{"name": "short", "value": "v", "domain": "video.example.edu", "path": "/", "expires": 1.0}])
+        store._cache_at -= 301
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
         store.update([BB_COOKIE])
         self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), "")
         self.assertEqual(store.cookie_header(f"{LEARN}/"), "session=bb-1")
+        store.merge([{"name": ".ASPXAUTH", "value": "minted-auth", "domain": "video.example.edu", "path": "/", "secure": True}])
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        store.refresh()  # explicit reset drops minted cookies
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), "")
 
     def test_oidc_login_initiation_form_replays_over_http(self) -> None:
         site = SiteConfig(origin=LEARN, leganto_origin=READING)
@@ -744,6 +758,30 @@ class LtiHttpUnitTests(LtiHttpTestCase):
         )
         self.assertEqual(result.final_url, LIST_URL)
         self.assertEqual(store.cookie_header(LIST_URL), "JSESSIONID=leg-2")
+
+    def test_lti_handoff_form_wins_over_an_embedded_webforms_postback(self) -> None:
+        html = (
+            WEBFORMS_PAGE.decode("utf-8")
+            .replace("</form>", "<input type=\"hidden\" name=\"id_token\" value=\"jwt-1\"/></form>")
+        )
+        auto = lti_http._auto_submit_form(html)
+        self.assertIsNotNone(auto)
+        form, postback = auto  # type: ignore[misc]
+        self.assertFalse(postback)
+        self.assertEqual(form.inputs["id_token"], "jwt-1")
+        # Without the LTI inputs the same page is Panopto's iframe/postMessage postback.
+        form, postback = lti_http._auto_submit_form(WEBFORMS_PAGE.decode("utf-8"))  # type: ignore[misc]
+        self.assertTrue(postback)
+
+    def test_minted_cookies_never_target_the_blackboard_host(self) -> None:
+        site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
+        with httpx.Client() as client:
+            client.cookies.set("session", "bb-1", domain="learn.example.edu")
+            client.cookies.set(".ASPXAUTH", "minted", domain="video.example.edu")
+            minted = lti_http._minted_cookies(client, VIDEO, site)
+            self.assertEqual([cookie["name"] for cookie in minted], [".ASPXAUTH"])
+            # Even a misconfigured target on the Blackboard host itself mints nothing.
+            self.assertEqual(lti_http._minted_cookies(client, LEARN, site), [])
 
     def test_fetch_folder_sessions_unwraps_wcf_d_envelope(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)

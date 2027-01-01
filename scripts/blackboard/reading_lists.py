@@ -7,14 +7,15 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from . import lti_http
-from . import resource_store
 from .archive_io import (
     atomic_write_json,
     safe_artifact_name,
     utc_now_iso,
 )
+from .browser_backend import SessionRequired
+from . import resource_store
 from .resource_store import file_evidence, file_stat_key, record_stage_evidence
-from .safe_fetch import FetchError
+from .safe_fetch import FetchError, RateLimitedError
 from .site_config import SiteConfig
 from .sync_models import Page
 from .url_policy import is_blackboard_url, is_leganto_url
@@ -161,6 +162,8 @@ def resolve_leganto_list(
             cookie_store=store,
             transport=lti_http.transport_for(fetcher),
         )
+    except (SessionRequired, RateLimitedError):
+        raise
     except (lti_http.LtiHttpError, FetchError):
         return None
     list_url = leganto_list_url_for(result.final_url, result.html, site_config=site_config)

@@ -118,20 +118,24 @@ def _auto_submit_form(html: str) -> tuple[_HtmlForm, bool] | None:
     """The first POST form a browser would submit on its own, as ``(form, is_webforms_postback)``.
 
     An LTI launch handoff carries ``id_token`` or ``lti_message_type``; Panopto's LTI landing
-    page carries its iframe/postMessage check inputs and is posted back in place.
+    page carries its iframe/postMessage check inputs and is posted back in place. The LTI
+    handoffs are checked first so a landing page that embeds both is never mistaken for a postback.
     """
     parser = _FormParser()
     parser.feed(html)
     parser.close()
+    postbacks: list[_HtmlForm] = []
     for form in parser.forms:
         if form.method != "post":
             continue
-        if all(name in form.inputs for name in _WEBFORMS_POSTBACK_INPUTS):
-            return form, True
         if any(name in form.inputs for name in _LTI_LAUNCH_INPUTS):
             return form, False
         if all(name in form.inputs for name in _LTI_OIDC_LOGIN_INPUTS):
             return form, False
+        if all(name in form.inputs for name in _WEBFORMS_POSTBACK_INPUTS):
+            postbacks.append(form)
+    if postbacks:
+        return postbacks[0], True
     return None
 
 
@@ -187,13 +191,20 @@ def transport_for(fetcher: Any) -> httpx.BaseTransport | None:
     return transport
 
 
-def _minted_cookies(client: httpx.Client, target_origin: str) -> list[dict[str, Any]]:
-    """Cookies the target origin set during the handshake, as ``CookieStore``-compatible dicts."""
+def _minted_cookies(
+    client: httpx.Client, target_origin: str, site_config: SiteConfig,
+) -> list[dict[str, Any]]:
+    """Cookies the target origin set during the handshake, as ``CookieStore``-compatible dicts.
+
+    Blackboard's own host is never a minting target: a tool response cannot overwrite the
+    browser's Blackboard session cookie in the store.
+    """
     target_host = (urlsplit(target_origin).hostname or "").lower()
+    blackboard_host = (urlsplit(site_config.origin).hostname or "").lower()
     minted: list[dict[str, Any]] = []
     for cookie in client.cookies.jar:
         host = (cookie.domain or "").lower().lstrip(".")
-        if host != target_host or cookie.value is None:
+        if host != target_host or host == blackboard_host or cookie.value is None:
             continue
         minted.append({
             "name": cookie.name,
@@ -392,7 +403,7 @@ def launch_lti_http(
                 raise SessionRequired('Blackboard redirected the LTI launch to sign-in')
             auto = _auto_submit_form(html)
             if auto is None:
-                minted = _minted_cookies(client, target_origin)
+                minted = _minted_cookies(client, target_origin, site_config)
                 if minted:
                     cookie_store.merge(minted)
                 return LtiLaunchResult(final_url, html, minted)

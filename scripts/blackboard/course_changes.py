@@ -228,8 +228,11 @@ def remove_files(
             raise ArchiveIntegrityError('Unfinished file cleanup exists; rerun the original rm command to finish it')
         saved = _saved_removals(db, current_snapshot)
         planned = providers.plan_catalog(root, state, tree, pages, site)
-        planned_ids = {row['resource_id'] for row in planned}
         catalog = resource_catalog(db, planned)
+        # Dynamic recordings/discovery and opt-in kinds are registered without a planned row; the
+        # same active set ``compute_coverage`` expects is protected from removing its last file.
+        planned_ids = ({row['resource_id'] for row in planned} |
+                       {key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery', 'grades')})
         registered = _registered_files(db)
         verified_hashes: dict[Path, tuple[FileStatKey, str]] = {}
         old_refs: list[FileRef] = []

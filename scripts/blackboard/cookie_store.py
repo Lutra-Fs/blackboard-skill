@@ -20,7 +20,7 @@ class CookieProvider(Protocol):
 
     backend: str
 
-    def cookies(self, urls: list[str] | None = None) -> list[dict[str, Any]]: ...
+    def cookies(self, urls: list[str]) -> list[dict[str, Any]]: ...
 
     def close(self) -> None: ...
 
@@ -55,6 +55,9 @@ class CookieStore:
         self._browser = source
         self.domains = tuple(domains)
         self._cached: list[dict[str, Any]] | None = None
+        # Cookies minted in-process (an HTTP LTI handshake). They never reach the browser, so
+        # every browser re-read overlays them again until ``update``/``refresh`` resets them.
+        self._minted: list[dict[str, Any]] = []
         self._cache_at: float = 0.0
         self._lock = threading.Lock()
 
@@ -73,7 +76,7 @@ class CookieStore:
         self._snapshot(time.time(), max_age_seconds)
 
     def refresh(self) -> None:
-        """Drop the cache and re-read the browser after a hop may have minted cookies.
+        """Drop the cache (and any in-process minted cookies) and re-read the browser.
 
         A failed re-read leaves the cache empty so the next read retries rather than serving stale cookies.
         """
@@ -81,15 +84,17 @@ class CookieStore:
             self._cached = None
             self._cached = self._fetch_raw()
             self._cache_at = time.time()
+            self._minted = []
 
     def update(self, cookies: list[dict[str, Any]]) -> None:
-        """Inject a freshly captured CDP cookie snapshot into the cache."""
+        """Inject a freshly captured CDP cookie snapshot into the cache, dropping minted cookies."""
         valid = [
             dict(c) for c in cookies
             if isinstance(c, dict) and c.get("name") and c.get("value")
         ]
         with self._lock:
             self._cached = valid
+            self._minted = []
             self._cache_at = time.time()
 
     def merge(self, cookies: list[dict[str, Any]]) -> None:
@@ -97,6 +102,7 @@ class CookieStore:
 
         ``update`` replaces the cache with what the browser holds; minted cookies never
         reach the browser, so they replace same name/domain/path entries and leave the rest.
+        They are also kept in ``self._minted`` so the 300 s TTL re-read overlays them again.
         """
         incoming = [
             dict(c) for c in cookies
@@ -107,9 +113,15 @@ class CookieStore:
         self.warm()
         with self._lock:
             replaced = {_cookie_key(c) for c in incoming}
-            kept = [c for c in (self._cached or []) if _cookie_key(c) not in replaced]
-            self._cached = kept + incoming
+            self._minted = [c for c in self._minted if _cookie_key(c) not in replaced] + incoming
+            self._cached = self._overlay(self._cached or [])
             self._cache_at = time.time()
+
+    def _overlay(self, browser_cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Browser cookies with the non-expired minted ones on top (same key replaced)."""
+        live = [c for c in self._minted if not _is_expired(c, time.time())]
+        replaced = {_cookie_key(c) for c in live}
+        return [c for c in browser_cookies if _cookie_key(c) not in replaced] + live
 
     def _snapshot(self, now: float, max_age_seconds: float) -> list[dict[str, Any]]:
         cached = self._cached
@@ -118,7 +130,7 @@ class CookieStore:
         with self._lock:
             cached = self._cached
             if cached is None or (now - self._cache_at) > max_age_seconds:
-                cached = self._fetch_raw()
+                cached = self._overlay(self._fetch_raw())
                 self._cached = cached
                 self._cache_at = now
             return cached

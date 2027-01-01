@@ -332,10 +332,8 @@ def _offline_fetch_plan(root: Path, state: ArchiveState, tree: dict[str, Any], s
         if extra_kinds:
             opt_in_resources = providers.plan_resources(root, state, tree, pages, site, kinds=extra_kinds)
             resources = default_resources + opt_in_resources
-            opt_in_catalog = [
-                {k: v for k, v in item.items() if k != 'source'}
-                for item in opt_in_resources
-            ]
+            opt_in_catalog = providers.plan_catalog(
+                root, state, tree, pages, site, kinds=extra_kinds, resources=opt_in_resources)
         else:
             resources = default_resources
             opt_in_catalog = []

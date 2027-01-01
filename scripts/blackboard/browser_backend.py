@@ -189,24 +189,28 @@ class BrowserSession:
         finally:
             self._task_open = False
 
-    def cookies(self, urls: list[str] | None = None) -> list[dict[str, Any]]:
-        """Read cookies for ``urls`` (all profile cookies when ``None``) via the page's CDP passthrough."""
+    def cookies(self, urls: list[str]) -> list[dict[str, Any]]:
+        """Read cookies for ``urls`` via the page's CDP passthrough; ``urls`` is required so the
+        browser profile is never dumped wholesale (``None`` reads every site's cookies)."""
+        if not urls:
+            raise ValueError("cookie fetch requires at least one URL")
         finish_inline = not self._task_open
-        cdp_params = {"urls": list(urls)} if urls is not None else {}
+        cdp_params = {"urls": list(urls)}
+        read = (
+            f"const res = await page.cdp('Network.getCookies', {json.dumps(cdp_params)});\n"
+            f'console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
+        )
         if finish_inline:
             body = (
                 "try {\n"
-                f"  const res = await page.cdp('Network.getCookies', {json.dumps(cdp_params)});\n"
-                f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
+                + "".join(f"  {line}\n" for line in read.splitlines())
+                +
                 "} finally {\n"
                 "  try { await task.finish({keep: []}); } catch (e) {}\n"
                 "}\n"
             )
         else:
-            body = (
-                f"const res = await page.cdp('Network.getCookies', {json.dumps(cdp_params)});\n"
-                f'console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
-            )
+            body = read
         payload = self._run("cookie fetch", body, timeout=30, finish_inline=finish_inline)
         return _extract_valid_cookies(payload, op="cookie fetch")
 
