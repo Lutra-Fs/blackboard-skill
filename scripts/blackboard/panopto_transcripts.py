@@ -16,6 +16,7 @@ from .archive_io import (
     utc_now_iso,
 )
 from . import captions
+from . import lti_http
 from .resource_store import is_private_stage, write_stage_json
 from .safe_fetch import FetchError
 from .sync_models import Page
@@ -29,6 +30,14 @@ if TYPE_CHECKING:
 
 
 POLL_INTERVAL_SECONDS = 0.25
+# A Panopto folder id as a URL parameter (query or fragment) is an opaque bounded token;
+# in HTML only a GUID-shaped ``folderID`` is trusted.
+_FOLDER_ID_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_FOLDER_ID_IN_HTML = re.compile(
+    r"folder[Ii][Dd]\W{0,3}"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+PANOPTO_SESSIONS_SOURCE = "panopto-api-sessions"
 
 
 def captions_to_srt(captions_list: list[dict[str, Any]]) -> str:
@@ -66,6 +75,80 @@ def is_viewer_url(url: str, *, site_config: SiteConfig) -> bool:
     if not (query.get("id") or query.get("tid")):
         return False
     return parsed.path in {"/Panopto/Pages/Viewer.aspx", "/Panopto/Pages/Embed.aspx"}
+
+
+def extract_folder_id(final_url: str, html: str) -> str | None:
+    """The Panopto folder an LTI launch landed on: a ``folderID``/``folderId`` URL parameter
+    (query or fragment), else a GUID-shaped ``folderID`` in the HTML."""
+    parsed = urlparse(final_url)
+    for source in (parsed.query, parsed.fragment.lstrip("#?")):
+        for key in ("folderID", "folderId"):
+            values = parse_qs(source).get(key)
+            if values:
+                value = values[0].strip("\"'")
+                if _FOLDER_ID_TOKEN.fullmatch(value):
+                    return value
+    match = _FOLDER_ID_IN_HTML.search(html or "")
+    return match.group(1) if match else None
+
+
+def fetch_folder_sessions(
+    fetcher: HttpFetcher,
+    folder_id: str,
+    *,
+    root: Path,
+    site_config: SiteConfig,
+    max_results: int = 100,
+    max_pages: int = 25,
+) -> list[PanoptoLink]:
+    """List a Panopto folder's sessions through ``Data.svc/GetSessions`` over ``HttpFetcher``.
+
+    Cookie auth, rate limits, origin policy and size caps all come from the fetcher. Pages
+    are read until one comes back empty, ``TotalNumber`` is reached or ``max_pages`` is hit;
+    every session with a ``DeliveryID`` becomes a viewer link, deduplicated.
+    """
+    origin = (site_config.panopto_origin or "").rstrip("/")
+    if not origin:
+        raise ValueError("Panopto origin is not configured")
+    if max_results <= 0 or max_pages <= 0:
+        raise ValueError("max_results and max_pages must be positive")
+    endpoint = f"{origin}/Panopto/Services/Data.svc/GetSessions"
+    policy = lambda url: is_panopto_url(url, site_config=site_config)
+    links: list[PanoptoLink] = []
+    seen: set[str] = set()
+    fetched = 0
+    for page in range(max_pages):
+        payload = fetcher.post_json(
+            endpoint,
+            {"queryParameters": {"folderID": folder_id, "maxResults": max_results, "page": page}},
+            url_policy=policy,
+        )
+        # Panopto's ASP.NET WCF Data.svc wraps responses in {"d": {"Results": ..., "TotalNumber": ...}}.
+        envelope = payload.get("d") if isinstance(payload, dict) and isinstance(payload.get("d"), dict) else payload
+        results = envelope.get("Results") if isinstance(envelope, dict) else None
+        if not isinstance(results, list) or not results:
+            break
+        for session in results:
+            if not isinstance(session, dict):
+                continue
+            delivery_id = str(session.get("DeliveryID") or "").strip()
+            if not delivery_id:
+                continue
+            viewer_url = f"{origin}/Panopto/Pages/Viewer.aspx?id={quote(delivery_id, safe='')}"
+            if viewer_url in seen:
+                continue
+            seen.add(viewer_url)
+            links.append(PanoptoLink(
+                viewer_url,
+                course_root=root,
+                link_title=str(session.get("SessionName") or "") or None,
+                source_type=PANOPTO_SESSIONS_SOURCE,
+            ))
+        fetched += len(results)
+        total = envelope.get("TotalNumber") if isinstance(envelope, dict) else None
+        if isinstance(total, int) and not isinstance(total, bool) and fetched >= total:
+            break
+    return links
 
 
 def canonical_viewer_url(url: str, *, site_config: SiteConfig) -> str:
@@ -421,6 +504,63 @@ def supports_inline_cookie_capture(browser: Any, cookie_store: Any) -> bool:
     )
 
 
+def _resolve_panopto_tool_links_http(
+    fetcher: HttpFetcher,
+    root: Path,
+    tool_url: str,
+    *,
+    site_config: SiteConfig,
+    cookie_store: CookieStore,
+) -> list[PanoptoLink] | None:
+    """Pure-HTTP LTI launch → folder listing; ``None`` when the browser must take over.
+
+    ``SessionRequired`` propagates (never masked by a fallback); ``LtiHttpError`` and
+    ``FetchError`` mean this tenant's handshake is not replayable over HTTP, and a landing
+    page without a ``folderID`` cannot be listed, so the browser resolves it instead.
+    """
+    try:
+        result = lti_http.launch_lti_http(
+            tool_url,
+            site_config=site_config,
+            target_origin=site_config.panopto_origin or "",
+            cookie_store=cookie_store,
+            transport=lti_http.transport_for(fetcher),
+        )
+        if is_viewer_url(result.final_url, site_config=site_config):
+            return [PanoptoLink(result.final_url, course_root=root, source_type="course-menu-current-viewer")]
+        folder_id = extract_folder_id(result.final_url, result.html)
+        if not folder_id:
+            return None
+        return fetch_folder_sessions(fetcher, folder_id, root=root, site_config=site_config)
+    except (lti_http.LtiHttpError, FetchError):
+        return None
+
+
+def bootstrap_cookies_http(
+    tool_url: str,
+    *,
+    fetcher: HttpFetcher,
+    site_config: SiteConfig,
+    cookie_store: CookieStore,
+) -> list[dict[str, Any]]:
+    """Mint Panopto cookies through the pure-HTTP LTI launch; empty when the browser must bootstrap.
+
+    ``launch_lti_http`` merges the minted cookies into ``cookie_store`` itself. ``SessionRequired``
+    propagates; ``LtiHttpError``/``FetchError`` mean the handshake is not replayable here.
+    """
+    try:
+        result = lti_http.launch_lti_http(
+            tool_url,
+            site_config=site_config,
+            target_origin=site_config.panopto_origin or "",
+            cookie_store=cookie_store,
+            transport=lti_http.transport_for(fetcher),
+        )
+    except (lti_http.LtiHttpError, FetchError):
+        return []
+    return result.cookies
+
+
 def resolve_panopto_tool_links(
     browser: BrowserSession,
     root: Path,
@@ -430,8 +570,13 @@ def resolve_panopto_tool_links(
     retry_count: int,
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
+    fetcher: HttpFetcher | None = None,
 ) -> list[PanoptoLink]:
-    """Open one LTI tool and read its recording links in one ego-browser subprocess.
+    """Resolve one LTI tool's recording links: over HTTP first, else in one ego-browser subprocess.
+
+    With ``fetcher`` and ``cookie_store``, the launch is replayed over HTTP (``lti_http``)
+    and the folder is listed through ``GetSessions``; only an unreplayable handshake or an
+    unlisted landing page falls back to the browser (``SessionRequired`` propagates).
 
     Reads repeat within ``wait_seconds * retry_count``; no sleep follows the last read.
     With ``cookie_store``, LTI-minted Panopto cookies are captured and injected inline.
@@ -439,6 +584,12 @@ def resolve_panopto_tool_links(
     site = site_config
     if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
         return []
+    if fetcher is not None and cookie_store is not None and site.panopto_origin:
+        http_links = _resolve_panopto_tool_links_http(
+            fetcher, root, tool_url, site_config=site, cookie_store=cookie_store,
+        )
+        if http_links is not None:
+            return http_links
     budget = wait_seconds * max(1, retry_count)
     panopto_origin = json.dumps(site.panopto_origin or "")
     ready_js = (
@@ -535,6 +686,7 @@ def discover_course_menu_panopto_links(
             retry_count=retry_count,
             site_config=site,
             cookie_store=effective_cookie_store,
+            fetcher=fetcher,
         ):
             add_unique_link(links, link, site_config=site)
     return list(links.values())

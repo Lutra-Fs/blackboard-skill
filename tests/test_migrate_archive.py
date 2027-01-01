@@ -104,9 +104,9 @@ class MigrateArchiveTests(unittest.TestCase):
 
     def test_scan_discovers_multiple_archives_and_flags_legacy_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            wsu = Path(tmp) / "WSU"
-            a = wsu / "Term1" / "CourseA"
-            b = wsu / "Term2" / "CourseB"
+            courses = Path(tmp) / "Courses"
+            a = courses / "Term1" / "CourseA"
+            b = courses / "Term2" / "CourseB"
             a.mkdir(parents=True)
             b.mkdir(parents=True)
             key_a = _seed_archive(a)
@@ -124,7 +124,7 @@ class MigrateArchiveTests(unittest.TestCase):
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = migrate_archive.main(["--scan", str(wsu), "--apply"])
+                code = migrate_archive.main(["--scan", str(courses), "--apply"])
             self.assertEqual(code, 0)
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["errors"], [])

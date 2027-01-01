@@ -279,6 +279,9 @@ class HttpFetcher:
         self.cookie_store = cookie_store
         self.auth_origin = auth_origin
         self.site = site_config
+        # Kept so an in-process HTTP handshake (e.g. the LTI launch) can share
+        # this fetcher's injected transport; None means the network.
+        self.transport = transport
         # Built directly rather than via Client.build_request() so httpx's cookie
         # jar never replays Set-Cookie: only the per-hop scoped Cookie header is sent.
         self._client = httpx.Client(transport=transport, follow_redirects=False)
@@ -856,5 +859,28 @@ class HttpFetcher:
         })
         merged.update(headers)
         request = self._build_request(url, method="POST", headers=merged, data=payload, timeout=timeout)
+        response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
+        return self._read_json_response(response)
+
+    def post_json(
+        self,
+        url: str,
+        payload: Any,
+        *,
+        url_policy: Callable[[str], bool] = is_safe_public_https_url,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> Any:
+        """POST a JSON body with cookie auth and return JSON under ``fetch_json``'s policy and size cap."""
+        if not self._is_allowed_target(url, url_policy):
+            raise FetchError("URL rejected by HTTPS origin policy")
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        merged = httpx.Headers({
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/json; charset=utf-8",
+        })
+        merged.update(headers)
+        request = self._build_request(url, method="POST", headers=merged, data=body, timeout=timeout)
         response, _ = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
         return self._read_json_response(response)

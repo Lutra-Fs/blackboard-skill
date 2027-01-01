@@ -646,10 +646,12 @@ class PanoptoProvider(Provider):
         return [_record('panopto', url, link) for url, link in links.items()], results
 
     def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
-        """Open one Panopto recording or archived LTI tool once to mint Panopto cookies.
+        """Mint Panopto cookies once: over the HTTP LTI launch when an archived tool exists, else in the browser.
 
-        Polls cookies inside one ego-browser subprocess for at most
-        ``_AUTH_TIMEOUT_SECONDS`` and injects them into the session's cookie store.
+        An archived Panopto LTI tool is replayed over HTTP first (``lti_http``), which merges
+        the minted cookies into the session's cookie store; only when that fails or yields no
+        Panopto cookies does one ego-browser subprocess poll cookies instead, for at most
+        ``_AUTH_TIMEOUT_SECONDS`` (``SessionRequired`` propagates).
         """
         if ctx.panopto_bootstrapped:
             return
@@ -662,6 +664,12 @@ class PanoptoProvider(Provider):
         tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
         target_url = tools[0]['href'] if tools else link.url
         match_url = pan.delivery_info_url(ctx.site)
+        if tools and ctx.site.panopto_origin:
+            minted = pan.bootstrap_cookies_http(
+                tools[0]['href'], fetcher=fetcher, site_config=ctx.site, cookie_store=cookie_store,
+            )
+            if minted:
+                return
         cookies = browser.open_and_poll_cookies(
             target_url,
             list(cookie_store.domains),

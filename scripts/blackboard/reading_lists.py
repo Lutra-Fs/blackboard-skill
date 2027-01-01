@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from . import lti_http
 from . import resource_store
 from .archive_io import (
     atomic_write_json,
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
 
 
 POLL_INTERVAL_SECONDS = 0.25
+# A Leganto list id embedded in the settled page's HTML (e.g. ``"listId":"<digits>"``) or in
+# a list path the page links to, for tenants whose final URL carries no list route.
+_LEGANTO_LIST_ID_IN_HTML = re.compile(r"""\blistId["']?\s*[:=]\s*["']?(\d{6,})""")
+_LEGANTO_LIST_PATH_IN_HTML = re.compile(r"/leganto/nui/lists/(\d+)")
 
 
 def leganto_list_id(url: str, *, site_config: SiteConfig) -> str | None:
@@ -33,6 +38,19 @@ def leganto_list_id(url: str, *, site_config: SiteConfig) -> str | None:
         return None
     match = re.search(r"/leganto/nui/lists/(\d+)(?:/|$)", urlparse(url).path)
     return match.group(1) if match else None
+
+
+def leganto_list_url_for(final_url: str, html: str, *, site_config: SiteConfig) -> str | None:
+    """The canonical list URL an LTI launch settled on: the final URL when it is a list route,
+    else ``{leganto_origin}/leganto/nui/lists/{id}`` from the list id in the page's HTML."""
+    if leganto_list_id(final_url, site_config=site_config):
+        return final_url
+    if not is_leganto_url(final_url, site_config=site_config):
+        return None
+    match = _LEGANTO_LIST_ID_IN_HTML.search(html or "") or _LEGANTO_LIST_PATH_IN_HTML.search(html or "")
+    if not match or not site_config.leganto_origin:
+        return None
+    return f"{site_config.leganto_origin.rstrip('/')}/leganto/nui/lists/{match.group(1)}"
 
 
 def leganto_ris_export_target(list_url: str, *, site_config: SiteConfig) -> tuple[str, str] | None:
@@ -142,13 +160,22 @@ def resolve_leganto_list(
     retry_count: int,
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
+    fetcher: HttpFetcher | None = None,
 ) -> tuple[str, str, int] | None:
-    """Open the LTI launch and read the list once the browser settles, in one ego-browser subprocess.
+    """Resolve the LTI launch to its list: over HTTP first, else in one ego-browser subprocess.
+
+    With ``fetcher`` and ``cookie_store``, the launch is replayed over HTTP (``lti_http``)
+    and a list id in the final URL or the settled HTML resolves the list without a browser;
+    otherwise the browser settles the launch (``SessionRequired`` propagates).
 
     Polls every ``POLL_INTERVAL_SECONDS`` within ``wait_seconds * retry_count`` (no sleep
     after the last read). With ``cookie_store``, the LTI-minted Leganto session cookie is
     captured and injected in the same script.
     """
+    if fetcher is not None and cookie_store is not None and site_config.leganto_origin:
+        resolved = _resolve_leganto_list_http(tool, fetcher, site_config=site_config, cookie_store=cookie_store)
+        if resolved is not None:
+            return resolved
     budget = wait_seconds * max(1, retry_count)
     leganto_origin = json.dumps(site_config.leganto_origin or "")
     ready_js = (
@@ -178,6 +205,34 @@ def resolve_leganto_list(
     if cookie_store is not None and cookies is not None:
         cookie_store.update(cookies)
     return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
+
+
+def _resolve_leganto_list_http(
+    tool: ReadingListTool,
+    fetcher: HttpFetcher,
+    *,
+    site_config: SiteConfig,
+    cookie_store: CookieStore,
+) -> tuple[str, str, int] | None:
+    """Pure-HTTP LTI launch → list URL; ``None`` when the browser must take over.
+
+    ``SessionRequired`` propagates (never masked by a fallback); ``LtiHttpError`` or a settled
+    page without a list id means the browser resolves the launch instead.
+    """
+    try:
+        result = lti_http.launch_lti_http(
+            tool.launch_url,
+            site_config=site_config,
+            target_origin=site_config.leganto_origin or "",
+            cookie_store=cookie_store,
+            transport=lti_http.transport_for(fetcher),
+        )
+    except lti_http.LtiHttpError:
+        return None
+    list_url = leganto_list_url_for(result.final_url, result.html, site_config=site_config)
+    if not list_url:
+        return None
+    return list_url, tool.title, 0
 
 
 def export_leganto_excel(
@@ -232,11 +287,11 @@ def export_reading_list(
         resolved = cached
     else:
         cookie_store = getattr(fetcher, "cookie_store", None)
-        # The LTI launch mints the Leganto session cookie; the store captures it
-        # inside the same subprocess, so the RIS/Excel downloads carry it.
+        # The LTI launch mints the Leganto session cookie (over HTTP, else inside the
+        # browser subprocess); the store captures it so the RIS/Excel downloads carry it.
         resolved = resolve_leganto_list(
             browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
-            site_config=site, cookie_store=cookie_store,
+            site_config=site, cookie_store=cookie_store, fetcher=fetcher,
         )
         if not resolved:
             return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}

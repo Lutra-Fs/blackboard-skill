@@ -585,7 +585,9 @@ class PanoptoExpandSubprocessRegressionTests(unittest.TestCase):
                 [Page("p1", "Panopto", None, None, 0, ["Panopto"], "", "", external_links=[
                     {"text": "Panopto", "href": launch_url, "kind": "lti_launch", "handle": "panopto", "placement_id": "_1173_1"},
                 ])],
-                [],
+                # The archived tool is first replayed over HTTP; a non-LTI page there falls
+                # back to the single browser subprocess this test counts.
+                [mock_response(200, body=b"<html><body>Panopto</body></html>")],
                 1,
                 1,
             ),
@@ -603,6 +605,9 @@ class PanoptoExpandSubprocessRegressionTests(unittest.TestCase):
                             "launchLink": "/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1173_1",
                         }],
                     }).encode("utf-8")),
+                    # The discovered tool's HTTP LTI attempt gets a non-LTI page, so the
+                    # browser still resolves it in the single subprocess counted below.
+                    mock_response(200, body=b"<html><body>Panopto</body></html>"),
                 ],
                 1,
                 1,

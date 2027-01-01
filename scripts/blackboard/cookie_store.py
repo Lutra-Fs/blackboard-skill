@@ -25,6 +25,15 @@ def _is_expired(cookie: dict[str, Any], now: float) -> bool:
     return expires > 0 and expires <= now
 
 
+def _cookie_key(cookie: dict[str, Any]) -> tuple[str, str, str]:
+    """RFC 6265 identity of a cookie: name, domain (dots ignored) and path."""
+    return (
+        str(cookie.get("name") or ""),
+        str(cookie.get("domain") or "").lower().strip("."),
+        str(cookie.get("path") or "/"),
+    )
+
+
 class CookieStore:
     """Cookie cache from the session's browser backend, filtered per request URL (no all-origins header).
 
@@ -79,6 +88,25 @@ class CookieStore:
         ]
         with self._lock:
             self._cached = valid
+            self._cache_at = time.time()
+
+    def merge(self, cookies: list[dict[str, Any]]) -> None:
+        """Overlay cookies minted in-process (an HTTP LTI handshake) onto the browser's snapshot.
+
+        ``update`` replaces the cache with what the browser holds; minted cookies never
+        reach the browser, so they replace same name/domain/path entries and leave the rest.
+        """
+        incoming = [
+            dict(c) for c in cookies
+            if isinstance(c, dict) and c.get("name") and c.get("value")
+        ]
+        if not incoming:
+            return
+        self.warm()
+        with self._lock:
+            replaced = {_cookie_key(c) for c in incoming}
+            kept = [c for c in (self._cached or []) if _cookie_key(c) not in replaced]
+            self._cached = kept + incoming
             self._cache_at = time.time()
 
     def _snapshot(self, now: float, max_age_seconds: float) -> list[dict[str, Any]]:
