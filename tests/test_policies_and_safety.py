@@ -579,7 +579,7 @@ class ReadingListRegressionTests(unittest.TestCase):
                 launch_url="https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement",
             )
             resolved = (
-                "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571",
+                "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/12345678900000001",
                 "Reading List",
                 2,
             )
@@ -591,10 +591,10 @@ class ReadingListRegressionTests(unittest.TestCase):
             self.assertEqual(result["status"], "ambiguous")
             self.assertEqual(result["reason"], "leganto-ris-below-visible-citation-count")
             self.assertTrue(Path(result["candidate"]).is_file())
-            self.assertEqual(result["list_id"], "75083168910001571")
+            self.assertEqual(result["list_id"], "12345678900000001")
             self.assertEqual(result["list_url"], resolved[0])
             self.assertEqual(fetcher.urls, [
-                "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/75083168910001571?",
+                "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/12345678900000001?",
             ])
 
 

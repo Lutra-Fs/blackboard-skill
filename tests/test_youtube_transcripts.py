@@ -78,7 +78,7 @@ class CaptionProjectionTests(unittest.TestCase):
 
 class LinkDiscoveryTests(unittest.TestCase):
     def _build_course(self, tmp: Path):
-        course_root = tmp / "TEAC7116"
+        course_root = tmp / "COURSE101"
         pages = [
             Page('_9002_1', 'Video Lecture', None, None, 0, ['Video Lecture'], '', '',
                  attachments=[Attachment('Not a video', 'https://example.com/file.pdf'),

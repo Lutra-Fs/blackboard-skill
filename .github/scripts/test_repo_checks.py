@@ -3,8 +3,9 @@
 
 Standard-library ``unittest`` only, so CI and the pre-commit hook can run them
 without the pytest environment. ``check_docs`` imports the real CLI parser, so
-the CLI's runtime dependencies must be importable; the other two scripts are
-stdlib-only.
+the CLI's runtime dependencies must be importable; the other scripts are
+stdlib-only. ``check_privacy`` scans this file too, so its offending fixtures
+are assembled at runtime rather than written out literally.
 
 Run the file directly (``python3 .github/scripts/test_repo_checks.py``) or via
 ``python -m unittest discover -s .github/scripts -p test_repo_checks.py``.
@@ -30,9 +31,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parents[1]
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import check_conventional_commit as ccc  # the three guard scripts live beside this file
+import check_conventional_commit as ccc  # the guard scripts live beside this file
 import check_docs
 import check_imports
+import check_privacy
 
 
 def quiet_main(module, *argv: str, env: dict[str, str] | None = None) -> tuple[int, str]:
@@ -446,6 +448,92 @@ class CheckImportsTests(TempDirTestCase):
             self.assertEqual(check_imports.main(), 0)
 
 
+class CheckPrivacyTests(TempDirTestCase):
+    """Offending strings are built by concatenation so the scanner never sees them here."""
+
+    @staticmethod
+    def no_git():
+        """Make ``tracked_files`` take its ``rglob`` fallback regardless of the ambient repository."""
+        return mock.patch.object(check_privacy.subprocess, "run", return_value=SimpleNamespace(returncode=128, stdout=b""))
+
+    def scan_text(self, relative: str, text: str) -> list[str]:
+        self.write(relative, text)
+        errors, _ = check_privacy.scan(self.root)
+        return [error.split(": ", 1)[1].split(":")[0] for error in errors]
+
+    def test_rule_patterns(self) -> None:
+        bad = {
+            "home-path": ["/Us" + "ers/alice/docs", "/ho" + "me/bob/archive"],
+            "academic-domain": ["campus.fakeuni." + "edu.au", "https://www.olduni." + "ac.uk/x.pdf"],
+            "course-code": ["AB" + "CD1234", "TE" + "AC7116"],
+            "leganto-list-id": [
+                "/leganto/nui/lists/" + "98765432109876543",
+                "/leganto/rl/files/ris/lists/" + "98765432101234567",
+            ],
+        }
+        for rule, samples in bad.items():
+            for sample in samples:
+                with self.subTest(rule=rule, sample=sample):
+                    self.assertEqual(self.scan_text("tests/leak.py", f'x = "{sample}"\n'), [rule])
+
+    def test_synthetic_equivalents_pass(self) -> None:
+        clean = "\n".join(
+            (
+                'home = "/Users/user/docs"',
+                'ci = "/home/runner/work"',
+                'origin = "https://learn.example.edu"',
+                'site = SiteConfig(origin="https://blackboard.example.edu:8443", trusted_hosts=("files.example.edu",))',
+                'other = "https://leganto.example.edu/leganto/nui/lists/1"',
+                'text = "see TEST1234 and UNIT0001 plus UTF-8, JSON and DOCX files"',
+                'course_root = tmp / "COURSE101"',
+                'list_url = "https://reading.example.edu/leganto/nui/lists/' + check_privacy.SYNTHETIC_LIST_ID + '"',
+                'stub = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/11111111111111111"',
+                'doc = "https://docs.example.org/guides/getting-started.pdf"',
+                'mode = ("campus", "CAMPUS")',
+            )
+        )
+        self.assertEqual(self.scan_text("tests/fixtures.py", clean + "\n"), [])
+
+    def test_synthetic_list_ids(self) -> None:
+        for list_id in (check_privacy.SYNTHETIC_LIST_ID, "99999999999999999", "0000123456789"):
+            with self.subTest(list_id=list_id):
+                self.assertTrue(check_privacy.is_synthetic_list_id(list_id))
+        self.assertFalse(check_privacy.is_synthetic_list_id("12345678901234567"))
+
+    def test_domain_rule_uses_the_registrable_domain(self) -> None:
+        for host in ("example.edu", "learn.example.edu", "leganto.example.edu"):
+            with self.subTest(host=host):
+                self.assertTrue(check_privacy.is_synthetic_domain(host))
+        for host in ("fakeuni." + "edu", "campus.fakeuni." + "edu.au", "www.olduni." + "ac.uk"):
+            with self.subTest(host=host):
+                self.assertFalse(check_privacy.is_synthetic_domain(host))
+
+    def test_only_tracked_text_files_in_scoped_paths_are_checked(self) -> None:
+        self.write("scripts/blackboard/clean.py", 'origin = "https://learn.example.edu"\n')
+        self.write("tests/.gitkeep", "")
+        (self.root / "tests/binary.bin").write_bytes(b"ab\0cd")
+        self.write("tests/.venv/lib/leak.py", 'x = "/Us' + 'ers/alice/"\n')
+        self.write("tests/__pycache__/leak.py", 'x = "/Us' + 'ers/alice/"\n')
+        self.write("assets/leak.txt", 'x = "/Us' + 'ers/alice/"\n')
+        self.write("README.md", "# Public\n")
+        self.write("NOTES.txt", 'x = "/Us' + 'ers/alice/"\n')
+        with self.no_git():
+            errors, files = check_privacy.scan(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual(files, 3)
+
+    def test_main_reports_file_line_rule_and_fails(self) -> None:
+        self.write("docs/leak.md", "# Guide\n\nSee TE" + "AC7116 for details.\n")
+        stderr = io.StringIO()
+        with self.no_git(), mock.patch.object(check_privacy, "REPO_ROOT", self.root), contextlib.redirect_stderr(stderr):
+            self.assertEqual(check_privacy.main(), 1)
+        self.assertIn("docs/leak.md:3: course-code: real-looking course code", stderr.getvalue())
+
+    def test_real_repository_passes(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_privacy.main(), 0)
+
+
 def pre_commit_hooks(config_text: str) -> dict[str, str]:
     """Map hook ``id`` to its ``entry`` string in ``.pre-commit-config.yaml``."""
     hooks: dict[str, str] = {}
@@ -552,12 +640,20 @@ class RunToolTests(TempDirTestCase):
 
 
 class PreCommitConfigTests(unittest.TestCase):
+    def test_privacy_check_runs_in_ci_before_the_guard_tests(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        blocks = run_blocks(workflow)
+        self.assertIn("python .github/scripts/check_privacy.py", blocks)
+        self.assertLess(blocks.index("python .github/scripts/check_privacy.py"), blocks.index("python .github/scripts/test_repo_checks.py"))
+        self.assertIn("Check repository privacy hygiene", workflow)
+
     def test_hooks_wire_to_github_scripts_entrypoints(self) -> None:
         config_text = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         hooks = pre_commit_hooks(config_text)
         expected_prefixes = {
             "check-docs": "python3 .github/scripts/check_docs.py",
             "check-imports": "python3 .github/scripts/check_imports.py",
+            "check-privacy": "python3 .github/scripts/check_privacy.py",
             "test-repo-checks": "python3 .github/scripts/test_repo_checks.py",
             "pyrefly": ".github/scripts/run_tool.sh pyrefly ",
             "ruff": ".github/scripts/run_tool.sh ruff ",

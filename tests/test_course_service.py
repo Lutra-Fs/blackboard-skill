@@ -317,7 +317,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
         self.capture()
         launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
-        list_url = f'{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/75083168910001571'
+        list_url = f'{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/12345678900000001'
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
         downloaded_urls: list[str] = []
@@ -363,7 +363,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
         self.capture()
         launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
-        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/12345678900000001'
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
         # resolve_leganto_list is patched below; no transport is ever driven.

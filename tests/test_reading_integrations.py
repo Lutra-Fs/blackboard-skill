@@ -126,7 +126,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
                 else:
                     Path(destination).write_text(ris_text, encoding="utf-8")
 
-        list_url = f"{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/75083168910001571"
+        list_url = f"{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/12345678900000001"
 
         # 1. Direct export_leganto_excel() returns a pure JSON-serializable dict;
         #    the evidence reaches the acquisition through record_stage_evidence.
@@ -193,7 +193,7 @@ class LegantoResolutionTests(unittest.TestCase):
     """``resolve_leganto_list`` replays the LTI launch over HTTP; it never touches a browser."""
 
     LAUNCH_URL = f'{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_977_1'
-    LIST_URL = 'https://reading.example.edu/leganto/nui/lists/75083168910001571'
+    LIST_URL = 'https://reading.example.edu/leganto/nui/lists/12345678900000001'
 
     def test_resolution_uses_the_launch_transport_and_the_tool_title(self) -> None:
         site = SiteConfig(origin=EXAMPLE_SITE.origin, leganto_origin='https://reading.example.edu')

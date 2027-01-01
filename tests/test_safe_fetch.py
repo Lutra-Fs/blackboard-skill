@@ -114,7 +114,7 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
             self.assertEqual([str(request.url) for request in mock.requests], ["https://example.com/start"])
 
     def test_download_injects_cookie_only_when_store_present(self) -> None:
-        disposition = "inline; filename*=UTF-8''MATH3015%20Week%201%20Exercises.pdf"
+        disposition = "inline; filename*=UTF-8''COURSE101%20Week%201%20Exercises.pdf"
         body = b"%PDF-1.7\nfixture\n%%EOF\n"
         for store in (MagicMock(), None):
             with self.subTest(store=store), tempfile.TemporaryDirectory() as tmp:
@@ -136,7 +136,7 @@ class DownloadCookieAndHeaderTests(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), body)
                 self.assertEqual(
                     filename_from_content_disposition(outcome.content_disposition),
-                    "MATH3015 Week 1 Exercises.pdf",
+                    "COURSE101 Week 1 Exercises.pdf",
                 )
                 # The request handed to the transport carries the Cookie header
                 # only when a cookie store was supplied.
@@ -437,7 +437,7 @@ class EncodedDownloadTests(unittest.TestCase):
 class ContentDispositionParserTests(unittest.TestCase):
     def test_filename_from_content_disposition(self) -> None:
         cases = [
-            ("inline; filename*=UTF-8''MATH3015%20Lecture%201%20Sets.pdf", "MATH3015 Lecture 1 Sets.pdf"),
+            ("inline; filename*=UTF-8''COURSE101%20Lecture%201%20Sets.pdf", "COURSE101 Lecture 1 Sets.pdf"),
             ('attachment; filename="My File.docx"', "My File.docx"),
             ("attachment; filename=report.pdf", "report.pdf"),
             ('inline; filename="token.pdf"; filename*=UTF-8\'\'Real%20Name.pdf', "Real Name.pdf"),

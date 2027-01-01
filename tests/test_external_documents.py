@@ -20,7 +20,7 @@ from site_fixture import EXAMPLE_SITE
 class UrlClassificationTests(unittest.TestCase):
     def test_is_external_document_url_classification(self) -> None:
         accept = (
-            "https://www.birmingham.ac.uk/Documents/stem/getting-started.pdf",
+            "https://docs.example.org/guides/getting-started.pdf",
             "https://example.com/report.docx",
             "https://example.com/slides.pptx",
             "https://example.com/data.xlsx",
@@ -60,17 +60,17 @@ class FilenameTests(unittest.TestCase):
 
 class LinkDiscoveryTests(unittest.TestCase):
     def _build_course(self, tmp: Path):
-        course_root = tmp / "TEAC7116"
+        course_root = tmp / "COURSE101"
         pages = [
             Page('_9001_1', 'Resources', None, None, 0, ['Resources'], '', '',
                  external_links=[
-                     {'text': '', 'href': 'https://www.birmingham.ac.uk/Documents/stem/getting-started.pdf'},
+                     {'text': '', 'href': 'https://docs.example.org/guides/getting-started.pdf'},
                      {'text': 'Milgram', 'href': 'https://www.youtube.com/watch?v=O1VOZhwRvWo'}]),
             Page('_9003_1', 'Resources', None, None, 0, ['Resources'], '', '',
-                 attachments=[Attachment('Surrey', 'https://sru.soc.surrey.ac.uk/SRU56.pdf')],
-                 external_links=[{'text': '', 'href': 'https://www.birmingham.ac.uk/Documents/stem/getting-started.pdf'}]),
+                 attachments=[Attachment('Library', 'https://lib.example.org/guide-56.pdf')],
+                 external_links=[{'text': '', 'href': 'https://docs.example.org/guides/getting-started.pdf'}]),
             Page('_assessment_1', 'Resources', None, None, 0, ['Resources'], '', '',
-                 child_links=[{'text': 'Surrey', 'href': 'https://sru.soc.surrey.ac.uk/SRU56.pdf'}]),
+                 child_links=[{'text': 'Library', 'href': 'https://lib.example.org/guide-56.pdf'}]),
         ]
         tree = {'course_id': '_9008_1', 'nodes': [
             {'id': page.content_id, 'normalized_bucket': bucket}
@@ -83,13 +83,13 @@ class LinkDiscoveryTests(unittest.TestCase):
             course_root, tree, pages = self._build_course(Path(tmpdir))
             docs = ed.iter_external_documents(course_root, tree=tree, pages=pages, site_config=EXAMPLE_SITE)
             urls = sorted(d.url for d in docs)
-            # YouTube excluded; birmingham deduped to 1 (Week 2).
+            # YouTube excluded; docs deduped to 1 (Week 2).
             self.assertEqual(len(docs), 2)
-            birmingham = [d for d in docs if "birmingham" in d.url][0]
-            self.assertEqual(birmingham.normalized_bucket, "12_Week_02")
-            surrey = next(d for d in docs if "surrey" in d.url)
-            self.assertEqual(surrey.normalized_bucket, "50_Assessments/Assessment 1")
-            self.assertIn("https://sru.soc.surrey.ac.uk/SRU56.pdf", urls)
+            guide = next(d for d in docs if "docs" in d.url)
+            self.assertEqual(guide.normalized_bucket, "12_Week_02")
+            library = next(d for d in docs if "lib" in d.url)
+            self.assertEqual(library.normalized_bucket, "50_Assessments/Assessment 1")
+            self.assertIn("https://lib.example.org/guide-56.pdf", urls)
             self.assertNotIn("https://www.youtube.com/watch?v=O1VOZhwRvWo", urls)
 
 

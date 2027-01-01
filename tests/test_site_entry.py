@@ -195,7 +195,7 @@ class SiteEntryTests(unittest.TestCase):
         self.assertEqual(site_config.site_config_from_dict(
             {'origin': 'https://learn.internal', 'auth_mode': 'browser-session'}).auth_mode, 'browser-session')
         self.assertEqual(site_config.from_origin('https://learn.internal').auth_mode, 'browser-session')
-        for rejected in ('wsu', 'WSU', 'browser_session', 'password'):
+        for rejected in ('campus', 'CAMPUS', 'browser_session', 'password'):
             with self.subTest(auth_mode=rejected):
                 with self.assertRaises(ValueError):
                     site_config.site_config_from_dict({'origin': 'https://learn.internal', 'auth_mode': rejected})
@@ -205,7 +205,7 @@ class SiteEntryTests(unittest.TestCase):
     def test_published_tree_with_legacy_auth_label_fails_closed(self):
         from blackboard.archive_io import ArchiveIntegrityError
         from blackboard.archive_inventory import resolve_site
-        tree = {'site_config': {'origin': 'https://learn.internal', 'auth_mode': 'wsu'}}
+        tree = {'site_config': {'origin': 'https://learn.internal', 'auth_mode': 'campus'}}
         with self.assertRaises(ArchiveIntegrityError):
             resolve_site(None, tree)
         # An explicit site still overrides the stored tree.

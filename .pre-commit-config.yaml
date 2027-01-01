@@ -23,6 +23,13 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-commit]
+      - id: check-privacy
+        name: Check repository privacy hygiene
+        entry: python3 .github/scripts/check_privacy.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
       - id: test-repo-checks
         name: Run repository guard tests
         entry: python3 .github/scripts/test_repo_checks.py

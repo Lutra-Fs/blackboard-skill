@@ -33,6 +33,8 @@ jobs:
         run: pyrefly check
       - name: Check imports stay inside the declared dependencies
         run: python .github/scripts/check_imports.py
+      - name: Check repository privacy hygiene
+        run: python .github/scripts/check_privacy.py
       - name: Run repository guard tests
         run: python .github/scripts/test_repo_checks.py
       - name: Lint with ruff
