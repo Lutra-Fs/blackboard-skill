@@ -188,7 +188,7 @@ class CookieStoreTests(unittest.TestCase):
             {"name": "BbRouter", "value": "secret", "domain": "learn.example.edu", "path": "/"},
             {"name": "other", "value": "x", "domain": "other.example.com", "path": "/"},
         ]), domains=EXAMPLE_DOMAINS)
-        browser = store._browser
+        browser = store._source
 
         with self.assertRaises(ValueError):
             store.cookie_header("")
@@ -500,10 +500,10 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
 class SameBackendInvariantTests(unittest.TestCase):
     """Cookies always come from the one provider the session owns — there is no other one."""
 
-    def test_service_session_store_reads_through_the_session_browser(self) -> None:
+    def test_service_session_store_reads_through_the_session_cookie_provider(self) -> None:
         session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE)
-        self.assertIs(session.cookies._browser, session.browser)
-        self.assertEqual(session.browser.backend, "ego")
+        self.assertIs(session.cookies._source, session.cookie_provider)
+        self.assertEqual(session.cookie_provider.backend, "ego")
         with patch.object(BrowserSession, "cookies",
                           return_value=[{"name": "BbRouter", "value": "x", "domain": "learn.example.edu"}]) as ego_cookies:
             header = session.cookies.cookie_header(LEARN_API)
@@ -511,7 +511,7 @@ class SameBackendInvariantTests(unittest.TestCase):
         ego_cookies.assert_called_once()
         # The browser backend is a CookieProvider: reading cookies is its entire surface.
         for name in ("open_and_poll_json", "open_and_poll_cookies"):
-            self.assertFalse(hasattr(session.browser, name))
+            self.assertFalse(hasattr(session.cookie_provider, name))
         session.close()
 
 
@@ -566,9 +566,9 @@ class CustomCookieProviderTests(unittest.TestCase):
         with patch.object(svc, "BrowserSession", side_effect=AssertionError("default backend must not be built")), \
                 patch.object(svc, "HttpFetcher", partial(HttpFetcher, transport=mock.transport)):
             session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE, cookie_provider=provider)
-            browser, fetcher = session.transport()
-            self.assertIs(browser, provider)
-            self.assertIs(session.cookies._browser, provider)
+            fetcher = session.fetcher
+            self.assertIs(session.cookie_provider, provider)
+            self.assertIs(session.cookies._source, provider)
             self.assertEqual(fetcher.fetch_json(ORIGIN + "/learn/api/public/v1/courses/_1_1/contents"), {})
             session.close()
         request, = mock.requests

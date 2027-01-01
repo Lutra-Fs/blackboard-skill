@@ -55,7 +55,7 @@ class FetchError(AcquisitionError):
         super().__init__(message)
         self.http_status = http_status
         self.retry_after = retry_after
-        self.code: FetchErrorCode | None = code
+        self.code = code
 
 
 class RateLimitedError(AcquisitionError):
@@ -77,7 +77,7 @@ class RateLimitedError(AcquisitionError):
         self.http_status: int | None = http_status
         self.retry_after: float | None = retry_after
         self.origin: str | None = origin
-        self.code: FetchErrorCode | None = None
+        self.code = None
 
 
 OriginKey = tuple[str, str, int]
@@ -124,7 +124,7 @@ def _protected(url: str, origin: str | None) -> bool:
     )
 
 
-def _login_target(url: str, origin: str | None) -> bool:
+def login_target(url: str, origin: str | None) -> bool:
     parsed = urlsplit(url)
     return _at_origin(url, origin) and (
         parsed.path.rstrip('/') == '/webapps/login'
@@ -557,7 +557,7 @@ class HttpFetcher:
                 new_url = urljoin(current_url, location)
                 self._discard(response)
                 self._record_non_rate_limited(current_url)
-                if _protected(current_url, self.auth_origin) and _login_target(new_url, self.auth_origin):
+                if _protected(current_url, self.auth_origin) and login_target(new_url, self.auth_origin):
                     raise SessionRequired('Blackboard redirected a protected request to sign-in')
                 if not self._is_allowed_target(new_url, url_policy):
                     raise FetchError("Redirect target rejected before dispatch", code="redirect_rejected")

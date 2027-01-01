@@ -107,6 +107,25 @@ def embedded_html_linked_download(path: Path, *, site_config: SiteConfig) -> tup
     return None
 
 _ASSESSMENT_NUMBER_RE = re.compile(r"\b(?:assessment(?:\s+task)?|assignment)\s*(\d+)", re.IGNORECASE)
+_WEEK_BUCKET_RE = re.compile(r"(?:^|/)week-(\d+)")
+
+
+def bucket_priority(path_or_bucket: Path | str) -> int:
+    """Rank a study bucket (or a path under one) so one destination wins per source URL.
+
+    assessments (100) > earlier week > later week (``max(20, 80 - N)``) > any other
+    bucket (10) > admin (0). Both attachment planning and external-document
+    deduplication choose the highest-ranked page a resource is linked from.
+    """
+    text = str(path_or_bucket).casefold()
+    if "assessment" in text:
+        return 100
+    week = _WEEK_BUCKET_RE.search(text)
+    if week:
+        return max(20, 80 - int(week.group(1)))
+    if "admin" in text:
+        return 0
+    return 10
 
 
 def bucket_for_title(title: str) -> str:

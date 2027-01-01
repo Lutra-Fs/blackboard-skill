@@ -24,11 +24,23 @@ class UsageError(ValueError):
     """Invalid caller input (CLI grammar or service preconditions); mapped to exit code 2."""
 
     code = "invalid-input"
+    solution: str | None = None
+    data: dict[str, Any] | None = None
+
+    def __init__(self, message: str, *, solution: str | None = None,
+                 data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.solution = solution
+        self.data = data
 
 
 class LockBusyError(RuntimeError):
     """Another writer holds the archive lock (exit code 75). Defined beside ``LOCK_CONFLICT_EXIT_CODE``
     so the CLI recognises it via ``isinstance`` without importing ``filelock``."""
+
+    code: str | None = None
+    solution: str | None = None
+    data: dict[str, Any] | None = None
 
     def __init__(self, root: Path, owner: dict[str, Any] | None = None) -> None:
         self.root = Path(root)
@@ -39,18 +51,22 @@ class LockBusyError(RuntimeError):
         super().__init__(f"Course archive is locked by {operation}{holder}: {self.root}")
 
 
-def attach_error_context(
-    exc: BaseException,
-    *,
-    solution: str | None = None,
-    data: dict[str, Any] | None = None,
-) -> None:
-    """Attach optional CLI recovery metadata to an exception before re-raising."""
-    # pyrefly rejects ad-hoc attributes on BaseException, so these stay setattr (B010).
-    if solution is not None:
-        setattr(exc, 'solution', solution)  # noqa: B010
-    if data is not None:
-        setattr(exc, 'data', data)  # noqa: B010
+class Interrupted(KeyboardInterrupt):
+    """An operation stopped by ``KeyboardInterrupt`` that knows how to resume (exit code 130).
+
+    Raised ``from`` the original interrupt by the command that can name the recovery;
+    ``data`` carries the work already settled and still pending.
+    """
+
+    code = "interrupted"
+    solution: str | None = None
+    data: dict[str, Any] | None = None
+
+    def __init__(self, message: str = "Operation interrupted", *, solution: str | None = None,
+                 data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.solution = solution
+        self.data = data
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -455,7 +455,7 @@ class GradesProviderIntegrationTests(unittest.TestCase):
 
             def _run_fetch(routes: dict[str, tuple[int, dict[str, str], bytes]]) -> tuple[dict, _ScriptedTransport]:
                 fetcher, transport = _make_fetcher(routes)
-                session = SimpleNamespace(transport=lambda: (SimpleNamespace(), fetcher), close=lambda: None)
+                session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock(), close=lambda: None)
                 try:
                     with patch("blackboard.safe_fetch.is_resolved_public_https_url", return_value=True):
                         result = svc.fetch(root, FetchRequest(kinds=("grades",)), session=session, site_config=SITE)
@@ -497,7 +497,7 @@ class GradesProviderIntegrationTests(unittest.TestCase):
             err_fetcher = SimpleNamespace(
                 fetch_json=lambda *a, **kw: (_ for _ in ()).throw(FetchError("temporary 503", http_status=503)),
             )
-            err_session = SimpleNamespace(transport=lambda: (SimpleNamespace(), err_fetcher), close=lambda: None)
+            err_session = SimpleNamespace(fetcher=err_fetcher, cookies=MagicMock(), close=lambda: None)
             fourth = svc.fetch(root, FetchRequest(kinds=("grades",)), session=err_session, site_config=SITE)
             self.assertTrue(fourth["results"][0].get("revision_check_skipped"))
 
@@ -505,7 +505,7 @@ class GradesProviderIntegrationTests(unittest.TestCase):
             auth_fetcher = SimpleNamespace(
                 fetch_json=lambda *a, **kw: (_ for _ in ()).throw(SessionRequired("Sign in required")),
             )
-            auth_session = SimpleNamespace(transport=lambda: (SimpleNamespace(), auth_fetcher), close=lambda: None)
+            auth_session = SimpleNamespace(fetcher=auth_fetcher, cookies=MagicMock(), close=lambda: None)
             fifth = svc.fetch(root, FetchRequest(kinds=("grades",)), session=auth_session, site_config=SITE)
             self.assertEqual(fifth["results"][0]["status"], "failed")
             self.assertTrue(fifth["results"][0]["needs_action"])
@@ -520,7 +520,7 @@ class GradesProviderIntegrationTests(unittest.TestCase):
             root = Path(td)
             _seed_archive(root)
             fetcher, _ = _make_fetcher(_sample_routes())
-            session = SimpleNamespace(transport=lambda: (SimpleNamespace(), fetcher), close=lambda: None)
+            session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock(), close=lambda: None)
             try:
                 with patch("blackboard.safe_fetch.is_resolved_public_https_url", return_value=True):
                     svc.fetch(root, FetchRequest(kinds=("grades",)), session=session, site_config=SITE)

@@ -15,7 +15,17 @@ class AcquisitionError(RuntimeError):
 
     Failures ``Store.acquisition`` turns into a failed attempt rather than propagating.
     ``requires_user_action`` marks the subset only the user can clear (e.g. signing in).
+    ``code``, ``solution`` and ``data`` are the optional CLI recovery context: a short
+    taxonomy token, the hinted next step and the structured payload to report with it.
     """
+
+    code: str | None = None
+
+    def __init__(self, message: str, *, solution: str | None = None,
+                 data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.solution = solution
+        self.data = data
 
     @property
     def requires_user_action(self) -> bool:

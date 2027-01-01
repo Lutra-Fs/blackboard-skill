@@ -70,9 +70,6 @@ class ArchiveState:
         self.existing_tree = load_course_tree(self.course_tree_path) or {}
         self.old_hashes = {n["id"]: n.get("page_text_sha256") for n in self.existing_tree.get("nodes", [])}
 
-    def bucket_for_page(self, page: Page) -> str:
-        return page.bucket
-
     def load_generation_tree(self, generation_id: str, *, expected_run_id: str | None = None) -> dict[str, Any]:
         safe_generation = safe_path_component(generation_id, label="metadata generation id")
         tree_path = safe_archive_path(

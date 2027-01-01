@@ -20,7 +20,8 @@ from blackboard import cli_requests
 from blackboard import course_service as service
 from blackboard import providers
 from blackboard.browser_backend import BrowserUnavailable, SessionRequired
-from blackboard.cli_requests import FetchRequest, BrowserOptions, attach_error_context
+from blackboard.archive_io import AcquisitionError
+from blackboard.cli_requests import FetchRequest, BrowserOptions, Interrupted, UsageError
 from blackboard.cookie_store import CookieStore
 from blackboard.rest_crawler import RestCrawler
 from blackboard.safe_fetch import FetchError, HttpFetcher
@@ -66,8 +67,8 @@ def test_session_reads_cookies_through_the_injected_provider():
     with patch.object(service, 'BrowserSession', side_effect=AssertionError('the injected provider must win')), \
             patch.object(service, 'HttpFetcher', partial(HttpFetcher, transport=mock.transport)):
         session = service.Session('_1_1', BrowserOptions(), site_config=EXAMPLE_SITE, cookie_provider=browser)
-        _, fetcher = session.transport()
-        assert session.browser is browser and session.cookies._browser is browser
+        fetcher = session.fetcher
+        assert session.cookie_provider is browser and session.cookies._source is browser
         try:
             with pytest.raises(SessionRequired):
                 fetcher.fetch_json(API)
@@ -170,7 +171,7 @@ def test_mixed_failure_keeps_auth_priority_and_stops_later_resources(tmp_path):
         return cb
 
     callbacks = {url: make_cb(idx) for idx, url in enumerate(urls)}
-    session = SimpleNamespace(transport=lambda: (None, None))
+    session = SimpleNamespace(fetcher=None, cookies=MagicMock())
     with patch.object(providers.AttachmentsProvider, 'build',
                       lambda self, ctx, resource: callbacks[resource['url']]):
         result = service.fetch(tmp_path, FetchRequest(kinds=('attachments',)), session, site_config=EXAMPLE_SITE)
@@ -220,33 +221,20 @@ def test_auth_resource_result_emits_stable_code_and_solution():
     assert solution[2:4] == ['pull', '--files-only']
 
 
-@pytest.mark.parametrize('error_type', [OSError, KeyboardInterrupt])
-def test_attach_error_context_attaches_solution_and_data(error_type):
-    exc = error_type('boom')
+@pytest.mark.parametrize('error_factory', [AcquisitionError, UsageError, Interrupted])
+def test_typed_errors_carry_solution_and_data(error_factory):
     payload = {'pending': ['a.pdf']}
-    attach_error_context(exc, solution='Free space and retry', data=payload)
-    assert type(exc) is error_type
+    exc = error_factory('boom', solution='Free space and retry', data=payload)
     assert exc.solution == 'Free space and retry'
     assert exc.data == payload
+    assert cli.error_context(exc) == (error_factory.code or error_factory.__name__, payload, 'Free space and retry')
 
 
-def test_attach_error_context_none_arguments_do_not_overwrite():
-    exc = OSError('permission denied')
-    original_data = {'pending': ['old.pdf']}
-    attach_error_context(exc, solution='Original solution', data=original_data)
-    attach_error_context(exc, solution=None, data=None)
-    assert exc.solution == 'Original solution'
-    assert exc.data == original_data
-    attach_error_context(exc, solution='Updated solution')
-    assert exc.solution == 'Updated solution'
-    assert exc.data == original_data
-
-
-def test_attach_error_context_none_arguments_do_not_create_attributes():
-    exc = KeyboardInterrupt()
-    attach_error_context(exc, solution=None, data=None)
-    assert not hasattr(exc, 'solution')
-    assert not hasattr(exc, 'data')
+def test_typed_errors_default_to_no_context_and_builtins_carry_none():
+    exc = AcquisitionError('boom')
+    assert exc.solution is None and exc.data is None and exc.code is None
+    assert cli.error_context(exc) == ('AcquisitionError', None, None)
+    assert cli.error_context(OSError('boom')) == ('OSError', None, None)
 
 
 def test_registry_covers_every_kind_exactly_once():

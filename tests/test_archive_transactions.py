@@ -585,7 +585,7 @@ class MetadataGenerationTests(unittest.TestCase):
             ]
             cookie_store = CookieStore(fake_browser, domains=site.cookie_origins())
             fetcher = HttpFetcher(cookie_store=cookie_store, auth_origin=site.origin, site_config=site)
-            fake_session = SimpleNamespace(transport=lambda: (fake_browser, fetcher))
+            fake_session = SimpleNamespace(fetcher=fetcher, cookies=cookie_store)
 
             # Seed an existing valid snapshot so we can verify blocked runs preserve it.
             active_routes.clear()
@@ -1045,7 +1045,7 @@ def test_registered_files_and_local_size_avoid_scans_and_stats(tmp_path, monkeyp
                 ctx = providers.FetchContext(
                     root=tmp_path, tree={}, pages=[], site=EXAMPLE_SITE, request=FetchRequest(),
                     snapshot=snapshot,
-                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, fetcher)),
+                    session_factory=lambda: SimpleNamespace(fetcher=fetcher),
                 )
                 return provider.check_revision(db, ctx, item, {**reusable, 'files': files}, batch_save=True)
 

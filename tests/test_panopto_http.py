@@ -401,7 +401,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             ]
         cookies = CookieStore(browser, domains=site.cookie_origins())
         fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
-        session = SimpleNamespace(transport=lambda: (browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=cookies)
         return SimpleNamespace(
             server=server, state=state, site=site, browser=browser,
             cookies=cookies, fetcher=fetcher, session=session,
@@ -447,7 +447,7 @@ class PanoptoBatchAndBootstrapTests(unittest.TestCase):
             events.append("discover")
             return discovered
 
-        session = SimpleNamespace(transport=lambda: (browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         with patch.object(pan, "discover_course_menu_panopto_links", side_effect=discover):
             result = svc.fetch(self.root, _fetch_request(), session, site_config=site)
         self.assertTrue(result["complete"], result)
@@ -673,7 +673,7 @@ class PanoptoResolutionTests(unittest.TestCase):
         if cookie_store:
             store.update([{"name": ".ASPXAUTH", "value": "stale", "domain": "example.au.panopto.com",
                            "path": "/", "secure": True}])
-        session = SimpleNamespace(transport=lambda: (self.browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=store)
         ctx = providers.FetchContext(root=self.root, tree=tree or {}, pages=pages or [], site=self.site,
                                      request=FetchRequest(), snapshot="snap-1", session_factory=lambda: session)
         with patch.object(pan, "bootstrap_cookies_http", return_value=minted) as http_bootstrap:
@@ -711,7 +711,7 @@ class PanoptoResolutionTests(unittest.TestCase):
 
     def _bootstrap_failing(self, exc: BaseException) -> None:
         fetcher = SimpleNamespace(cookie_store=self.store, transport=None)
-        session = SimpleNamespace(transport=lambda: (self.browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=self.store)
         ctx = providers.FetchContext(root=self.root, tree={}, pages=[], site=self.site, request=FetchRequest(),
                                      snapshot="snap-1", session_factory=lambda: session)
         with patch.object(pan, "bootstrap_cookies_http", side_effect=exc):
@@ -1143,7 +1143,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
             root = Path(tmp)
             store = CookieStore(SimpleNamespace(), domains=self.site.cookie_origins())
             fetcher = SimpleNamespace(cookie_store=store, transport=None)
-            session = SimpleNamespace(transport=lambda: (SimpleNamespace(), fetcher))
+            session = SimpleNamespace(fetcher=fetcher, cookies=store)
             ctx = providers.FetchContext(
                 root=root,
                 tree={"course_id": "_9007_1"},
@@ -1165,7 +1165,7 @@ class PanoptoHttpMenuDiscoveryTests(unittest.TestCase):
     def test_expand_records_a_failed_discovery_without_a_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(cookie_store=None)))
+            session = SimpleNamespace(fetcher=SimpleNamespace(cookie_store=None), cookies=MagicMock())
             ctx = providers.FetchContext(
                 root=root,
                 tree={"course_id": "_9007_1"},

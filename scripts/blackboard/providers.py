@@ -20,6 +20,7 @@ from .browser_backend import SessionRequired
 from .cli_requests import FetchRequest
 from .content_rules import (
     MAX_EMBEDDED_HTML_BYTES,
+    bucket_priority,
     embedded_html_linked_download,
     is_unsafe_html_attachment_name,
     safe_filename,
@@ -182,8 +183,43 @@ class Provider:
 
     def check_revision(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any],
                        *, batch_save: bool = False) -> dict[str, Any] | None:
-        """Confirm *reusable* still covers *item*: the early row, or None to download."""
+        """Confirm *reusable* still covers *item*: the early row, or None to download.
+
+        The outcome contract lives here: a missing sign-in is recorded as the run's
+        action item, an unreachable remote keeps the local copy (``revision_check_skipped``),
+        and kinds that can confirm a revision remotely do so in ``_confirm_reusable``.
+        """
+        try:
+            return self._confirm_reusable(db, ctx, item, reusable, batch_save=batch_save)
+        except SessionRequired as exc:
+            # Signing in is the user's action; record it so the run asks for it.
+            db.finish(db.start(item.key, ctx.snapshot), 'failed', {'error': str(exc)})
+            return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)),
+                    'needs_action': needs_action(exc)}
+        except ACQUISITION_ERRORS as exc:
+            # An unreachable remote says nothing about the revision: keep the
+            # local copy, leave its state alone, and probe again next run.
+            return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
+
+    def _confirm_reusable(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any],
+                         *, batch_save: bool) -> dict[str, Any] | None:
+        """Kind-specific remote confirmation; the earlier success stands in by default."""
         return reusable
+
+    def _needs_remote_work(self, db: Store, ctx: FetchContext, item: WorkItem, *, confirming_reusable: bool = False) -> bool:
+        """Whether *item* still owes remote work this run; only fetch-decided items do.
+
+        A probe confirming a reusable copy (``confirming_reusable``) is due until this
+        snapshot has checked it; a download is due whenever no success for this snapshot
+        stands in, or ``--refresh`` asks again.
+        """
+        key = item.key
+        info = db.decision_info(key)
+        if info and info['decision'] != 'fetch':
+            return False
+        if confirming_reusable:
+            return bool(db.reusable(key)) and db.revision(key).get('checked_snapshot') != ctx.snapshot
+        return ctx.request.refresh or not db.reusable(key, ctx.snapshot)
 
     def prefetch(self, db: Store, ctx: FetchContext, items: list[WorkItem]) -> None:
         """Run kind-wide work once, before the kind's first item executes."""
@@ -201,7 +237,7 @@ def attachment_download(session: Session, attachment: Attachment, destination: P
                         site_config: SiteConfig) -> dict[str, Any]:
     if not is_trusted_attachment_source_url(attachment.href, site_config=site_config):
         raise ArchiveIntegrityError('Attachment source is not authorized')
-    _, fetcher = session.transport()
+    fetcher = session.fetcher
     target = safe_archive_path(stage, destination)
     temp = target.with_name(target.name + '.part')
     is_unsafe_html = _is_html_wrapper(attachment)
@@ -264,23 +300,14 @@ class AttachmentPlan:
     destination: Path
 
 
-def destination_priority(path: Path) -> int:
-    text = str(path).casefold()
-    if text.startswith("assessments/") or "assessment" in text:
-        return 30
-    if text.startswith("weeks/"):
-        return 20
-    if text.startswith("admin/"):
-        return 0
-    return 10
+def plan_unique_attachments(pages: Iterable[Page]) -> list[AttachmentPlan]:
+    """Choose one deterministic, hierarchy-preferred destination per source URL.
 
-
-def plan_unique_attachments(pages: Iterable[Page], bucket_for_page: Callable[[Page], str]) -> list[AttachmentPlan]:
-    """Choose one deterministic, hierarchy-preferred destination per source URL."""
+    When a file is linked from several pages, the highest ``bucket_priority`` page wins.
+    """
     plans: dict[str, AttachmentPlan] = {}
     order: list[str] = []
     for page in pages:
-        bucket = bucket_for_page(page)
         for attachment in page.attachments:
             href = attachment.href or ""
             if not href:
@@ -290,13 +317,13 @@ def plan_unique_attachments(pages: Iterable[Page], bucket_for_page: Callable[[Pa
             # via ``external_links`` downstream.
             if attachment.source_kind in {"rest-lti-launch", "rest-external-link"}:
                 continue
-            destination = page.local_path_for_bucket(bucket, attachment)
+            destination = page.local_path_for_bucket(page.bucket, attachment)
             current = plans.get(href)
             if current is None:
                 plans[href] = AttachmentPlan(attachment, destination)
                 order.append(href)
                 continue
-            if destination_priority(destination) > destination_priority(current.destination):
+            if bucket_priority(page.bucket) > bucket_priority(current.destination.parent):
                 current.attachment = attachment
                 current.destination = destination
     return [plans[href] for href in order]
@@ -332,44 +359,32 @@ class AttachmentsProvider(Provider):
 
     def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig) -> list[StaticResource]:
         planned = []
-        for plan in plan_unique_attachments(pages, state.bucket_for_page):
+        for plan in plan_unique_attachments(pages):
             if is_trusted_attachment_source_url(plan.attachment.href, site_config=site):
                 planned.append(_record('attachments', plan.attachment.href, plan, {'destination': str(plan.destination)}))
         return planned
 
     def probe(self, ctx: FetchContext, url: str) -> Callable[[], dict[str, Any] | None]:
         def revision_probe() -> dict[str, Any] | None:
-            session = ctx.session_factory()
-            _, fetcher = session.transport()
-            return fetcher.probe(url, url_policy=is_safe_public_https_url)
+            return ctx.session_factory().fetcher.probe(url, url_policy=is_safe_public_https_url)
         return revision_probe
 
     def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         plan = resource['source']
         return AttachmentFetcher(ctx.session_factory, plan.attachment, plan.destination, ctx.site)
 
-    def check_revision(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
-                       batch_save: bool = False) -> dict[str, Any] | None:
+    def _confirm_reusable(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
+                          batch_save: bool) -> dict[str, Any] | None:
         """Confirm a reusable attachment against the remote before keeping it.
 
-        A changed CDN path or length downloads again, an unreachable remote keeps
-        the local copy (``revision_check_skipped``), and a missing sign-in is recorded
-        as the run's action item. The probe comes from ``prefetch`` when one ran, else runs live.
+        A changed CDN path or length downloads again. The probe comes from ``prefetch``
+        when one ran, else runs live; the error ladder is ``Provider.check_revision``'s.
         """
         key = item.key
         prior = db.revision(key)
         if prior.get('checked_snapshot') == ctx.snapshot:
             return reusable
-        try:
-            head = self._probe_head(ctx, key, item.url)
-        except SessionRequired as exc:
-            # Signing in is the user's action; record it so the run asks for it.
-            db.finish(db.start(key, ctx.snapshot), 'failed', {'error': str(exc)})
-            return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)), 'needs_action': needs_action(exc)}
-        except ACQUISITION_ERRORS as exc:
-            # An unreachable remote says nothing about the revision: keep the
-            # local copy, leave its state alone, and probe again next run.
-            return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
+        head = self._probe_head(ctx, key, item.url)
         if head is None:
             return {**reusable, 'revision_check_skipped': True, 'reason': 'Remote revision check failed'}
         # A wrapper page is probed by length but publishes the document it links to.
@@ -397,7 +412,8 @@ class AttachmentsProvider(Provider):
         """
         if ctx.request.refresh:
             return
-        pending = [(item.key, self.probe(ctx, item.url)) for item in items if self._probe_due(db, ctx, item)]
+        pending = [(item.key, self.probe(ctx, item.url)) for item in items
+                   if self._needs_remote_work(db, ctx, item, confirming_reusable=True)]
         pending = [(key, probe) for key, probe in pending if probe is not None]
         if len(pending) < 2:
             return
@@ -417,17 +433,6 @@ class AttachmentsProvider(Provider):
             for key, status_tag, payload in pool.map(_run_probe, pending):
                 ctx.attachment_probes[key] = (status_tag, payload)
 
-    @staticmethod
-    def _probe_due(db: Store, ctx: FetchContext, item: WorkItem) -> bool:
-        """Whether the item's reusable copy still owes a remote revision check."""
-        key = item.key
-        info = db.decision_info(key)
-        if info and info['decision'] != 'fetch':
-            return False
-        if not db.reusable(key):
-            return False
-        return db.revision(key).get('checked_snapshot') != ctx.snapshot
-
     def warm_transport(self, ctx: FetchContext) -> None:
         try:
             self._warm_cookies(ctx)
@@ -437,10 +442,7 @@ class AttachmentsProvider(Provider):
     @staticmethod
     def _warm_cookies(ctx: FetchContext) -> None:
         """Fill the session's cookie cache on the calling (main) thread."""
-        session = ctx.session_factory()
-        cookies = getattr(session, 'cookies', None)
-        if cookies is not None and callable(getattr(cookies, 'warm', None)):
-            cookies.warm()
+        ctx.session_factory().cookies.warm()
 
 
 class ReadingListProvider(Provider):
@@ -471,8 +473,7 @@ class ReadingListProvider(Provider):
         tool = resource['source']
         fmt = resource['metadata']['format']
         def export(stage: Path) -> dict[str, Any]:
-            _, fetcher = ctx.session_factory().transport()
-            return rl.export_reading_list(fetcher, replace(tool, course_root=stage), formats=(fmt,),
+            return rl.export_reading_list(ctx.session_factory().fetcher, replace(tool, course_root=stage), formats=(fmt,),
                                           site_config=ctx.site,
                                           resolved_cache=ctx.reading_list_resolved)
         return export
@@ -611,8 +612,7 @@ class PanoptoProvider(Provider):
                 else:
                     attempt = discovery_db.start(discovery_key, ctx.snapshot)
                     try:
-                        session = ctx.session_factory()
-                        _, fetcher = session.transport()
+                        fetcher = ctx.session_factory().fetcher
                         discovered = pan.discover_course_menu_panopto_links(
                             ctx.root, fetcher, course_id=ctx.tree['course_id'], pages=ctx.pages,
                             site_config=ctx.site)
@@ -658,9 +658,8 @@ class PanoptoProvider(Provider):
         ctx.panopto_bootstrapped = True
         if not ctx.site.panopto_origin:
             raise RuntimeError('Panopto auth bootstrap requires a configured Panopto origin')
-        session = ctx.session_factory()
-        _, fetcher = session.transport()
-        cookie_store = getattr(fetcher, 'cookie_store', None)
+        fetcher = ctx.session_factory().fetcher
+        cookie_store = fetcher.cookie_store
         if cookie_store is None:
             raise RuntimeError('Panopto auth bootstrap requires the session cookie store')
         tool_urls = [tool['href'] for tool in pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)]
@@ -684,8 +683,7 @@ class PanoptoProvider(Provider):
 
     def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
         """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""
-        session = ctx.session_factory()
-        _, fetcher = session.transport()
+        fetcher = ctx.session_factory().fetcher
         if not pan.has_panopto_cookies(fetcher, site_config=ctx.site) and not ctx.panopto_bootstrapped:
             self.bootstrap_auth(ctx, link)
         try:
@@ -705,7 +703,7 @@ class PanoptoProvider(Provider):
         The first pending recording goes through ``fetch_with_bootstrap`` (a main-thread
         LTI bootstrap when cookies are missing); the rest fan out over the HTTP fetcher.
         """
-        pending = [item for item in items if self._download_pending(db, ctx, item)]
+        pending = [item for item in items if self._needs_remote_work(db, ctx, item)]
         if len(pending) < 2:
             return
 
@@ -721,7 +719,7 @@ class PanoptoProvider(Provider):
             ctx.panopto_prefetched[first.key] = ('ok', first_data)
 
         remaining = pending[1:]
-        _, fetcher = ctx.session_factory().transport()
+        fetcher = ctx.session_factory().fetcher
 
         def _fetch_one(item: WorkItem) -> tuple[str, str, Any]:
             try:
@@ -734,15 +732,6 @@ class PanoptoProvider(Provider):
         with ThreadPoolExecutor(max_workers=min(_PANOPTO_WORKERS, len(remaining))) as pool:
             for key, status_tag, payload in pool.map(_fetch_one, remaining):
                 ctx.panopto_prefetched[key] = (status_tag, payload)
-
-    @staticmethod
-    def _download_pending(db: Store, ctx: FetchContext, item: WorkItem) -> bool:
-        """Whether the recording still needs a payload: fetch-decided and not reusable."""
-        key = item.key
-        info = db.decision_info(key)
-        if info and info['decision'] != 'fetch':
-            return False
-        return ctx.request.refresh or not db.reusable(key, ctx.snapshot)
 
     def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
         link = resource['source']
@@ -796,27 +785,19 @@ class GradesProvider(Provider):
         course_id = str(resource['source'])
 
         def run(stage: Path) -> dict[str, Any]:
-            _, fetcher = ctx.session_factory().transport()
+            fetcher = ctx.session_factory().fetcher
             payload = gb.fetch_gradebook(fetcher, course_id, site_config=ctx.site, pages=ctx.pages)
             return gb.save_gradebook(stage, payload, fetcher, site_config=ctx.site, pages=ctx.pages)
 
         return run
 
-    def check_revision(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
-                       batch_save: bool = False) -> dict[str, Any] | None:
-        """Re-fetch whenever the remote gradebook fingerprint changes."""
+    def _confirm_reusable(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
+                          batch_save: bool) -> dict[str, Any] | None:
+        """Re-fetch whenever the remote gradebook fingerprint changes; the error ladder is ``Provider.check_revision``'s."""
         key = item.key
         prior = db.revision(key)
         course_id = str(item.source or ctx.tree.get('course_id') or '')
-        try:
-            _, fetcher = ctx.session_factory().transport()
-            remote_fp = gb.fetch_gradebook_fingerprint(fetcher, course_id, site_config=ctx.site)
-        except SessionRequired as exc:
-            db.finish(db.start(key, ctx.snapshot), 'failed', {'error': str(exc)})
-            return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)),
-                    'needs_action': needs_action(exc)}
-        except ACQUISITION_ERRORS as exc:
-            return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
+        remote_fp = gb.fetch_gradebook_fingerprint(ctx.session_factory().fetcher, course_id, site_config=ctx.site)
         if prior.get('fingerprint') != remote_fp:
             return None
         return reusable

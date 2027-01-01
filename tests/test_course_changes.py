@@ -175,7 +175,7 @@ class ChangeTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
         result = svc.fetch(self.root, FetchRequest(kinds=('attachments',)),
-                           SimpleNamespace(transport=lambda: (None, fetcher)))
+                           SimpleNamespace(fetcher=fetcher, cookies=MagicMock()))
         self.assertTrue(result['coverage']['complete'])
         self.assertEqual(fetcher.download.call_count, 1)
 
@@ -183,7 +183,7 @@ class ChangeTests(unittest.TestCase):
         def fail(*args, **kwargs):
             raise OSError('network offline')
         result = svc.fetch(self.root, FetchRequest(kinds=('attachments',)),
-                           SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fail))))
+                           SimpleNamespace(fetcher=SimpleNamespace(download=fail), cookies=MagicMock()))
         self.assertEqual(result['outcome'], 'partial')
         self.assertEqual(result['gaps'][0]['decision'], 'fetch')
 

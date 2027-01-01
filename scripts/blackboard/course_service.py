@@ -52,8 +52,8 @@ def resolve_course(value: str, site_config: SiteConfig) -> str:
 class Session:
     """One course run: a ``CookieProvider`` (ego-browser by default), its cookie store and an HTTP fetcher.
 
-    ``cookie_provider`` lets another runtime supply cookies; it must satisfy ``CookieProvider``
-    and is closed with the session.
+    ``fetcher`` is the HTTP transport every caller uses; the cookie provider behind its
+    ``CookieStore`` is an implementation detail closed with the session.
     """
 
     def __init__(self, course_id: str, options: BrowserOptions, *, site_config: SiteConfig,
@@ -62,22 +62,17 @@ class Session:
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
         # Same-source invariant by construction: the store reads cookies only through this provider.
-        self.browser = cookie_provider if cookie_provider is not None else BrowserSession(
+        self.cookie_provider = cookie_provider if cookie_provider is not None else BrowserSession(
             session=options.browser_session or default_session)
-        self.cookies = CookieStore(self.browser, domains=self.site.cookie_origins())
+        self.cookies = CookieStore(self.cookie_provider, domains=self.site.cookie_origins())
         self.fetcher = HttpFetcher(cookie_store=self.cookies, auth_origin=self.site.origin,
                                    site_config=self.site)
 
-    def transport(self) -> tuple[CookieProvider, HttpFetcher]:
-        """Return business transports without reading cookies or checking login."""
-        return self.browser, self.fetcher
-
     def close(self) -> None:
         try:
-            if hasattr(self.fetcher, 'close'):
-                self.fetcher.close()
+            self.fetcher.close()
         finally:
-            self.browser.close()
+            self.cookie_provider.close()
 
 
 def ensure_writable(root: Path) -> None:
@@ -116,8 +111,7 @@ def capture(root: Path, course: str, session: Session | None, *, dry_run: bool =
         state.validate_tree_structure(state.existing_tree)
     if pages is None:
         assert session is not None
-        _, fetcher = session.transport()
-        crawler = RestCrawler(fetcher, course_id, site_config=site)
+        crawler = RestCrawler(session.fetcher, course_id, site_config=site)
         pages = crawler.crawl()
         source_status = {'rest': crawler.rest_status}
     # Strip transient credentials from both structured metadata and body URLs.
@@ -231,17 +225,16 @@ def request_get(root: Path, path: str, *, site_config: SiteConfig | None = None)
         path = '/' + path
     url = site.origin.rstrip('/') + path
     # One short-lived cookie provider per call; it cleans up its own task group afterward.
-    browser = BrowserSession(session='blackboard-request')
-    fetcher = None
+    provider = BrowserSession(session='blackboard-request')
     try:
-        cookies = CookieStore(browser, domains=site.cookie_origins())
-        fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin,
-                              site_config=site)
-        result = fetcher.fetch_json(url, url_policy=site.matches_origin)
-    finally:
-        if fetcher is not None and hasattr(fetcher, 'close'):
+        cookies = CookieStore(provider, domains=site.cookie_origins())
+        fetcher = HttpFetcher(cookie_store=cookies, auth_origin=site.origin, site_config=site)
+        try:
+            result = fetcher.fetch_json(url, url_policy=site.matches_origin)
+        finally:
             fetcher.close()
-        browser.close()
+    finally:
+        provider.close()
     return {'path': path, 'data': result}
 
 

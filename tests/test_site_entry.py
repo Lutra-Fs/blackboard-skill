@@ -40,7 +40,6 @@ class SiteEntryTests(unittest.TestCase):
             crawler = MagicMock(rest_status={'errors': []})
             crawler.crawl.return_value = [Page('_1_1', 'Week', None, None, 0, ['Week'], '', 'Body')]
             session = MagicMock()
-            session.transport.return_value = (None, None)
             output = io.StringIO()
             with patch.object(service, 'Session', return_value=session) as factory, \
                     patch.object(service, 'RestCrawler', return_value=crawler), \
@@ -102,7 +101,7 @@ class SiteEntryTests(unittest.TestCase):
                             pages=[page], source_status={'rest': {}})
             mock = ScriptedTransport(mock_response(200, body=b'%PDF-1.4\nfixture\n%%EOF\n'))
             fetcher = HttpFetcher(auth_origin=site.origin, transport=mock.transport)
-            session = SimpleNamespace(transport=lambda: (None, fetcher))
+            session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
             result = service.fetch(root, FetchRequest(kinds=('attachments',)), session)
             self.assertEqual(result['outcome'], 'complete', result)
             self.assertEqual(len(mock.requests), 1)

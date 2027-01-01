@@ -374,16 +374,13 @@ def _resolve_panopto_tool_links_http(
     ``SessionRequired`` propagates (never masked); ``LtiHttpError``/``FetchError`` or a
     landing page without a ``folderID`` yield no links.
     """
-    cookie_store = effective_cookie_store(fetcher, cookie_store)
-    if cookie_store is None:
-        return []
     try:
-        result = lti_http.launch_lti_http(
+        result = lti_http.launch_for_fetcher(
             tool_url,
+            fetcher=fetcher,
             site_config=site_config,
             target_origin=site_config.panopto_origin or "",
             cookie_store=cookie_store,
-            transport=lti_http.transport_for(fetcher),
         )
         if is_viewer_url(result.final_url, site_config=site_config):
             return [PanoptoLink(result.final_url, course_root=root, source_type="course-menu-current-viewer")]
@@ -400,37 +397,30 @@ def bootstrap_cookies_http(
     *,
     fetcher: HttpFetcher,
     site_config: SiteConfig,
-    cookie_store: CookieStore,
+    cookie_store: CookieStore | None = None,
 ) -> list[dict[str, Any]]:
     """Mint Panopto cookies through the pure-HTTP LTI launch of the first tool that works.
 
     ``tool_urls`` are the archived Panopto tools, else the ones discovered from the course
     menu, so a course without an archived Panopto page still bootstraps over HTTP.
-    ``launch_lti_http`` merges the minted cookies into ``cookie_store`` itself; the first
+    ``launch_for_fetcher`` merges the minted cookies into the fetcher's ``cookie_store`` itself; the first
     launch that yields any returns them. ``SessionRequired`` propagates; ``LtiHttpError``/
     ``FetchError`` on every tool mean the handshake is not replayable here.
     """
     for tool_url in tool_urls:
         try:
-            result = lti_http.launch_lti_http(
+            result = lti_http.launch_for_fetcher(
                 tool_url,
+                fetcher=fetcher,
                 site_config=site_config,
                 target_origin=site_config.panopto_origin or "",
                 cookie_store=cookie_store,
-                transport=lti_http.transport_for(fetcher),
             )
         except (lti_http.LtiHttpError, FetchError):
             continue
         if result.cookies:
             return result.cookies
     return []
-
-
-def effective_cookie_store(
-    fetcher: HttpFetcher, cookie_store: CookieStore | None,
-) -> CookieStore | None:
-    """The explicitly passed store, else the one attached to the fetcher."""
-    return cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
 
 
 def resolve_panopto_tool_links(
@@ -453,8 +443,7 @@ def resolve_panopto_tool_links(
     if not site_config.panopto_origin:
         return []
     return _resolve_panopto_tool_links_http(
-        fetcher, root, launch_url, site_config=site_config,
-        cookie_store=effective_cookie_store(fetcher, cookie_store),
+        fetcher, root, launch_url, site_config=site_config, cookie_store=cookie_store,
     )
 
 
@@ -543,7 +532,7 @@ def delivery_form_body(video_id: str, is_tid: bool, language: Any = None) -> str
 
 def panopto_cookie_header(fetcher: Any, *, site_config: SiteConfig) -> str:
     """The cookies a Panopto delivery request carries, or an empty string when there are none."""
-    cookie_store = getattr(fetcher, "cookie_store", None)
+    cookie_store = fetcher.cookie_store
     if cookie_store is None:
         return ""
     return str(cookie_store.cookie_header(delivery_info_url(site_config)) or "")
@@ -551,7 +540,7 @@ def panopto_cookie_header(fetcher: Any, *, site_config: SiteConfig) -> str:
 
 def has_panopto_cookies(fetcher: Any, *, site_config: SiteConfig) -> bool:
     """Return True when Panopto cookies are available (or no cookie store is attached)."""
-    cookie_store = getattr(fetcher, "cookie_store", None)
+    cookie_store = fetcher.cookie_store
     return cookie_store is None or bool(panopto_cookie_header(fetcher, site_config=site_config))
 
 

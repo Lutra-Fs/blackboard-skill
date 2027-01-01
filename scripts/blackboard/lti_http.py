@@ -21,7 +21,7 @@ from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from .browser_backend import SessionRequired
 from .cookie_store import CookieStore
-from .safe_fetch import _login_target
+from .safe_fetch import HttpFetcher, login_target
 from .site_config import SiteConfig
 from .url_policy import is_resolved_public_https_url, is_safe_public_https_url, is_valid_http_url
 
@@ -344,7 +344,7 @@ def _follow_redirects(
             next_url = urljoin(url, location)
         except ValueError as exc:
             raise LtiHttpError("LTI redirect target rejected before dispatch") from exc
-        if _login_target(next_url, site_config.origin):
+        if login_target(next_url, site_config.origin):
             raise SessionRequired('Blackboard redirected the LTI launch to sign-in')
         if not _allowed(next_url, site_config, target_origin, resolve_dns=resolve_dns):
             raise LtiHttpError("LTI redirect target outside the allowed origins")
@@ -399,7 +399,7 @@ def launch_lti_http(
                 cookie_store=cookie_store, post_from=post_from,
             )
             html = _decode(response, _read_bounded(response))
-            if _login_target(final_url, site_config.origin):
+            if login_target(final_url, site_config.origin):
                 raise SessionRequired('Blackboard redirected the LTI launch to sign-in')
             auto = _auto_submit_form(html)
             if auto is None:
@@ -420,3 +420,30 @@ def launch_lti_http(
             url, method, body = action, "POST", urlencode(fields).encode("utf-8")
             post_from = (final_url, _origin_of(final_url))
     raise LtiHttpError("Too many LTI form submissions")
+
+
+def launch_for_fetcher(
+    launch_url: str,
+    *,
+    fetcher: HttpFetcher,
+    site_config: SiteConfig,
+    target_origin: str,
+    cookie_store: CookieStore | None = None,
+) -> LtiLaunchResult:
+    """Replay one LTI launch through *fetcher*: its transport and, unless given, its cookie store.
+
+    The one entry point for callers holding a session fetcher; ``LtiHttpError`` is raised
+    before any request when no cookie store is attached or ``target_origin`` is unconfigured.
+    """
+    if not target_origin:
+        raise LtiHttpError("LTI target origin is not configured")
+    store = cookie_store if cookie_store is not None else fetcher.cookie_store
+    if store is None:
+        raise LtiHttpError("Fetcher exposes no cookie store")
+    return launch_lti_http(
+        launch_url,
+        site_config=site_config,
+        target_origin=target_origin,
+        cookie_store=store,
+        transport=transport_for(fetcher),
+    )

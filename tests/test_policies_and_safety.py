@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -488,7 +488,7 @@ class AttachmentDownloadRegressionTests(unittest.TestCase):
             "Content-Length": str(len(body)),
         }))
         fetcher = HttpFetcher(site_config=SITE, transport=mock.transport)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         stage = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, stage, ignore_errors=True)
         result = attachment_download(

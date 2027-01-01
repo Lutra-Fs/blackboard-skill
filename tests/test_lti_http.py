@@ -240,7 +240,7 @@ class LegantoHttpHandshakeTests(LtiHttpTestCase):
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
-        store._browser = browser  # type: ignore[assignment]
+        store._source = browser  # type: ignore[assignment]
         tool = rl.ReadingListTool(course_root=self.root / "COMP1001_Course", course_id="_123_1", launch_url=LAUNCH)
 
         result = rl.export_reading_list(fetcher, tool, site_config=site)
@@ -339,7 +339,7 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
-        session = SimpleNamespace(transport=lambda: (browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         ctx = providers.FetchContext(
             root=self.root, tree={"course_id": "_123_1"}, pages=[_panopto_tool_page()], site=site,
             request=FetchRequest(), snapshot="snap-1", session_factory=lambda: session,
@@ -408,13 +408,13 @@ class LtiHttpSecurityTests(LtiHttpTestCase):
                 fetcher = _make_fetcher(site, store, transport)
                 self.addCleanup(fetcher.close)
                 browser = self.browser_that_must_not_open()
-                store._browser = browser  # type: ignore[assignment]
+                store._source = browser  # type: ignore[assignment]
                 tool = rl.ReadingListTool(course_root=self.root, course_id="_123_1", launch_url=LAUNCH)
                 with self.assertRaises(SessionRequired):
                     rl.resolve_leganto_list(fetcher, tool, site_config=site, cookie_store=store)
                 with self.assertRaises(SessionRequired):
                     pan.resolve_panopto_tool_links(fetcher, self.root, LAUNCH, site_config=site, cookie_store=store)
-                session = SimpleNamespace(transport=lambda browser=browser, fetcher=fetcher: (browser, fetcher))
+                session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
                 ctx = providers.FetchContext(
                     root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
                     snapshot="snap-1", session_factory=lambda session=session: session,
@@ -560,7 +560,7 @@ class LtiHttpFailClosedTests(LtiHttpTestCase):
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
-        session = SimpleNamespace(transport=lambda: (browser, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         ctx = providers.FetchContext(
             root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
             snapshot="snap-1", session_factory=lambda: session,
@@ -585,7 +585,7 @@ class LtiHttpFailClosedTests(LtiHttpTestCase):
         store = self.store(site)
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
-        session = SimpleNamespace(transport=lambda: (self.browser_that_must_not_open(), fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         ctx = providers.FetchContext(
             root=self.root, tree={"course_id": "_123_1"}, pages=[], site=site, request=FetchRequest(),
             snapshot="snap-1", session_factory=lambda: session,
@@ -602,7 +602,7 @@ class LtiHttpFailClosedTests(LtiHttpTestCase):
     def test_bootstrap_auth_fails_closed_without_a_session_cookie_store(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
         fetcher = SimpleNamespace(cookie_store=None, transport=None)
-        session = SimpleNamespace(transport=lambda: (self.browser_that_must_not_open(), fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         ctx = providers.FetchContext(
             root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
             snapshot="snap-1", session_factory=lambda: session,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .content_rules import bucket_for_hierarchy
+from .content_rules import bucket_for_hierarchy, bucket_priority
 from .resource_store import file_evidence, file_stat_key, is_private_stage, record_stage_evidence, write_stage_json
 from .safe_fetch import FetchError, HttpFetcher
 from .site_config import SiteConfig
@@ -106,19 +105,6 @@ def _node_lookup(tree: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(node.get("id") or ""): node for node in tree.get("nodes", []) if isinstance(node, dict)}
 
 
-def _bucket_priority(bucket: str) -> int:
-    """Assessment > earliest ``weeks/week-NN`` > ``admin/``; lower week = higher priority (a reading is canonical to its first week)."""
-    text = bucket.casefold()
-    if "assessment" in text:
-        return 100
-    week = re.search(r"(?:^|/)week-(\d+)", text)
-    if week:
-        return 50 - int(week.group(1))  # week 2 (48) beats week 10 (40)
-    if "admin" in text:
-        return 0
-    return 10
-
-
 def iter_external_documents(
     root: Path,
     *,
@@ -145,7 +131,7 @@ def iter_external_documents(
                 source_type="archived-page-link",
             )
             existing = docs.get(href)
-            if existing is None or _bucket_priority(candidate.normalized_bucket or "") > _bucket_priority(existing.normalized_bucket or ""):
+            if existing is None or bucket_priority(candidate.normalized_bucket or "") > bucket_priority(existing.normalized_bucket or ""):
                 docs[href] = candidate
     return list(docs.values())
 

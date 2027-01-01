@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .archive_io import ArchiveIntegrityError
+from .archive_io import AcquisitionError, ArchiveIntegrityError
 from .browser_backend import BrowserUnavailable, SessionRequired
 from .cli_requests import (
     CLI_PATH,
@@ -16,9 +16,9 @@ from .cli_requests import (
     BrowserOptions,
     KINDS,
     LOCK_CONFLICT_EXIT_CODE,
+    Interrupted,
     LockBusyError,
     UsageError,
-    attach_error_context,
 )
 from .redaction import clean, redact_urls_for_error
 
@@ -211,11 +211,7 @@ def pull(root: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 exc.solution = auth_solution(args, 'fetch')
                 raise
             except KeyboardInterrupt as exc:
-                attach_error_context(
-                    exc,
-                    solution='Interrupted; resume acquisition with:\n' + recovery_invocation(args, 'fetch'),
-                )
-                raise
+                raise Interrupted(solution='Interrupted; resume acquisition with:\n' + recovery_invocation(args, 'fetch')) from exc
             return result, EXIT_BY_OUTCOME.get(str(result.get('outcome') or 'failed'), 1)
         finally:
             if session is not None:
@@ -373,6 +369,13 @@ def auth_solution(args: argparse.Namespace, phase: str | None = None) -> str:
     return f'Restore authentication externally in the same browser cookie profile, then run:\n{recovery_invocation(args, phase)}\n{reuse}'
 
 
+def error_context(exc: BaseException) -> tuple[str, dict[str, Any] | None, str | None]:
+    """``(code, data, solution)`` a typed exception declares; builtins carry none."""
+    if isinstance(exc, (AcquisitionError, UsageError, LockBusyError, Interrupted)):
+        return exc.code or type(exc).__name__, exc.data, exc.solution
+    return type(exc).__name__, None, None
+
+
 def main(argv: list[str] | None = None) -> int:
     command = 'unknown'; args = None
     data: dict[str, Any] = {}
@@ -394,23 +397,26 @@ def main(argv: list[str] | None = None) -> int:
                        'message': 'Authentication is required; acquisition stopped.',
                        'solution': auth_solution(args, 'fetch')}]
     except KeyboardInterrupt as exc:
-        solution = getattr(exc, 'solution', None) or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
-        data, code, errors = getattr(exc, 'data', {}), 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
+        _code, exc_data, solution = error_context(exc)
+        solution = solution or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
+        code, errors = 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
+        data = exc_data or {}
     except Exception as exc:  # noqa: BLE001 - top-level CLI boundary maps any failure to a JSON error
-        exc_type_name = type(exc).__name__
+        exc_code, exc_data, solution = error_context(exc)
         if isinstance(exc, LockBusyError): code = LOCK_CONFLICT_EXIT_CODE
         elif isinstance(exc, ArchiveIntegrityError): code = 3
         elif isinstance(exc, (UsageError, argparse.ArgumentError)): code = 2
         elif isinstance(exc, BrowserUnavailable): code = 4
-        elif isinstance(exc, SessionRequired): code = 4 if getattr(exc, 'retryable', False) else 1
+        elif isinstance(exc, SessionRequired): code = 4 if exc.retryable else 1
         else: code = 1
         data = {'readiness': 'damaged', 'ready': False} if isinstance(exc, ArchiveIntegrityError) and command in ('status','validate') else {}
-        data = getattr(exc, 'data', data)
-        errors = [{'code': getattr(exc, 'code', exc_type_name), 'message': redact_urls_for_error(str(exc))}]
-        if getattr(exc, 'solution', None):
-            errors[0]['solution'] = exc.solution
+        if exc_data is not None:
+            data = exc_data
+        errors = [{'code': exc_code, 'message': redact_urls_for_error(str(exc))}]
+        if solution:
+            errors[0]['solution'] = solution
         if isinstance(exc, SessionRequired) and args is not None:
-            errors[0]['solution'] = getattr(exc, 'solution', None) or auth_solution(args)
+            errors[0]['solution'] = solution or auth_solution(args)
     payload = clean({'schema_version': 2, 'command': command, 'ok': code == 0,
                      'status': 'complete' if code == 0 else {3:'blocked',4:'needs-action',LOCK_CONFLICT_EXIT_CODE:'locked',130:'interrupted'}.get(code,'failed'),
                      'data': data, 'errors': [{k: v for k, v in e.items() if k != 'code'} for e in errors]})
@@ -418,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     # OAuth grant parameter; these codes are short machine taxonomy tokens,
     # not secrets, so they are re-attached after the envelope scrub.
     for entry, error in zip(payload['errors'], errors, strict=True):
-        entry['code'] = str(error['code'])
+        entry['code'] = error['code']
     envelope = json.dumps(payload, ensure_ascii=False, indent=2)
     try:
         if args and args.format == 'paths' and command == 'files' and code == 0:

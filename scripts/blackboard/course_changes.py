@@ -16,9 +16,9 @@ from .archive_inventory import (
     site_origin_mismatch,
     verify_state_identity,
 )
-from .archive_io import ArchiveIntegrityError, is_dataless, safe_archive_path
+from .archive_io import AcquisitionError, ArchiveIntegrityError, is_dataless, safe_archive_path
 from .archive_repository import snapshot_id
-from .cli_requests import CLI_PATH, UsageError, attach_error_context
+from .cli_requests import CLI_PATH, Interrupted, UsageError
 from .content_rules import sha256_file
 from .crawl_policy import tree_diff
 from .resource_store import (
@@ -34,10 +34,21 @@ class ChangeStale(ArchiveIntegrityError):
     code = 'blackboard.change_stale'
 
     def __init__(self, message: str, root: Path) -> None:
-        super().__init__(message)
         cli = CLI_PATH
         command = shlex.join([sys.executable, str(cli), 'status', '--diff', '--root', str(root)])
-        self.solution = f'Run {command}, review current files and resource facts, then rerun with the current snapshot.'
+        super().__init__(message, solution=(
+            f'Run {command}, review current files and resource facts, then rerun with the current snapshot.'))
+
+
+class RemovalFailed(OSError):
+    """A reviewed removal stopped midway; ``data`` lists the files still pending cleanup."""
+
+    code = 'blackboard.removal_failed'
+
+    def __init__(self, exc: BaseException, *, solution: str, data: dict[str, Any]) -> None:
+        super().__init__(str(exc))
+        self.solution = solution
+        self.data = data
 
 
 def change_diff(root: Path, *, verify_cloud: bool = False, site_config: SiteConfig | None = None) -> dict[str, Any]:
@@ -178,6 +189,14 @@ def decide_resources(
             'coverage': inventory, 'gaps': inventory['gaps'], 'excluded': inventory['excluded']}
 
 
+def _removal_progress(root: Path, entries: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
+    """Record what a stopped removal settled: pending files come from the store, the rest completed."""
+    pending = Store(root).cleanup_pending()
+    result['pending'] = pending
+    result['completed'] = [entry for entry in entries if entry not in pending]
+    return result
+
+
 def _remove_recovery_solution(
     root: Path,
     paths: list[str],
@@ -305,17 +324,20 @@ def remove_files(
         try:
             db.run('rm', {'snapshot': current_snapshot, 'changes': {'files': entries}})
             result['completed'].extend(db.recover_cleanup(verified_hashes=verified_hashes))
-        except (Exception, KeyboardInterrupt) as exc:
-            pending = Store(root).cleanup_pending()
-            result['pending'] = pending
-            result['completed'] = [entry for entry in entries if entry not in pending]
-            attach_error_context(
-                exc,
-                data=result,
-                solution=_remove_recovery_solution(
-                    root, normalized, reason_clean, exclude_superseded, force),
-            )
+        except KeyboardInterrupt as exc:
+            raise Interrupted('Removal interrupted', data=_removal_progress(root, entries, result),
+                               solution=_remove_recovery_solution(
+                                   root, normalized, reason_clean, exclude_superseded, force)) from exc
+        except AcquisitionError as exc:
+            exc.data = _removal_progress(root, entries, result)
+            exc.solution = _remove_recovery_solution(root, normalized, reason_clean, exclude_superseded, force)
             raise
+        except Exception as exc:
+            raise RemovalFailed(
+                exc,
+                data=_removal_progress(root, entries, result),
+                solution=_remove_recovery_solution(root, normalized, reason_clean, exclude_superseded, force),
+            ) from exc
         inventory = compute_coverage(root, tree, pages, planned, db=db)
         result.update(coverage=inventory, gaps=inventory['gaps'], excluded=inventory['excluded'])
         return result

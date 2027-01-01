@@ -52,7 +52,7 @@ class CookieStore:
     """
 
     def __init__(self, source: CookieProvider, *, domains: tuple[str, ...]) -> None:
-        self._browser = source
+        self._source = source
         self.domains = tuple(domains)
         self._cached: list[dict[str, Any]] | None = None
         # Cookies minted in-process (an HTTP LTI handshake). They never reach the browser, so
@@ -187,8 +187,8 @@ class CookieStore:
     def _fetch_raw(self) -> list[dict[str, Any]]:
         """Fetch raw CDP-style cookies through the ego-browser backend: an empty set is a valid read result."""
         try:
-            return self._browser.cookies(list(self.domains))
+            return self._source.cookies(list(self.domains))
         except RuntimeError as exc:
             raise BrowserUnavailable(
-                f"cookie fetch via {self._browser.backend} backend failed: {exc}"
+                f"cookie fetch via {self._source.backend} backend failed: {exc}"
             ) from exc

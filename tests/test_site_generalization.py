@@ -170,7 +170,7 @@ class SiteGeneralizationTests(unittest.TestCase):
         body = _StreamingBody()
         mock = ScriptedTransport(mock_response(200, headers={"Content-Length": str(total_bytes)}, stream=body))
         fetcher = HttpFetcher(site_config=CUSTOM, transport=mock.transport)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
 
         with tempfile.TemporaryDirectory() as temp_dir:
             stage_dir = Path(temp_dir)
@@ -204,7 +204,7 @@ class SiteGeneralizationTests(unittest.TestCase):
             dest.write_bytes(b'<div class="bb-embedded-html">' + (b"x" * MAX_EMBEDDED_HTML_BYTES))
             return SimpleNamespace(effective_url=url, content_disposition=None)
 
-        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        session = SimpleNamespace(fetcher=SimpleNamespace(download=fake_download), cookies=MagicMock())
         with tempfile.TemporaryDirectory() as temp_dir:
             stage_dir = Path(temp_dir)
             with self.assertRaises(ArchiveIntegrityError):
@@ -235,7 +235,7 @@ class SiteGeneralizationTests(unittest.TestCase):
             dest.write_bytes(wrapper_html if url == wrapper_url else pdf_bytes)
             return SimpleNamespace(effective_url=url, content_disposition=None)
 
-        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        session = SimpleNamespace(fetcher=SimpleNamespace(download=fake_download), cookies=MagicMock())
         with tempfile.TemporaryDirectory() as temp_dir:
             stage_dir = Path(temp_dir)
             result = attachment_download(
@@ -276,11 +276,9 @@ class SiteGeneralizationTests(unittest.TestCase):
                 fake_browser.backend = "ego"
                 with patch.object(svc, "BrowserSession", return_value=fake_browser):
                     session = svc.Session("_1_1", BrowserOptions(), site_config=site)
-                    browser, fetcher = session.transport()
-                    self.assertIs(browser, fake_browser)
-                    self.assertIs(fetcher, session.fetcher)
-                    self.assertIs(session.cookies._browser, fake_browser)
-                    self.assertEqual(session.transport(), (browser, fetcher))
+                    self.assertIs(session.cookie_provider, fake_browser)
+                    self.assertIs(session.fetcher, session.fetcher)
+                    self.assertIs(session.cookies._source, fake_browser)
                     self.assertEqual(fake_browser.method_calls, [])
                     session.close()
                     fake_browser.close.assert_called_once()
@@ -398,7 +396,7 @@ class SiteGeneralizationTests(unittest.TestCase):
                 svc.capture(root, "_1_1", None, site_config=site, pages=[page], source_status={"rest": {}})
                 fetcher = HttpFetcher(auth_origin=site.origin, site_config=site)
                 try:
-                    session = SimpleNamespace(transport=lambda: (None, fetcher))
+                    session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
                     result = svc.fetch(root, FetchRequest(kinds=("attachments",)), session)
                     self.assertEqual(received_requests, [])
                     self.assertEqual(result["results"], [])

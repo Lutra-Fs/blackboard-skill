@@ -76,7 +76,7 @@ class CourseTests(unittest.TestCase):
                                for i, url in enumerate(urls)]
                 self.capture([replace(page(), attachments=attachments)])
                 by_url = dict(zip(urls, callbacks, strict=True))
-                session = SimpleNamespace(transport=lambda: (None, None))
+                session = SimpleNamespace(fetcher=None, cookies=MagicMock())
                 with patch.object(providers.AttachmentsProvider, 'build',
                                   lambda self, ctx, resource, _by_url=by_url: _by_url[resource['url']]):
                     result = svc.fetch(self.root, args(), session)
@@ -114,7 +114,6 @@ class CourseTests(unittest.TestCase):
         crawler = MagicMock(rest_status=rest_status)
         crawler.crawl.return_value = pages
         session = MagicMock()
-        session.transport.return_value = (None, None)
         output = io.StringIO()
         with patch.object(svc, 'Session', return_value=session), patch.object(svc, 'RestCrawler', return_value=crawler), \
                 patch.object(svc, 'fetch') as fetch, contextlib.redirect_stdout(output):
@@ -217,7 +216,7 @@ class CourseTests(unittest.TestCase):
     def test_fetch_failure_does_not_rollback_snapshot(self):
         captured=self.capture()
         fetcher=SimpleNamespace(download=MagicMock(side_effect=FetchError('offline')))
-        session=SimpleNamespace(login=lambda:None,fetcher=fetcher,runner=MagicMock(),transport=lambda:(None,fetcher))
+        session=SimpleNamespace(login=lambda:None,fetcher=fetcher,runner=MagicMock(),)
         result=svc.fetch(self.root,args(),session)
         self.assertFalse(result['complete']);self.assertEqual(svc.status(self.root)['snapshot'],captured['snapshot'])
     def test_successful_rerun_does_not_make_attempt(self):
@@ -226,7 +225,7 @@ class CourseTests(unittest.TestCase):
             dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(PDF)
             return SimpleNamespace(content_disposition=None,effective_url=URL)
         fetcher=SimpleNamespace(download=MagicMock(side_effect=download))
-        session=SimpleNamespace(login=lambda:None,fetcher=fetcher,runner=MagicMock(),transport=lambda:(None,fetcher))
+        session=SimpleNamespace(login=lambda:None,fetcher=fetcher,runner=MagicMock(),)
         one=svc.fetch(self.root,args(),session);two=svc.fetch(self.root,args(),session)
         self.assertTrue(one['complete']); self.assertEqual(two['results'][0]['status'],'skipped')
         self.assertEqual(fetcher.download.call_count,1)
@@ -244,7 +243,7 @@ class CourseTests(unittest.TestCase):
             dest.write_bytes(PDF)
             return SimpleNamespace(content_disposition=None, effective_url=url)
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         first = svc.fetch(self.root, args(), session)
         self.assertEqual(first['outcome'], 'needs-action')
         self.assertEqual(first['snapshot'], captured['snapshot'])
@@ -304,8 +303,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
                 with zipfile.ZipFile(out,'w') as z:
                     z.writestr('[Content_Types].xml','<Types/>');z.writestr('xl/workbook.xml','<workbook/>')
             return {'status':'downloaded'}
-        session=SimpleNamespace(login=lambda:None,fetcher=None,runner=MagicMock(),
-                                transport=lambda:(None,None))
+        session=SimpleNamespace(fetcher=None,runner=MagicMock())
         with patch.object(rl,'iter_archived_reading_list_tools',return_value=[tool]),patch.object(rl,'export_reading_list',side_effect=export):
             first=svc.fetch(self.root,args(kind=['reading-list']),session)
             second=svc.fetch(self.root,args(kind=['reading-list']),session)
@@ -342,7 +340,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
             login=lambda: None,
             fetcher=fetcher,
             runner=MagicMock(),
-            transport=lambda: (None, fetcher),
+            cookies=MagicMock(),
         )
 
         with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
@@ -379,7 +377,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
             login=lambda: None,
             fetcher=fetcher,
             runner=MagicMock(),
-            transport=lambda: (None, fetcher),
+            cookies=MagicMock(),
         )
 
         with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
@@ -400,17 +398,14 @@ class IntegrationOutcomeTests(unittest.TestCase):
             dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(PDF+revision[0].encode())
             return SimpleNamespace(content_disposition=None,effective_url='https://cdn.example.com/'+revision[0])
         fetcher=SimpleNamespace(download=download,probe=probe)
-        def transport():
-            events.append('transport')
-            return None, fetcher
-        session=SimpleNamespace(fetcher=fetcher,runner=MagicMock(),transport=transport)
+        session=SimpleNamespace(fetcher=fetcher,runner=MagicMock(),cookies=MagicMock())
         first=svc.fetch(self.root,args(),session)
         revision[0]='two';self.capture();events.clear()
         second=svc.fetch(self.root,args(),session)
         self.assertTrue(second['complete'])
         self.assertNotEqual(first['results'][0]['files'],second['results'][0]['files'])
         self.assertTrue((self.root/first['results'][0]['files'][0]).exists())
-        self.assertLess(events.index('transport'),events.index('probe'))
+        self.assertEqual(events,['probe'])
 
     def test_panopto_callback_receives_stage_and_saves_within_function(self):
         from blackboard import panopto_transcripts as pan
@@ -427,7 +422,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
             cookie_store=None,
             post_form_json=MagicMock(return_value={'Delivery':{'SessionName':'Lecture','AvailableCaptions':[]}}),
         )
-        session=SimpleNamespace(login=lambda:browser,fetcher=fetcher,runner=MagicMock(),transport=lambda:(browser,fetcher))
+        session=SimpleNamespace(login=lambda:browser,fetcher=fetcher,runner=MagicMock())
         def save(link_arg,data,**kwargs):
             target=link_arg.course_root/'_blackboard/panopto/Lecture recording-1/transcript.json'
             target.parent.mkdir(parents=True)
@@ -452,7 +447,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         planned=[{'resource_id':svc.resource_id('youtube',url),'kind':'youtube','url':url,'metadata':{}}]
         static=[{'resource_id':planned[0]['resource_id'],'kind':'youtube','url':url,'metadata':{},'source':link}]
         fetcher=SimpleNamespace()
-        session=SimpleNamespace(login=MagicMock(),fetcher=fetcher,runner=MagicMock(),transport=lambda:(None,fetcher))
+        session=SimpleNamespace(login=MagicMock(),fetcher=fetcher,runner=MagicMock(),)
         def save(link_arg,meta,**kwargs):
             target=link_arg.course_root/'_blackboard/youtube/Lecture abc123/transcript.vtt'
             target.parent.mkdir(parents=True)
@@ -692,13 +687,11 @@ class PullCliTests(unittest.TestCase):
 
     def session_patch(self):
         session = MagicMock()
-        session.transport.return_value = (None, None)
         return patch.object(svc, 'Session', return_value=session)
 
     def test_pull_without_course_reuses_the_published_archive(self):
         self.capture()
         session = MagicMock()
-        session.transport.return_value = (None, None)
         with patch.object(svc, 'Session', return_value=session), \
                 patch.object(svc, 'RestCrawler', return_value=self.crawler()), \
                 patch.object(svc, 'capture', wraps=svc.capture) as capture, \
@@ -769,7 +762,6 @@ class PullCliTests(unittest.TestCase):
 
     def test_pull_recovery_hints_name_the_interrupted_phase(self):
         session = MagicMock()
-        session.transport.return_value = (None, None)
         with patch.object(svc, 'Session', return_value=session), \
                 patch.object(svc, 'capture', side_effect=KeyboardInterrupt):
             code, payload = self.invoke('pull', '_1_1', '--site', EXAMPLE_SITE.origin, '--refresh', '--kind', 'attachments')
@@ -1335,7 +1327,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             Path(temp_path).write_bytes(pptx_bytes)
             return SimpleNamespace(effective_url=href, content_disposition=None)
 
-        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(download=fake_download)))
+        session = SimpleNamespace(fetcher=SimpleNamespace(download=fake_download), cookies=MagicMock())
         attachment = Attachment('slides.pptx', URL, original_filename='slides.pptx')
 
         with (
@@ -1957,7 +1949,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                         return SimpleNamespace(content_disposition=None, effective_url=url)
 
                     fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
-                    session = SimpleNamespace(transport=lambda fetcher=fetcher: (None, fetcher))
+                    session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
                     result = svc.fetch(course_root, args(), session, site_config=EXAMPLE_SITE)
                     self.assertEqual(result['outcome'], 'partial')
                     self.assertEqual(len(result['results']), 2)
@@ -2053,10 +2045,11 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             return SimpleNamespace(content_disposition='', effective_url='https://cdn.example.edu/files/v1/reading.pdf')
 
         session = SimpleNamespace(
-            transport=lambda: (MagicMock(), SimpleNamespace(
+            fetcher=SimpleNamespace(
                 download=fake_download,
                 probe=lambda _url, **_kw: {'effective_url': 'https://cdn.example.edu/files/v1/reading.pdf'},
-            )),
+            ),
+            cookies=MagicMock(),
             runner=MagicMock(),
             close=lambda: None,
         )
@@ -2154,7 +2147,8 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
             for idx in range(1, 6)
         ]
         session = SimpleNamespace(
-            transport=lambda: (MagicMock(), MagicMock()),
+            fetcher=MagicMock(),
+            cookies=MagicMock(),
             runner=MagicMock(),
             close=lambda: None,
         )
@@ -2415,8 +2409,7 @@ class MaterializeReuseTests(unittest.TestCase):
             (link_arg.course_root / 'transcript.vtt').write_text('WEBVTT\n')
             return {'status': 'downloaded'}
 
-        session = SimpleNamespace(login=MagicMock(), fetcher=SimpleNamespace(), runner=MagicMock(),
-                                  transport=lambda: (None, SimpleNamespace()))
+        session = SimpleNamespace(login=MagicMock(), fetcher=SimpleNamespace(), cookies=MagicMock(), runner=MagicMock())
 
         def fetch():
             return svc.fetch(self.root, args(kind=['youtube']), session)['results'][0]['status']
@@ -2450,7 +2443,7 @@ class MaterializeReuseTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url='https://cdn.example.com/one')
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download), probe=MagicMock(side_effect=probe))
-        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock(), transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock())
         return remote, fetcher, lambda: svc.fetch(self.root, args(), session)
 
     def test_unreachable_revision_probe_keeps_local_copy_and_its_state(self):
@@ -2530,7 +2523,7 @@ class MaterializeReuseTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url='https://cdn.example.com/one')
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download), probe=MagicMock(side_effect=probe))
-        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock(), transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, runner=MagicMock())
         fetch = lambda: svc.fetch(self.root, args(), session)
         original = fetch()['results'][0]['files']
         # The same CDN path with the same length, no length, or a non-integer one keeps the copy.
@@ -2576,7 +2569,7 @@ class MaterializeReuseTests(unittest.TestCase):
                 fetcher = SimpleNamespace(probe=MagicMock(return_value=head))
                 ctx = providers.FetchContext(
                     root=self.root, tree={}, pages=[], site=EXAMPLE_SITE, request=args(), snapshot='snap-2',
-                    session_factory=lambda: SimpleNamespace(transport=lambda: (None, fetcher)),
+                    session_factory=lambda: SimpleNamespace(fetcher=fetcher, cookies=MagicMock()),
                 )
                 item = providers.WorkItem('attachments', urls[name], {}, callback)
                 return svc.materialize(db, item, ctx, providers.AttachmentsProvider())
@@ -2647,7 +2640,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
 
         fetcher = SimpleNamespace(download=download)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
 
         # Verify through svc.fetch (full integration path).
         res = svc.fetch(self.root, args(), session)
@@ -2696,7 +2689,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             for url in urls
         ]
         catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
         with patch.object(providers, 'plan_resources', return_value=resources), \
                 patch.object(providers, 'plan_catalog', return_value=catalog), \
                 patch.object(providers.FetchContext, 'get_external_fetcher', get_external_fetcher):
@@ -2729,7 +2722,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
 
         fetcher = SimpleNamespace(download=download)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         res = svc.fetch(self.root, args(), session)
         self.assertTrue(res['complete'], res)
         self.assertEqual(completion_order, list(reversed(range(count))))
@@ -2749,7 +2742,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
 
         fetcher = SimpleNamespace(download=download)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         res = svc.fetch(self.root, args(), session)
         self.assertTrue(res['complete'], res)
         published_paths = [r['files'][0] for r in res['results']]
@@ -2785,7 +2778,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
 
         fetcher = SimpleNamespace(download=download)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         res = svc.fetch(self.root, args(), session)
         self.assertEqual(res['outcome'], 'needs-action')
         self.assertFalse(res['complete'])
@@ -2821,7 +2814,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return cb
 
         callbacks = {u: make_cb(i) for i, u in enumerate(urls)}
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
         with patch.object(providers.AttachmentsProvider, 'build',
                           lambda self, ctx, resource: callbacks[resource['url']]):
             with self.assertRaisesRegex(RuntimeError, 'unexpected worker crash'):
@@ -2857,7 +2850,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return SimpleNamespace(content_disposition=None, effective_url=url)
 
         fetcher = SimpleNamespace(download=download)
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         res = svc.fetch(self.root, args(), session)
         self.assertFalse(res['complete'])
         self.assertEqual(sorted(started), list(range(svc._DOWNLOAD_WORKERS)))
@@ -2889,7 +2882,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             site_config=EXAMPLE_SITE,
             transport=httpx.MockTransport(handler),
         )
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         followup_called = False
 
         def followup_cb(stage: Path) -> dict:
@@ -2959,7 +2952,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             site_config=EXAMPLE_SITE,
             transport=httpx.MockTransport(handler),
         )
-        session = SimpleNamespace(transport=lambda: (None, fetcher))
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock())
         followup_called = False
 
         def followup_cb(stage: Path) -> dict:
@@ -3027,7 +3020,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         resource = {'resource_id': resource_id('attachments', dup_url), 'kind': 'attachments', 'url': dup_url,
                     'metadata': {}, 'source': None}
         catalog = [{key: value for key, value in resource.items() if key != 'source'}]
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
         with patch.object(providers, 'plan_resources', return_value=[resource, dict(resource)]), \
                 patch.object(providers, 'plan_catalog', return_value=catalog), \
                 patch.object(providers.AttachmentsProvider, 'build', lambda self, ctx, item: cb):
@@ -3066,7 +3059,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
                 catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
                 callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
                 provider = providers.REGISTRY[kind]
-                session = SimpleNamespace(transport=lambda: (None, None))
+                session = SimpleNamespace(fetcher=SimpleNamespace(cookie_store=None, transport=None), cookies=MagicMock())
                 with patch.object(providers, 'plan_resources', return_value=resources), \
                         patch.object(providers, 'plan_catalog', return_value=catalog), \
                         patch.object(type(provider), 'build',
@@ -3119,7 +3112,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         ]
         catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
         callbacks = {url: make_cb(i) for i, url in enumerate(urls)}
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
         with patch.object(providers, 'plan_resources', return_value=resources), \
                 patch.object(providers, 'plan_catalog', return_value=catalog), \
                 patch.object(providers.YouTubeProvider, 'build',
@@ -3149,7 +3142,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             for url in urls
         ]
         catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
 
         # Pre-archive video 0 so it is reused on the second fetch.
         def seed_cb(stage: Path) -> dict:
@@ -3264,7 +3257,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
 
         ext_callbacks = {url: make_ext_cb(i) for i, url in enumerate(ext_urls)}
         yt_callbacks = {url: make_yt_cb(i) for i, url in enumerate(yt_urls)}
-        session = SimpleNamespace(transport=lambda: (None, None))
+        session = SimpleNamespace(fetcher=None, cookies=MagicMock())
         with patch.object(svc, '_DOWNLOAD_WORKERS', 3), \
                 patch.object(svc, '_YOUTUBE_WORKERS', 2), \
                 patch.object(providers, 'plan_resources', return_value=resources), \
@@ -3314,7 +3307,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
             return {'effective_url': f'https://cdn.example/f{urls.index(url)}?sig=new'}
 
         fetcher = SimpleNamespace(probe=fake_probe)
-        session = SimpleNamespace(transport=lambda: (None, fetcher), close=lambda: None)
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock(), close=lambda: None)
         with Store(self.root, create=True) as db:
             with patch.object(db, 'save', wraps=db.save) as save_spy:
                 result = svc.fetch(self.root, args(kind=['attachments']), session, db=db)
@@ -3385,7 +3378,7 @@ class AttachmentPlanTests(unittest.TestCase):
             source_kind="rest-external-link",
         )
         body_link = Attachment(text="body.pdf", href="https://learn.example.edu/bbcswebdav/pid-4/body.pdf")
-        plans = plan_unique_attachments([_plan_page("_1_1", [real, lti, ext, body_link])], lambda page: "10_Content")
+        plans = plan_unique_attachments([_plan_page("_1_1", [real, lti, ext, body_link])])
         self.assertEqual([plan.attachment.href for plan in plans], [real.href, body_link.href])
 
     def test_week_destination_wins_over_admin_for_same_url(self) -> None:
@@ -3413,7 +3406,7 @@ class AttachmentPlanTests(unittest.TestCase):
             body_text="",
             attachments=[attachment],
         )
-        plans = plan_unique_attachments([admin, week], lambda page: page.bucket)
+        plans = plan_unique_attachments([admin, week])
         self.assertEqual(len(plans), 1)
         self.assertEqual(plans[0].destination, Path("weeks/week-03/file.pdf"))
 
@@ -3476,7 +3469,7 @@ class DeepDiscussionCaptureTests(unittest.TestCase):
                     return payload
             raise AssertionError(f"Unexpected REST call: {url}")
 
-        session = SimpleNamespace(transport=lambda: (None, SimpleNamespace(fetch_json=fetch_json)))
+        session = SimpleNamespace(fetcher=SimpleNamespace(fetch_json=fetch_json), cookies=MagicMock())
         with tempfile.TemporaryDirectory() as tmp:
             course_root = Path(tmp)
             result = svc.capture(course_root, course_id, session, site_config=EXAMPLE_SITE)

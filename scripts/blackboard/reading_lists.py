@@ -146,20 +146,20 @@ def resolve_leganto_list(
 ) -> tuple[str, str] | None:
     """Resolve the LTI launch to its list purely over HTTP.
 
-    ``launch_lti_http`` replays the launch (merging the minted Leganto cookie into the
-    store); the list id comes from the final URL or the settled HTML. ``SessionRequired``
-    propagates; an unreplayable handshake or a page without a list id yields ``None``.
+    ``launch_for_fetcher`` replays the launch (merging the minted Leganto cookie into the
+    fetcher's store); the list id comes from the final URL or the settled HTML.
+    ``SessionRequired`` propagates; an unreplayable handshake or a page without a list id
+    yields ``None``.
     """
-    store = cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
-    if store is None or not site_config.leganto_origin:
+    if not site_config.leganto_origin:
         return None
     try:
-        result = lti_http.launch_lti_http(
+        result = lti_http.launch_for_fetcher(
             tool.launch_url,
+            fetcher=fetcher,
             site_config=site_config,
-            target_origin=site_config.leganto_origin or "",
-            cookie_store=store,
-            transport=lti_http.transport_for(fetcher),
+            target_origin=site_config.leganto_origin,
+            cookie_store=cookie_store,
         )
     except (lti_http.LtiHttpError, FetchError):
         return None

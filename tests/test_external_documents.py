@@ -95,10 +95,11 @@ class LinkDiscoveryTests(unittest.TestCase):
 
 class BucketPriorityTests(unittest.TestCase):
     def test_unified_layout_assessment_beats_weeks_and_earlier_week_beats_later(self) -> None:
-        assessment = ed._bucket_priority("assessments/assessment-1")
-        week_02 = ed._bucket_priority("weeks/week-02")
-        week_10 = ed._bucket_priority("weeks/week-10")
-        admin = ed._bucket_priority("admin")
+        from blackboard.content_rules import bucket_priority
+        assessment = bucket_priority("assessments/assessment-1")
+        week_02 = bucket_priority("weeks/week-02")
+        week_10 = bucket_priority("weeks/week-10")
+        admin = bucket_priority("admin")
         self.assertGreater(assessment, week_02)
         self.assertGreater(assessment, week_10)
         self.assertGreater(week_02, week_10)

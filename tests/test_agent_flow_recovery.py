@@ -50,7 +50,7 @@ class AgentRecoveryTests(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def test_metadata_only_capture_completes_without_file_coverage(self):
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         crawler = SimpleNamespace(crawl=lambda: [self.page], rest_status={})
         with patch.object(service, 'Session', return_value=session), \
              patch.object(service, 'RestCrawler', return_value=crawler), \
@@ -85,7 +85,7 @@ class AgentRecoveryTests(unittest.TestCase):
         self.assertIn(key, {g['resource_id'] for g in service.status(self.root)['gaps']})
         recording_url = self.site.panopto_origin + '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000002'
         recording = providers.pan.PanoptoLink(recording_url, course_root=self.root)
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[recording]) as discover:
             code, payload = self.invoke('pull', '--files-only', '--resource', key)
@@ -104,7 +104,7 @@ class AgentRecoveryTests(unittest.TestCase):
     def test_discovery_retry_failure_remains_partial_and_closes_session(self):
         from blackboard.safe_fetch import FetchError
         key = self.failed_resource('panopto-discovery', canonical_ultra_course_url('_10_1', site_config=self.site))
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=FetchError('Menu unavailable')):
             code, payload = self.invoke('pull', '--files-only', '--resource', key)
@@ -121,7 +121,7 @@ class AgentRecoveryTests(unittest.TestCase):
         browser = MagicMock(spec=['cookies', 'close'])
         fetcher = MagicMock(cookie_store=None)
         fetcher.post_form_json.return_value = {'Delivery': {'AvailableCaptions': []}}
-        session = SimpleNamespace(transport=lambda: (browser, fetcher), close=MagicMock())
+        session = SimpleNamespace(fetcher=fetcher, cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.pan, 'save_transcripts', return_value={'status': 'failed', 'error': 'Recording unavailable'}):
@@ -136,7 +136,7 @@ class AgentRecoveryTests(unittest.TestCase):
     def test_post_discovery_failure_always_closes_owned_session(self):
         key = self.failed_resource('panopto', self.site.panopto_origin +
                                    '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000001')
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', return_value=[]), \
              patch.object(providers.REGISTRY['panopto'], 'build', side_effect=OSError('Cannot prepare resource')):
@@ -148,7 +148,7 @@ class AgentRecoveryTests(unittest.TestCase):
         from blackboard.browser_backend import SessionRequired
         key = self.failed_resource('panopto', self.site.panopto_origin +
                                    '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000001')
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(providers.pan, 'discover_course_menu_panopto_links', side_effect=SessionRequired('Sign in')), \
              patch.object(providers.REGISTRY['panopto'], 'build') as build:
@@ -234,7 +234,7 @@ class AgentRecoveryTests(unittest.TestCase):
         captions.assert_called_once()
 
     def test_interrupt_hint_replays_capture_or_resumes_the_file_phase(self):
-        session = SimpleNamespace(transport=lambda: (MagicMock(), MagicMock()), close=MagicMock())
+        session = SimpleNamespace(fetcher=MagicMock(), cookies=MagicMock(), close=MagicMock())
         with patch.object(service, 'Session', return_value=session), \
              patch.object(service, 'capture', side_effect=KeyboardInterrupt):
             code, payload = self.invoke('pull', '_10_1')
