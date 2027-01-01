@@ -34,7 +34,7 @@ Keep each fact in one authoritative place instead of duplicating flag lists acro
 | [README.md](README.md) | Installation, runtime setup, quick-start examples, and document pointers. |
 | `docs/adr/` | Hard-to-reverse architectural trade-offs and their rationale. |
 
-Write short, active sentences using exact CLI identifiers and `GLOSSARY.md` terms; put the condition before the action.
+Write docs in ASD-STE100 using exact CLI identifiers and `GLOSSARY.md` terms.
 When adding a non-`blackboard_cli.py` shell command, test it manually because `check_docs.py` only parses `blackboard_cli.py` examples.
 
 ## Privacy

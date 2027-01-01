@@ -16,5 +16,5 @@ Use `GLOSSARY.md` terms in issues, proposals, and tests; avoid `_Avoid_` synonym
 ## Repository contracts
 
 - System scope and external invariants: [SPEC.md](SPEC.md).
-- Contribution, review, and document ownership rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Contribution, review, and ASD-STE100 doc ownership rules: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Before committing, run the hooks in [.pre-commit-config.yaml](.pre-commit-config.yaml) (`prek run --all-files`) and `.venv/bin/pytest -q`.
