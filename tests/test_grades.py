@@ -576,5 +576,48 @@ class GradebookRateLimitTests(unittest.TestCase):
             )
 
 
+class GradebookOptionalDetailTests(unittest.TestCase):
+    """Only HTTP 403/404 make per-attempt detail optional; a server error must fail the run."""
+
+    @staticmethod
+    def _fetcher(failing_fragment: str, status: int | None) -> SimpleNamespace:
+        def _fetch_json(url: str, **_kwargs: object) -> object:
+            if failing_fragment in url:
+                raise FetchError(f"HTTP {status}", http_status=status)
+            if "gradebook/columns?" in url:
+                return {"results": [{"id": "_11_1", "columnName": "Assessment 1", "position": 0}]}
+            if "gradebook/grades?" in url:
+                return {"results": [{"columnId": "_11_1", "firstAttemptId": "_7_1", "lastAttemptId": "_8_1",
+                                     "status": "GRADED"}]}
+            return {"id": "_900_1"}
+
+        return SimpleNamespace(fetch_json=_fetch_json)
+
+    def test_server_error_on_attempt_fetch_fails_the_run(self) -> None:
+        for status in (500, 502, 503, None):
+            with self.subTest(status=status):
+                with self.assertRaises(FetchError) as caught:
+                    gb.fetch_gradebook(self._fetcher("/gradebook/attempts/_7_1", status), "_101_1", site_config=SITE)
+                self.assertEqual(caught.exception.http_status, status)
+
+    def test_server_error_on_column_detail_fails_the_run(self) -> None:
+        with self.assertRaises(FetchError):
+            gb.fetch_gradebook(self._fetcher("?expand=", 500), "_101_1", site_config=SITE)
+
+    def test_server_error_on_multi_attempt_lookup_fails_the_run(self) -> None:
+        with self.assertRaises(FetchError):
+            gb._collect_attempt_ids(
+                self._fetcher("/attempts?", 500), "_101_1", "_11_1", "_900_1",
+                {"firstAttemptId": "_7_1", "lastAttemptId": "_8_1"}, site_config=SITE,
+            )
+
+    def test_forbidden_or_missing_attempt_detail_stays_optional(self) -> None:
+        for status in (403, 404):
+            with self.subTest(status=status):
+                fetcher = self._fetcher("/gradebook/attempts/", status)
+                payload = gb.fetch_gradebook(fetcher, "_101_1", site_config=SITE)
+                self.assertEqual([a["attempt_id"] for a in payload["items"][0]["attempts"]], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -992,7 +992,7 @@ class Store:
         evidence_token = _active_stage_evidence.set(record.verified_evidence)
         try:
             yield record
-        except BaseException as caught:
+        except BaseException as caught:  # noqa: BLE001 - transaction context: finalize_acquisition re-raises it
             exc = caught
         finally:
             _active_stage.reset(token)

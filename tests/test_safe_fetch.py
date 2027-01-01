@@ -808,7 +808,7 @@ class NonCanonicalIpLiteralTests(unittest.TestCase):
                         with self.assertRaises(FetchError):
                             fetcher.fetch_json(url)
                         self.assertIsNone(fetcher.probe(url))
-                        doc = ed.ExternalDoc(url, course_root=out_dir, normalized_bucket="10_Week_01")
+                        doc = ed.ExternalDoc(url, course_root=out_dir, normalized_bucket="weeks/week-01")
                         res = ed.download_document(doc)
                         self.assertEqual(res["status"], "failed")
 

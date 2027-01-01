@@ -143,7 +143,7 @@ def resolve_leganto_list(
     *,
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
-) -> tuple[str, str, int] | None:
+) -> tuple[str, str] | None:
     """Resolve the LTI launch to its list purely over HTTP.
 
     ``launch_lti_http`` replays the launch (merging the minted Leganto cookie into the
@@ -166,7 +166,7 @@ def resolve_leganto_list(
     list_url = leganto_list_url_for(result.final_url, result.html, site_config=site_config)
     if not list_url:
         return None
-    return list_url, tool.title, 0
+    return list_url, tool.title
 
 
 def export_leganto_excel(
@@ -210,7 +210,7 @@ def export_reading_list(
     *,
     formats: tuple[str, ...] = ("ris", "xlsx"),
     site_config: SiteConfig,
-    resolved_cache: dict[str, tuple[str, str, int]] | None = None,
+    resolved_cache: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     site = site_config
     cached = resolved_cache.get(tool.launch_url) if resolved_cache is not None else None
@@ -224,7 +224,7 @@ def export_reading_list(
             return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
         if resolved_cache is not None:
             resolved_cache[tool.launch_url] = resolved
-    list_url, list_title, visible_count = resolved
+    list_url, list_title = resolved
     export_target = leganto_ris_export_target(list_url, site_config=site)
     if not export_target:
         return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-id-missing"}
@@ -263,17 +263,6 @@ def export_reading_list(
         temporary.unlink(missing_ok=True)
         return {**base, "status": "failed", "reason": "leganto-ris-invalid"}
 
-    if visible_count and entries < visible_count:
-        candidate_path = out_path.with_name(out_path.stem + ".candidate" + out_path.suffix)
-        temporary.replace(candidate_path)
-        return {
-            **base,
-            "status": "ambiguous",
-            "reason": "leganto-ris-below-visible-citation-count",
-            "entry_count": entries,
-            "visible_citation_count": visible_count,
-            "candidate": str(candidate_path),
-        }
     temporary.replace(out_path)
     excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
     excel_result = export_leganto_excel(fetcher, list_url, excel_path, site_config=site) if "xlsx" in formats else {"status": "not-requested"}
@@ -281,7 +270,6 @@ def export_reading_list(
         **base,
         "captured_at": utc_now_iso(),
         "entry_count": entries,
-        "visible_citation_count": visible_count,
         "mime_type": "application/x-research-info-systems",
         "size": out_path.stat().st_size,
         "excel_path": str(excel_path) if excel_result.get("status") == "downloaded" else None,

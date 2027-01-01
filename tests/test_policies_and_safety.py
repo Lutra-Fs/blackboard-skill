@@ -562,14 +562,17 @@ class ArchiveBoundaryTests(unittest.TestCase):
 
 
 class ReadingListRegressionTests(unittest.TestCase):
-    def test_ris_below_visible_citation_count_is_candidate(self) -> None:
+    LIST_URL = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/12345678900000001"
+    RIS_URL = "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/12345678900000001?"
+
+    def _export(self, ris_body: str) -> tuple[dict, list[str], bool, bool]:
         class FakeFetcher:
             def __init__(self):
                 self.urls = []
 
-            def download(self, url, destination, *, url_policy=None, headers=None):
+            def download(self, url, destination, *, url_policy=None, headers=None, body=ris_body):
                 self.urls.append(url)
-                destination.write_text("TY  - BOOK\nTI  - One\nER  -\n", encoding="utf-8")
+                destination.write_text(body, encoding="utf-8")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -578,24 +581,35 @@ class ReadingListRegressionTests(unittest.TestCase):
                 course_id=COURSE_ID,
                 launch_url="https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement",
             )
-            resolved = (
-                "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/12345678900000001",
-                "Reading List",
-                2,
-            )
+            resolved = (self.LIST_URL, "Reading List")
             fetcher = FakeFetcher()
             with mock.patch.object(reading_lists, "resolve_leganto_list", return_value=resolved):
                 result = reading_lists.export_reading_list(
-                    fetcher, tool, site_config=EXAMPLE_SITE,
+                    fetcher, tool, formats=("ris",), site_config=EXAMPLE_SITE,
                 )
-            self.assertEqual(result["status"], "ambiguous")
-            self.assertEqual(result["reason"], "leganto-ris-below-visible-citation-count")
-            self.assertTrue(Path(result["candidate"]).is_file())
-            self.assertEqual(result["list_id"], "12345678900000001")
-            self.assertEqual(result["list_url"], resolved[0])
-            self.assertEqual(fetcher.urls, [
-                "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/12345678900000001?",
-            ])
+            return (result, fetcher.urls,
+                    Path(result["path"]).is_file(), Path(result["path"] + ".part").exists())
+
+    def test_invalid_ris_export_fails_cleanly(self) -> None:
+        for body in ("", "<html>Please sign in</html>"):
+            with self.subTest(body=body):
+                result, urls, exists, part_exists = self._export(body)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["reason"], "leganto-ris-invalid")
+                self.assertEqual(result["list_id"], "12345678900000001")
+                self.assertEqual(result["list_url"], self.LIST_URL)
+                self.assertEqual(urls, [self.RIS_URL])
+                self.assertFalse(exists)
+                self.assertFalse(part_exists)
+
+    def test_valid_ris_export_downloads_without_a_visible_citation_count(self) -> None:
+        result, urls, exists, _ = self._export("TY  - BOOK\nTI  - One\nER  - \nTY  - CHAP\nTI  - Two\nER  - \n")
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(result["entry_count"], 2)
+        self.assertNotIn("visible_citation_count", result)
+        self.assertNotIn("candidate", result)
+        self.assertTrue(exists)
+        self.assertEqual(urls, [self.RIS_URL])
 
 
 class ActiveTreeIntegrationTests(unittest.TestCase):

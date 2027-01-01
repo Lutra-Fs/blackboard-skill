@@ -74,7 +74,7 @@ class LinkDiscoveryTests(unittest.TestCase):
         ]
         tree = {'course_id': '_9008_1', 'nodes': [
             {'id': page.content_id, 'normalized_bucket': bucket}
-            for page, bucket in zip(pages, ('12_Week_02', '13_Week_03', '50_Assessments/Assessment 1'), strict=True)
+            for page, bucket in zip(pages, ('weeks/week-02', 'weeks/week-03', 'assessments/assessment-1'), strict=True)
         ]}
         return course_root, tree, pages
 
@@ -86,9 +86,9 @@ class LinkDiscoveryTests(unittest.TestCase):
             # YouTube excluded; docs deduped to 1 (Week 2).
             self.assertEqual(len(docs), 2)
             guide = next(d for d in docs if "docs" in d.url)
-            self.assertEqual(guide.normalized_bucket, "12_Week_02")
+            self.assertEqual(guide.normalized_bucket, "weeks/week-02")
             library = next(d for d in docs if "lib" in d.url)
-            self.assertEqual(library.normalized_bucket, "50_Assessments/Assessment 1")
+            self.assertEqual(library.normalized_bucket, "assessments/assessment-1")
             self.assertIn("https://lib.example.org/guide-56.pdf", urls)
             self.assertNotIn("https://www.youtube.com/watch?v=O1VOZhwRvWo", urls)
 
@@ -110,12 +110,12 @@ class DryRunTests(unittest.TestCase):
         doc = ed.ExternalDoc(
             "https://example.com/report.pdf",
             course_root=Path("/tmp/nonexistent-course"),
-            normalized_bucket="12_Week_02",
+            normalized_bucket="weeks/week-02",
             link_text="Report",
         )
         result = ed.download_document(doc, dry_run=True)
         self.assertEqual(result["status"], "planned")
-        self.assertEqual(result["bucket"], "12_Week_02")
+        self.assertEqual(result["bucket"], "weeks/week-02")
         self.assertIn("destination", result)
 
 
@@ -165,7 +165,7 @@ class DownloadValidationTests(unittest.TestCase):
         for url, payload, expected_mime in valid_cases:
             with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
                 course_root = Path(tmpdir)
-                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
+                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="weeks/week-02")
 
                 def fake_download(_self, _url, dest, *, headers=None, payload=payload):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +185,7 @@ class DownloadValidationTests(unittest.TestCase):
                 with resource_store.Store(course_root, create=True) as db:
                     key = db.resource("external-docs", url)
                     with db.acquisition(key, "snapshot") as acq:
-                        staged = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket="12_Week_02")
+                        staged = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket="weeks/week-02")
                         with patch.object(safe_fetch.HttpFetcher, "download", new=fake_download):
                             staged_result = ed.download_document(staged)
                         self.assertEqual(json.loads(json.dumps(staged_result)), staged_result)
@@ -222,7 +222,7 @@ class DownloadValidationTests(unittest.TestCase):
         for url, payload in invalid_cases:
             with self.subTest(url=url), tempfile.TemporaryDirectory() as tmpdir:
                 course_root = Path(tmpdir)
-                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="12_Week_02")
+                doc = ed.ExternalDoc(url, course_root=course_root, normalized_bucket="weeks/week-02")
 
                 def fake_download(_self, _url, dest, *, headers=None, payload=payload):
                     Path(dest).parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +241,7 @@ class FetcherLifecycleTests(unittest.TestCase):
         return ed.ExternalDoc(
             f"https://public.example.edu/{name}",
             course_root=root,
-            normalized_bucket="12_Week_02",
+            normalized_bucket="weeks/week-02",
             link_text=name,
         )
 

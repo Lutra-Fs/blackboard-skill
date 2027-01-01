@@ -249,7 +249,6 @@ class LegantoHttpHandshakeTests(LtiHttpTestCase):
         self.assertEqual(result["list_id"], LIST_ID)
         self.assertEqual(result["list_url"], LIST_URL)
         self.assertEqual(result["entry_count"], 2)
-        self.assertEqual(result["visible_citation_count"], 0)
         self.assertEqual(result["excel"]["status"], "downloaded")
         self.assertTrue(Path(result["path"]).is_file())
         self.assertTrue(Path(result["excel_path"]).is_file())
@@ -530,7 +529,7 @@ class LtiHttpFailClosedTests(LtiHttpTestCase):
                     rl.resolve_leganto_list(
                         _make_fetcher(site, store, transport), tool, site_config=site, cookie_store=store,
                     ),
-                    (LIST_URL, tool.title, 0),
+                    (LIST_URL, tool.title),
                 )
 
     def test_panopto_resolves_nothing_when_http_lti_fails_or_the_folder_is_missing(self) -> None:

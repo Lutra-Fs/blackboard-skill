@@ -33,6 +33,19 @@ from site_fixture import EXAMPLE_SITE
 
 
 class BbmlParseTests(unittest.TestCase):
+    def test_malformed_hrefs_are_skipped_not_recorded_or_raised(self) -> None:
+        body = (
+            '<p>Before <a href="http://[::1/out.pdf">broken ipv6</a> '
+            '<a href="https://learn.example.edu:bad/xid-1_1">bad port</a> '
+            '<a href="https://evil.example/[::1">bracket in path</a> '
+            '<a href="https://learn.example.edu/bbcswebdav/xid-2_1/lg.pdf">ok</a> after</p>'
+        )
+        parsed = bbml.parse_body(body, site_config=EXAMPLE_SITE)
+        self.assertEqual([a.href for a in parsed.attachments], ["https://learn.example.edu/bbcswebdav/xid-2_1/lg.pdf"])
+        # A bracket in the path (not the netloc) is a syntactically valid URL and still an external link.
+        self.assertEqual(parsed.external_links, [{"text": "", "href": "https://evil.example/[::1"}])
+        self.assertIn("Before", parsed.text)
+        self.assertIn("after", parsed.text)
 
 
     def test_classify_content_handler_mappings(self) -> None:

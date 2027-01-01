@@ -107,11 +107,11 @@ def _node_lookup(tree: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _bucket_priority(bucket: str) -> int:
-    """Assessment > earliest week > admin; lower week = higher priority (a reading is canonical to its first week)."""
+    """Assessment > earliest ``weeks/week-NN`` > ``admin/``; lower week = higher priority (a reading is canonical to its first week)."""
     text = bucket.casefold()
     if "assessment" in text:
         return 100
-    week = re.search(r"(?:^|/)week-(\d+)", text) or re.search(r"(?:^|/)(\d+)_week", text)
+    week = re.search(r"(?:^|/)week-(\d+)", text)
     if week:
         return 50 - int(week.group(1))  # week 2 (48) beats week 10 (40)
     if "admin" in text:

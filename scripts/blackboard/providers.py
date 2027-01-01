@@ -8,7 +8,6 @@ The ``--url``/``--out`` explicit attachment path is a one-off override in ``fetc
 from __future__ import annotations
 
 import contextlib
-import re
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -40,7 +39,7 @@ from .resource_store import (
     record_stage_evidence,
     stable_url,
 )
-from .safe_fetch import FetchError, cdn_path_key, filename_from_content_disposition
+from .safe_fetch import FetchError, RateLimitedError, cdn_path_key, filename_from_content_disposition
 from .site_config import SiteConfig
 from .sync_models import Attachment, Page
 from .url_policy import (
@@ -107,7 +106,7 @@ class FetchContext:
     snapshot: str
     session_factory: Callable[[], Session]
     runner: CommandRunner = field(default_factory=_default_runner)
-    reading_list_resolved: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    reading_list_resolved: dict[str, tuple[str, str]] = field(default_factory=dict)
     external_fetcher: HttpFetcher | None = None
     # Provider-private: PanoptoProvider hands prefetched payloads to build().
     panopto_prefetched: dict[str, tuple[str, Any]] = field(default_factory=dict)
@@ -267,11 +266,11 @@ class AttachmentPlan:
 
 def destination_priority(path: Path) -> int:
     text = str(path).casefold()
-    if text.startswith(("assessments/", "20_assessments/", "50_assessments/")) or "assessment" in text:
+    if text.startswith("assessments/") or "assessment" in text:
         return 30
-    if text.startswith("weeks/") or re.search(r"(?:^|/)(?:week-\d+|\d+_week_\d+)", text):
+    if text.startswith("weeks/"):
         return 20
-    if text.startswith(("admin/", "00_admin/")):
+    if text.startswith("admin/"):
         return 0
     return 10
 
@@ -622,11 +621,16 @@ class PanoptoProvider(Provider):
                         discovery_db.finish(attempt, 'complete', {
                             'links': [{'url': pan.canonical_viewer_url(l.url, site_config=ctx.site),
                                        'title': l.link_title} for l in discovered]})
-                    except Exception as exc:
+                    except ACQUISITION_ERRORS as exc:
                         discovery_db.finish(attempt, 'failed', {'error': str(exc)})
-                        results.append({'resource_id': discovery_key, 'status': 'failed',
-                                        'error': redact_urls_for_error(str(exc)),
-                                        'needs_action': needs_action(exc)})
+                        failed = {'resource_id': discovery_key, 'status': 'failed',
+                                  'error': redact_urls_for_error(str(exc)),
+                                  'needs_action': needs_action(exc)}
+                        if isinstance(exc, RateLimitedError) and (
+                                exc.origin is None or ctx.site.matches_origin(exc.origin)):
+                            # Stop the run cleanly once the discovery record is closed, not left pending.
+                            failed['rate_limited'] = True
+                        results.append(failed)
         if discovery_key in selected and not discovery_decision and not any(r['status'] == 'failed' for r in results):
             if not ctx.request.dry_run and links:
                 # Discovery-only retries must still expose unacquired recordings.

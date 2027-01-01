@@ -35,6 +35,9 @@ BLACKBOARD_DIRNAME = "_blackboard"
 SCHEMA_VERSION = "blackboard.grades.v1"
 _MAX_PAGES = 50
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+# Optional per-column/per-attempt detail a student may simply not be permitted to see;
+# any other FetchError (5xx, timeout, malformed JSON) fails the gradebook run.
+_OPTIONAL_ATTEMPT_STATUSES: frozenset[int | None] = frozenset({403, 404})
 
 
 def gradebook_url(course_id: str, *, site_config: SiteConfig) -> str:
@@ -316,8 +319,9 @@ def _collect_attempt_ids(
                 aid = str(row.get("id") or "").strip()
                 if aid and aid not in ordered:
                     ordered.append(aid)
-        except FetchError:
-            pass
+        except FetchError as exc:
+            if exc.http_status not in _OPTIONAL_ATTEMPT_STATUSES:
+                raise
     for candidate in (first_id, last_id):
         if candidate and candidate not in ordered:
             ordered.append(candidate)
@@ -388,8 +392,9 @@ def fetch_gradebook(
                     cat = detail.get("gradebookCategory")
                     if isinstance(cat, dict):
                         category_name = normalize_inline(str(cat.get("title") or ""))
-            except FetchError:
-                pass
+            except FetchError as exc:
+                if exc.http_status not in _OPTIONAL_ATTEMPT_STATUSES:
+                    raise
 
         attempts: list[dict[str, Any]] = []
         for aid in attempt_ids:
@@ -398,7 +403,11 @@ def fetch_gradebook(
                     _bb_url(site_config, f"/learn/api/v1/courses/{cid}/gradebook/attempts/{aid}"),
                     url_policy=site_config.matches_origin,
                 )
-            except FetchError:
+            except FetchError as exc:
+                # Only a permission/not-found answer is "optional detail missing"; a 5xx, timeout or
+                # malformed payload must fail the run rather than publish a truncated gradebook.
+                if exc.http_status not in _OPTIONAL_ATTEMPT_STATUSES:
+                    raise
                 continue
             if not isinstance(raw_attempt, dict):
                 continue

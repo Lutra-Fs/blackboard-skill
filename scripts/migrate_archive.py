@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     for root in archives:
         try:
             results.append(migrate_archive(root, apply=args.apply))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - per-archive boundary: one bad archive must not stop the others
             errors.append({'root': str(root), 'error': str(exc)})
     print(json.dumps({'apply': args.apply, 'archives': results, 'errors': errors}, indent=2, ensure_ascii=False))
     return 1 if errors else 0

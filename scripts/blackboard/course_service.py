@@ -409,11 +409,11 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
             exc: BaseException | None = None
             try:
                 record.result = fut.result()
-            except BaseException as caught:
+            except BaseException as caught:  # noqa: BLE001 - worker drain records the failure for finalize_acquisition
                 exc = caught
             try:
                 outcome = db.finalize_acquisition(record, exc=exc)
-            except BaseException as finalize_exc:
+            except BaseException as finalize_exc:  # noqa: BLE001 - a failed finalize stops the run and is re-raised below
                 if first_exc is None:
                     first_exc = finalize_exc
                 stop_submitting = True
@@ -466,7 +466,7 @@ def _materialize_concurrent_run(db: Store, ctx: providers.FetchContext,
             fut = pool.submit(run_in_stage, record.stage, item.callback,
                               verified_evidence=record.verified_evidence)
             active[fut] = (idx, record)
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 - a submit failure must still drain the pool before re-raising
         if first_exc is None:
             first_exc = exc
         stop_submitting = True

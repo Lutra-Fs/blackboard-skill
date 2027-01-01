@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt as exc:
         solution = getattr(exc, 'solution', None) or ('Rerun the interrupted operation:\n' + recovery_invocation(args) if args else 'Rerun the requested command.')
         data, code, errors = getattr(exc, 'data', {}), 130, [{'code': 'interrupted', 'message': 'Operation interrupted', 'solution': solution}]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - top-level CLI boundary maps any failure to a JSON error
         exc_type_name = type(exc).__name__
         if isinstance(exc, LockBusyError): code = LOCK_CONFLICT_EXIT_CODE
         elif isinstance(exc, ArchiveIntegrityError): code = 3

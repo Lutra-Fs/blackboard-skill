@@ -162,7 +162,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
                     xlsx_sha_calls.append(p)
                 return real_sha256_file(p)
 
-            resolved = (list_url, "Reading List", 1)
+            resolved = (list_url, "Reading List")
             with (
                 patch.object(reading_lists, "resolve_leganto_list", return_value=resolved),
                 patch.object(resource_store, "sha256_file", side_effect=counted_sha256),
@@ -210,7 +210,7 @@ class LegantoResolutionTests(unittest.TestCase):
         fetcher = SimpleNamespace(cookie_store=store, transport=None)
         with patch.object(reading_lists.lti_http, "launch_lti_http", side_effect=fake_launch):
             resolved = reading_lists.resolve_leganto_list(fetcher, tool, site_config=site)
-        self.assertEqual(resolved, (self.LIST_URL, "Week readings", 0))
+        self.assertEqual(resolved, (self.LIST_URL, "Week readings"))
         self.assertEqual(launched, [self.LAUNCH_URL])
 
     def test_unreplayable_handshake_or_missing_list_resolves_nothing(self) -> None:

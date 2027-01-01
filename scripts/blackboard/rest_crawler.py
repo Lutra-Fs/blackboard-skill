@@ -13,7 +13,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse, urlsplit
 
-from .archive_io import ArchiveIntegrityError, safe_path_component, strip_unsafe_filename_chars
+from .archive_io import ACQUISITION_ERRORS, ArchiveIntegrityError, safe_path_component, strip_unsafe_filename_chars
 from .bbml import classify_content_handler, parse_body
 from .content_rules import normalize_inline
 from .browser_backend import SessionRequired
@@ -93,28 +93,28 @@ class RestCrawler:
 
             try:
                 pages.extend(self._announcement_pages(errors))
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:  # pragma: no cover - defensive
+            except (RestError, *ACQUISITION_ERRORS) as exc:
                 errors.append({"phase": "announcements", "error": redact_urls_for_error(str(exc))})
             try:
                 pages.extend(self._calendar_pages(errors))
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:  # pragma: no cover - defensive
+            except (RestError, *ACQUISITION_ERRORS) as exc:
                 errors.append({"phase": "calendar", "error": redact_urls_for_error(str(exc))})
             try:
                 pages.extend(self._books_and_tools_pages(errors))
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:  # pragma: no cover - defensive
+            except (RestError, *ACQUISITION_ERRORS) as exc:
                 errors.append({"phase": "books_and_tools", "error": redact_urls_for_error(str(exc))})
 
         try:
             self._crawl_contents_recursive(pages, errors)
-        except SessionRequired:
+        except (SessionRequired, RateLimitedError):
             raise
-        except Exception as exc:  # pragma: no cover - defensive, see errors list
+        except (RestError, *ACQUISITION_ERRORS) as exc:
             errors.append({"phase": "bfs", "error": redact_urls_for_error(str(exc))})
 
         # The forum list endpoint returns 403 for students, so forum IDs must come
@@ -122,9 +122,9 @@ class RestCrawler:
         if self.site.ultra_supported:
             try:
                 pages.extend(self._discussion_pages(errors))
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:  # pragma: no cover - defensive
+            except (RestError, *ACQUISITION_ERRORS) as exc:
                 errors.append({"phase": "discussions", "error": redact_urls_for_error(str(exc))})
 
         self.rest_status["pages"] = len(pages)
@@ -503,9 +503,9 @@ class RestCrawler:
                 atts = self._fetch_file_attachments(nid, errors)
                 if atts:
                     file_attachments[nid] = atts
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:
+            except (RestError, *ACQUISITION_ERRORS) as exc:
                 errors.append({"phase": "file-attachments", "content_id": nid, "error": str(exc)})
 
         id_to_title = {
@@ -741,9 +741,9 @@ class RestCrawler:
                     self.rest_status["pagination_truncated"] = True
                     self.rest_status["truncated_at_page"] = page
                 break
-            except SessionRequired:
+            except (SessionRequired, RateLimitedError):
                 raise
-            except Exception as exc:
+            except (*ACQUISITION_ERRORS,) as exc:  # RestError is handled above
                 # Preserve the exception type so downstream diagnosis can
                 # distinguish e.g. RestError (server/transport) from a bug.
                 errors.append({

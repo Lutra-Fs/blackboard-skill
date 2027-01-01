@@ -335,7 +335,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
         def resolve(fetcher, tool_arg, *, site_config):
             launches.append(tool_arg.launch_url)
-            return list_url, 'Reading List', 1
+            return list_url, 'Reading List'
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
         session = SimpleNamespace(
@@ -383,7 +383,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         )
 
         with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
-             patch.object(rl, 'resolve_leganto_list', side_effect=[None, (list_url, 'Reading List', 1)]) as resolve_mock:
+             patch.object(rl, 'resolve_leganto_list', side_effect=[None, (list_url, 'Reading List')]) as resolve_mock:
             result = svc.fetch(self.root, args(kind=['reading-list']), session)
 
         self.assertFalse(result['complete'])
@@ -1763,7 +1763,7 @@ class ResourceDecisionOfflineTests(unittest.TestCase):
                 with Store(self.root, create=True) as db:
                     key = db.resource('external-docs', url)
                     with db.acquisition(key, 'snapshot') as acq:
-                        doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='10_Week_01')
+                        doc = ed.ExternalDoc(url, course_root=acq.stage, normalized_bucket='weeks/week-01')
                         acq.result = ed.download_document(doc)
                     self.assertEqual(acq.outcome['status'], 'downloaded')
 
@@ -2675,7 +2675,8 @@ class ConcurrentDownloadTests(unittest.TestCase):
             def download(self, url, dest, *, headers=None):
                 barrier.wait()
                 with lock:
-                    private_stage_flags.append(resource_store.is_private_stage(Path(dest).parent.parent))
+                    # dest is <stage>/weeks/week-01/file.pdf, so the stage is three levels up.
+                    private_stage_flags.append(resource_store.is_private_stage(Path(dest).parents[2]))
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 Path(dest).write_bytes(PDF + url.encode())
 
@@ -2691,7 +2692,7 @@ class ConcurrentDownloadTests(unittest.TestCase):
         urls = [f'https://docs.example.org/file_{i}.pdf' for i in range(count)]
         resources = [
             {'resource_id': resource_id('external-docs', url), 'kind': 'external-docs', 'url': url, 'metadata': {},
-             'source': ed.ExternalDoc(url, course_root=self.root, normalized_bucket='10_Week_01')}
+             'source': ed.ExternalDoc(url, course_root=self.root, normalized_bucket='weeks/week-01')}
             for url in urls
         ]
         catalog = [{key: value for key, value in row.items() if key != 'source'} for row in resources]
@@ -2907,22 +2908,22 @@ class ConcurrentDownloadTests(unittest.TestCase):
             att_provider = providers.REGISTRY['attachments']
             work = [
                 providers.WorkItem(
-                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    'attachments', att1_url, {'destination': 'weeks/week-01/a0.pdf'},
                     att_provider.build(ctx, {
                         'resource_id': resource_id('attachments', att1_url),
                         'kind': 'attachments', 'url': att1_url, 'metadata': {},
                         'source': providers.AttachmentPlan(
-                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                            Attachment(text='a0.pdf', href=att1_url), Path('weeks/week-01/a0.pdf'),
                         ),
                     }),
                 ),
                 providers.WorkItem(
-                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    'attachments', att2_url, {'destination': 'weeks/week-01/a1.pdf'},
                     att_provider.build(ctx, {
                         'resource_id': resource_id('attachments', att2_url),
                         'kind': 'attachments', 'url': att2_url, 'metadata': {},
                         'source': providers.AttachmentPlan(
-                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                            Attachment(text='a1.pdf', href=att2_url), Path('weeks/week-01/a1.pdf'),
                         ),
                     }),
                 ),
@@ -2975,22 +2976,22 @@ class ConcurrentDownloadTests(unittest.TestCase):
             att_provider = providers.REGISTRY['attachments']
             work = [
                 providers.WorkItem(
-                    'attachments', att1_url, {'destination': '10_Week_01/a0.pdf'},
+                    'attachments', att1_url, {'destination': 'weeks/week-01/a0.pdf'},
                     att_provider.build(ctx, {
                         'resource_id': resource_id('attachments', att1_url),
                         'kind': 'attachments', 'url': att1_url, 'metadata': {},
                         'source': providers.AttachmentPlan(
-                            Attachment(text='a0.pdf', href=att1_url), Path('10_Week_01/a0.pdf'),
+                            Attachment(text='a0.pdf', href=att1_url), Path('weeks/week-01/a0.pdf'),
                         ),
                     }),
                 ),
                 providers.WorkItem(
-                    'attachments', att2_url, {'destination': '10_Week_01/a1.pdf'},
+                    'attachments', att2_url, {'destination': 'weeks/week-01/a1.pdf'},
                     att_provider.build(ctx, {
                         'resource_id': resource_id('attachments', att2_url),
                         'kind': 'attachments', 'url': att2_url, 'metadata': {},
                         'source': providers.AttachmentPlan(
-                            Attachment(text='a1.pdf', href=att2_url), Path('10_Week_01/a1.pdf'),
+                            Attachment(text='a1.pdf', href=att2_url), Path('weeks/week-01/a1.pdf'),
                         ),
                     }),
                 ),

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import ParseResult, unquote, urlparse
 
 from .content_rules import normalize_block, safe_filename
 from .sync_models import Attachment
@@ -29,10 +29,31 @@ class ParsedBody:
 # Anchors whose href signals a downloadable attachment rather than an internal
 # navigation link. ``bbcswebdav`` is the canonical Blackboard file-store path;
 # the ``xid`` query parameter marks a signed attachment reference.
+
+
+def _parse_href(href: str) -> ParseResult | None:
+    """``urlparse`` for an untrusted BBML href; ``None`` when the netloc is malformed.
+
+    ``urlparse`` itself accepts almost anything, but the ``hostname``/``port``
+    accessors validate the netloc (e.g. an unclosed IPv6 bracket or non-numeric
+    port) and raise ``ValueError``.
+    """
+    try:
+        parsed = urlparse(href)
+        # Touch the validating accessors so a bad netloc fails here, not in callers.
+        _ = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    return parsed
+
+
 def _looks_like_attachment_href(href: str, *, site_config: SiteConfig) -> bool:
     if not href:
         return False
-    parsed = urlparse(href)
+    parsed = _parse_href(href)
+    if parsed is None:
+        return False
     path = parsed.path.lower()
     query = (parsed.query or "").lower()
     if "/bbcswebdav/" in path:
@@ -47,8 +68,8 @@ def _looks_like_attachment_href(href: str, *, site_config: SiteConfig) -> bool:
 def _filename_from_href_or_label(href: str, label: str) -> str:
     """Derive a deterministic filename for a BBML attachment anchor."""
     path_name = ""
-    parsed = urlparse(href)
-    if parsed.path:
+    parsed = _parse_href(href)
+    if parsed is not None and parsed.path:
         path_name = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
     candidate = path_name or label
     return safe_filename(candidate, href)
@@ -57,8 +78,10 @@ def _filename_from_href_or_label(href: str, label: str) -> str:
 def _external_link(href: str, attrs: dict[str, str], *, site_config: SiteConfig) -> dict[str, Any] | None:
     """The ``external_links`` row for an off-platform anchor, or None.
 
-    Label comes from the anchor's ``aria-label``.
+    Label comes from the anchor's ``aria-label``. A malformed href is not a link.
     """
+    if _parse_href(href) is None:
+        return None
     if is_blackboard_url(href, site_config=site_config):
         return None
     if is_trusted_attachment_source_url(href, site_config=site_config):
@@ -89,7 +112,7 @@ class _BbmlBodyParser(HTMLParser):
         if tag_lower == "a":
             values = {key.lower(): value or "" for key, value in attrs}
             href = values.get("href", "").strip()
-            if href:
+            if href and _parse_href(href) is not None:
                 self._record_external_link(href, values)
                 self._anchor_depth = 1
                 self._anchor_href = href
@@ -148,16 +171,14 @@ class _BbmlBodyParser(HTMLParser):
 def parse_body(body: str | None, *, site_config: SiteConfig) -> ParsedBody:
     """Convert a BBML ``body`` string into ``ParsedBody`` (href-deduped, in document order).
 
-    A malformed fragment never aborts the crawl: whatever was gathered is returned.
+    Malformed hrefs (e.g. an unclosed IPv6 bracket) are skipped rather than recorded;
+    parser bugs are not hidden.
     """
     if not body:
         return ParsedBody("", [], [])
     parser = _BbmlBodyParser(site_config=site_config)
-    try:
-        parser.feed(body)
-        parser.close()
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-        pass
+    parser.feed(body)
+    parser.close()
     return ParsedBody(parser.text, parser.attachments, parser.external_links)
 
 
