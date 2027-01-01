@@ -17,7 +17,16 @@ Agent-assisted contributions are welcome; the submitter owns verification of eve
 
 ## Checks
 
-Follow [README.md](README.md#do-the-offline-tests) for offline test setup and install local hooks via `prek install` (see [.pre-commit-config.yaml](.pre-commit-config.yaml)).
+Set up the offline test environment (uses synthetic responses and temporary archives with no browser or network access):
+
+```bash
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+.venv/bin/pyrefly check
+```
+
+Install local hooks via `prek install` (see [.pre-commit-config.yaml](.pre-commit-config.yaml)).
 Add a focused offline regression test when behavior changes; keep tests independent of live browsers and networks.
 CI validates Conventional Commits, types (`pyrefly`), lint (`ruff`), dead code (`vulture`), imports, docs, privacy hygiene, and secrets (`gitleaks`).
 
