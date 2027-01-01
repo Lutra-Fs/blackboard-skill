@@ -15,7 +15,7 @@ A published, verified record of a course's pages, hierarchy, and discovered link
 _Avoid_: Course tree, generation, crawl
 
 **Resource**:
-An acquirable item linked from a **Snapshot**—such as an attachment, external document, reading list, YouTube caption set, or Panopto recording—tracked under one stable identity across **Snapshots**.
+An acquirable item linked from a **Snapshot**—such as an attachment, external document, reading list, YouTube caption set, Panopto recording, or opt-in course gradebook export—tracked under one stable identity across **Snapshots**.
 _Avoid_: Asset, item, artifact
 
 **File**:

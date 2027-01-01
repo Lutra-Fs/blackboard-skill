@@ -95,7 +95,8 @@ def build_parser():
             sub.add_argument('--browser-session',
                              help='ego-browser task-space name; course commands derive it from the course ID')
             sub.add_argument('--kind', choices=KINDS, action='append',
-                             help='Restrict resource kinds; repeatable; default is all')
+                             help='Restrict resource kinds; repeatable; default is all course-material kinds '
+                                  '(pass --kind grades to include personal grades, feedback, rubrics, and submissions)')
             sub.add_argument('--resource', action='append',
                              help='Stable resource ID; repeat for multiple (mutually exclusive with --url)')
             sub.add_argument('--refresh', action='store_true',

@@ -891,6 +891,8 @@ class Store:
         pending.update(status='prepared', files=prepared, final_status=status)
         if result and result.get('cdn_path'):
             pending['revision'] = {'cdn_path': stable_url(result['cdn_path']), 'checked_snapshot': pending['snapshot']}
+        elif result and result.get('revision_fingerprint'):
+            pending['revision'] = {'fingerprint': str(result['revision_fingerprint']), 'checked_snapshot': pending['snapshot']}
         self._dirty_keys.add(key)
         if attempt_hashes:
             self._prepared_source_hashes[attempt] = attempt_hashes

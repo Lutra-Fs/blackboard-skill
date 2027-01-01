@@ -1,8 +1,8 @@
 # Acquisition contract
 
-Blackboard archives course pages, their hierarchy, and linked **Resources**.
+Blackboard archives course pages, their hierarchy, and linked **Resources** (plus opt-in read-only personal grades, feedback, rubrics, and submitted files via `pull --kind grades`).
 The caller supplies authentication and interprets the acquired content.
-Coursework submission, grades, and independent bibliographic acquisition stay outside this contract.
+Submitting coursework, modifying grades, and independent bibliographic acquisition stay outside this contract.
 
 - For domain terms and vocabulary rules, read [GLOSSARY.md](GLOSSARY.md).
 - For agent runtime rules and verb routing, read [SKILL.md](SKILL.md).

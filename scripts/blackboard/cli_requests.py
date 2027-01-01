@@ -14,7 +14,7 @@ from typing import Any
 CLI_PATH = Path(__file__).resolve().parents[1] / 'blackboard_cli.py'
 
 #: Resource kinds accepted by ``--kind``; the service's provider registry covers exactly these.
-KINDS: tuple[str, ...] = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs')
+KINDS: tuple[str, ...] = ('attachments', 'reading-list', 'panopto', 'youtube', 'external-docs', 'grades')
 
 #: Exit code for a writer lock held by another process (distinct from failure).
 LOCK_CONFLICT_EXIT_CODE = 75

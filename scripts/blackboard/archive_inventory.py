@@ -110,9 +110,9 @@ def compute_coverage(
 
     def _compute(store: Store) -> dict[str, Any]:
         catalog = resource_catalog(store, planned)
-        # Dynamic recordings/discovery are not enumerated by the static tree.
+        # Dynamic recordings/discovery and opt-in kinds are not enumerated by the static tree.
         expected = list(dict.fromkeys([item['resource_id'] for item in planned] +
-                    [key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery')]))
+                    [key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery', 'grades')]))
         verified_dirs: set[str] = set()
         available = {key for key in catalog if store.reusable(key, _verified_dirs=verified_dirs)}
         gaps, excluded = [], []

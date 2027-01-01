@@ -310,7 +310,8 @@ def _decided_only_result(snapshot: str, request: FetchRequest, results: list[dic
 
 def _offline_fetch_plan(root: Path, state: ArchiveState, tree: dict[str, Any], site: SiteConfig,
                         expected_identity: dict[str, str], *, db: Store | None = None,
-                        pages: list[Page] | None = None) -> tuple[
+                        pages: list[Page] | None = None,
+                        request: FetchRequest | None = None) -> tuple[
     list[Page], str, list[providers.StaticResource], list[dict[str, Any]],
     dict[str, dict[str, Any]], dict[str, DecisionInfo], list[str]]:
     """Verified pages plus the pre-recovery offline inventory, read before any recovery, discovery or
@@ -320,9 +321,21 @@ def _offline_fetch_plan(root: Path, state: ArchiveState, tree: dict[str, Any], s
     snapshot = snapshot_id(tree)
     with (contextlib.nullcontext(db) if db is not None else Store(root)) as planning_db:
         verify_state_identity(planning_db, expected_identity)
-        resources = providers.plan_resources(root, state, tree, pages, site)
-        planned = providers.plan_catalog(root, state, tree, pages, site, resources=resources)
-        catalog = resource_catalog(planning_db, planned)
+        default_resources = providers.plan_resources(root, state, tree, pages, site)
+        planned = providers.plan_catalog(root, state, tree, pages, site, resources=default_resources)
+        req_kinds = providers.requested_kinds(request) if request is not None else None
+        extra_kinds = [kind for kind in (req_kinds or ()) if kind in providers.OPT_IN_KINDS]
+        if extra_kinds:
+            opt_in_resources = providers.plan_resources(root, state, tree, pages, site, kinds=extra_kinds)
+            resources = default_resources + opt_in_resources
+            opt_in_catalog = [
+                {k: v for k, v in item.items() if k != 'source'}
+                for item in opt_in_resources
+            ]
+        else:
+            resources = default_resources
+            opt_in_catalog = []
+        catalog = resource_catalog(planning_db, planned + opt_in_catalog)
         decided = {key: info for key in catalog
                    if (info := planning_db.decision_info(key)) and info['decision'] != 'fetch'}
         pending_ids = planning_db.pending_ids()
@@ -545,7 +558,7 @@ def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_co
         # Check the mutable state identity before recovery or any provider/session work:
         # a mismatched archive must never settle pending files.
         pages, snapshot, resources, planned, catalog, decided, pending_ids = _offline_fetch_plan(
-            root, state, tree, site, expected_identity, db=store, pages=pages)
+            root, state, tree, site, expected_identity, db=store, pages=pages, request=request)
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             inventory = compute_coverage(root, tree, pages, planned, db=store)
             if request.dry_run and inventory['pending_file_cleanup']:

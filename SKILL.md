@@ -12,7 +12,7 @@ When a command returns `errors[].solution`, run that command to recover.
 
 | Goal | Verb |
 |---|---|
-| Acquire pages and files | `pull` (`--pages-only`, `--files-only`) |
+| Acquire pages and files | `pull` (`--pages-only`, `--files-only`, `--kind grades` for personal grades/feedback) |
 | Inspect snapshot, diff, files, or integrity | `status`, `status --diff`, `files`, `validate` |
 | Read a site-relative JSON API path | `get` |
 | Record a resource decision or remove files | `decide`, `rm` |

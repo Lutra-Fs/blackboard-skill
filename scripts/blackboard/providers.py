@@ -26,6 +26,7 @@ from .content_rules import (
     safe_filename,
 )
 from . import external_documents as ext
+from . import grades as gb
 from . import panopto_transcripts as pan
 from . import reading_lists as rl
 from .redaction import redact_urls_for_error
@@ -141,6 +142,8 @@ class Provider:
     supports_concurrent_download: bool = False
     #: The kind's item list is completed live (``expand``) before anything is built.
     has_dynamic_discovery: bool = False
+    #: Opt-in kinds run only when explicitly selected via ``--kind`` or ``--resource``.
+    opt_in: bool = False
 
     def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any],
              pages: list[Page], site: SiteConfig) -> list[StaticResource]:
@@ -776,6 +779,50 @@ class _PanoptoRecordingFetcher:
         )
 
 
+class GradesProvider(Provider):
+    """Opt-in read-only archival of student grades, feedback, rubrics, and submissions."""
+
+    kind = 'grades'
+    opt_in = True
+
+    def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any],
+             pages: list[Page], site: SiteConfig) -> list[StaticResource]:
+        course_id = str(tree.get('course_id') or '').strip()
+        if not course_id:
+            return []
+        url = gb.gradebook_url(course_id, site_config=site)
+        return [_record('grades', url, course_id, {'course_id': course_id})]
+
+    def build(self, ctx: FetchContext, resource: StaticResource) -> Callable[[Path], dict[str, Any]]:
+        course_id = str(resource['source'])
+
+        def run(stage: Path) -> dict[str, Any]:
+            _, fetcher = ctx.session_factory().transport()
+            payload = gb.fetch_gradebook(fetcher, course_id, site_config=ctx.site, pages=ctx.pages)
+            return gb.save_gradebook(stage, payload, fetcher, site_config=ctx.site)
+
+        return run
+
+    def check_revision(self, db: Store, ctx: FetchContext, item: WorkItem, reusable: dict[str, Any], *,
+                       batch_save: bool = False) -> dict[str, Any] | None:
+        """Re-fetch whenever the remote gradebook fingerprint changes."""
+        key = item.key
+        prior = db.revision(key)
+        course_id = str(item.source or ctx.tree.get('course_id') or '')
+        try:
+            _, fetcher = ctx.session_factory().transport()
+            remote_fp = gb.fetch_gradebook_fingerprint(fetcher, course_id, site_config=ctx.site)
+        except SessionRequired as exc:
+            db.finish(db.start(key, ctx.snapshot), 'failed', {'error': str(exc)})
+            return {**reusable, 'status': 'failed', 'error': redact_urls_for_error(str(exc)),
+                    'needs_action': needs_action(exc)}
+        except ACQUISITION_ERRORS as exc:
+            return {**reusable, 'revision_check_skipped': True, 'reason': redact_urls_for_error(str(exc))}
+        if prior.get('fingerprint') != remote_fp:
+            return None
+        return reusable
+
+
 def explicit_attachment_work(request: FetchRequest, session_factory: Callable[[], Session], site: SiteConfig) -> list[WorkItem]:
     """The one-off ``--url``/``--out`` override; deliberately not a provider."""
     assert request.url is not None and request.out is not None  # enforced by the CLI boundary
@@ -791,8 +838,10 @@ PANOPTO = PanoptoProvider()
 REGISTRY: dict[str, Provider] = {
     provider.kind: provider
     for provider in (AttachmentsProvider(), ReadingListProvider(), ExternalDocsProvider(),
-                     YouTubeProvider(), PANOPTO)
+                     YouTubeProvider(), PANOPTO, GradesProvider())
 }
+DEFAULT_KINDS: tuple[str, ...] = tuple(kind for kind, provider in REGISTRY.items() if not provider.opt_in)
+OPT_IN_KINDS: frozenset[str] = frozenset(kind for kind, provider in REGISTRY.items() if provider.opt_in)
 
 
 def resource_kind(key: str) -> str:
@@ -801,7 +850,12 @@ def resource_kind(key: str) -> str:
 
 
 def requested_kinds(request: FetchRequest) -> list[str]:
-    kinds = list(request.kinds or REGISTRY)
+    if request.kinds:
+        kinds = list(request.kinds)
+    elif request.resources:
+        kinds = list(REGISTRY)
+    else:
+        kinds = list(DEFAULT_KINDS)
     if request.resources:
         selected = {resource_kind(key) for key in request.resources}
         kinds = [kind for kind in kinds if kind in selected]
@@ -811,10 +865,10 @@ def requested_kinds(request: FetchRequest) -> list[str]:
 def plan_resources(root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig,
                   kinds: Iterable[str] | None = None) -> list[StaticResource]:
     """Deduplicated planned resources for *kinds*, in registry execution order."""
-    selected = set(kinds) if kinds is not None else None
+    selected = set(DEFAULT_KINDS) if kinds is None else set(kinds)
     records: list[StaticResource] = []
     for kind, provider in REGISTRY.items():
-        if selected is not None and kind not in selected:
+        if kind not in selected:
             continue
         records.extend(provider.plan(root, state, tree, pages, site))
     seen = set()
