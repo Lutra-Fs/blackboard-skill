@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urljoin
 from .archive_io import safe_archive_path
 from .bbml import parse_body
 from .browser_backend import SessionRequired
-from .content_rules import normalize_inline, safe_filename
+from .content_rules import assessment_number_for_title, normalize_inline, safe_filename
 from .redaction import redact_urls_for_error
 from .resource_store import file_evidence, file_stat_key, record_stage_evidence
 from .safe_fetch import FetchError, HttpFetcher, RateLimitedError
@@ -30,10 +30,12 @@ from .url_policy import (
     require_blackboard_id,
 )
 
-GRADES_DIRNAME = "90_Grades"
+ASSESSMENTS_DIRNAME = "assessments"
+FEEDBACK_DIRNAME = "feedback"
+BLACKBOARD_DIRNAME = "_blackboard"
 SCHEMA_VERSION = "blackboard.grades.v1"
 _MAX_PAGES = 50
-_SLUG_RE = re.compile(r"[^A-Za-z0-9]+")
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
 def gradebook_url(course_id: str, *, site_config: SiteConfig) -> str:
@@ -457,8 +459,8 @@ def fetch_gradebook(
 
 
 def _slug(name: str, fallback: str) -> str:
-    cleaned = _SLUG_RE.sub("_", name or "").strip("_")
-    return (cleaned[:60].rstrip("_") or fallback)
+    cleaned = _SLUG_RE.sub("-", (name or "").lower()).strip("-")
+    return cleaned[:60].rstrip("-") or _SLUG_RE.sub("-", fallback.lower()).strip("-") or "item"
 
 
 def _format_score(display: dict[str, Any], possible: Any) -> str:
@@ -577,10 +579,21 @@ def _render_summary_markdown(payload: dict[str, Any], item_links: dict[str, str]
 
 
 def _has_detail(item: dict[str, Any]) -> bool:
-    if item.get("attempts"):
-        return True
-    display = item.get("display_grade") or {}
-    return bool(item.get("status") or display.get("score") is not None or display.get("grade"))
+    """Only items with student attempts (or rubric/feedback) need a dedicated feedback folder."""
+    return bool(item.get("attempts"))
+
+
+def _assessment_bucket_for_item(item: dict[str, Any], page_buckets: dict[str, str]) -> str | None:
+    """Map a gradebook column to ``assessments/assessment-<N>`` when identifiable, else None."""
+    content_id = str(item.get("content_id") or "")
+    if content_id:
+        bucket = page_buckets.get(content_id, "")
+        if bucket.startswith(f"{ASSESSMENTS_DIRNAME}/assessment-"):
+            return bucket
+    num = assessment_number_for_title(str(item.get("name") or ""))
+    if num is not None:
+        return f"{ASSESSMENTS_DIRNAME}/assessment-{num}"
+    return None
 
 
 def save_gradebook(
@@ -589,28 +602,47 @@ def save_gradebook(
     fetcher: HttpFetcher,
     *,
     site_config: SiteConfig,
+    pages: list[Page] | None = None,
 ) -> dict[str, Any]:
-    """Write ``90_Grades/`` JSON, Markdown feedback docs, and downloaded submission files into *stage*."""
-    grades_dir = safe_archive_path(stage, GRADES_DIRNAME, label="grades directory")
-    grades_dir.mkdir(parents=True, exist_ok=True)
+    """Write ``_blackboard/grades.json``, ``assessments/grades.md``, and per-assessment ``feedback/`` artifacts."""
+    assessments_dir = safe_archive_path(stage, ASSESSMENTS_DIRNAME, label="assessments directory")
+    assessments_dir.mkdir(parents=True, exist_ok=True)
+    bb_dir = safe_archive_path(stage, BLACKBOARD_DIRNAME, label="blackboard metadata directory")
+    bb_dir.mkdir(parents=True, exist_ok=True)
+
+    page_buckets = {page.content_id: page.bucket for page in (pages or ())}
+    detailed_items = [item for item in (payload.get("items") or []) if _has_detail(item)]
+    bucket_counts: dict[str, int] = {}
+    item_buckets: dict[str, str | None] = {}
+    for item in detailed_items:
+        bucket = _assessment_bucket_for_item(item, page_buckets)
+        item_buckets[item["column_id"]] = bucket
+        if bucket is not None:
+            bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
 
     item_links: dict[str, str] = {}
     submission_files_downloaded = 0
-    detail_index = 0
-    used_folders: set[str] = set()
+    used_rel_dirs: set[str] = set()
 
-    for item in payload.get("items") or []:
-        if not _has_detail(item):
-            continue
-        detail_index += 1
-        base_folder = f"{detail_index:02d}_{_slug(item['name'], item['column_id'])}"
-        folder_name = base_folder
+    for item in detailed_items:
+        bucket = item_buckets[item["column_id"]]
+        slug = _slug(item["name"], item["column_id"])
+        if bucket is not None:
+            if bucket_counts[bucket] == 1:
+                base_rel = f"{bucket}/{FEEDBACK_DIRNAME}"
+            else:
+                base_rel = f"{bucket}/{FEEDBACK_DIRNAME}/{slug}"
+        else:
+            base_rel = f"{ASSESSMENTS_DIRNAME}/{FEEDBACK_DIRNAME}/{slug}"
+
+        rel_dir = base_rel
         suffix = 2
-        while folder_name in used_folders:
-            folder_name = f"{base_folder}_{suffix}"
+        while rel_dir in used_rel_dirs:
+            rel_dir = f"{base_rel}-{suffix}"
             suffix += 1
-        used_folders.add(folder_name)
-        item_dir = safe_archive_path(grades_dir, folder_name, label="grade item directory")
+        used_rel_dirs.add(rel_dir)
+
+        item_dir = safe_archive_path(stage, rel_dir, label="grade item directory")
         item_dir.mkdir(parents=True, exist_ok=True)
 
         used_names: set[str] = {"feedback.md"}
@@ -639,20 +671,22 @@ def save_gradebook(
                 if stat_key is not None:
                     record_stage_evidence(dest, stat_key, evidence)
                 f_entry["local_name"] = fname
-                f_entry["local_path"] = f"{GRADES_DIRNAME}/{folder_name}/{fname}"
+                f_entry["local_path"] = f"{rel_dir}/{fname}"
                 f_entry["sha256"] = evidence["sha256"]
                 f_entry["size"] = evidence["size"]
                 submission_files_downloaded += 1
 
         fb_path = safe_archive_path(item_dir, "feedback.md", label="feedback markdown")
         fb_path.write_text(_render_item_markdown(item), encoding="utf-8")
-        item["feedback_path"] = f"{GRADES_DIRNAME}/{folder_name}/feedback.md"
-        item_links[item["column_id"]] = f"{folder_name}/feedback.md"
+        item["feedback_path"] = f"{rel_dir}/feedback.md"
+        # Relative link from ``assessments/grades.md`` to this item's feedback.md.
+        rel_from_assessments = Path(item["feedback_path"]).relative_to(ASSESSMENTS_DIRNAME).as_posix()
+        item_links[item["column_id"]] = rel_from_assessments
 
-    readme_path = safe_archive_path(grades_dir, "README.md", label="grades readme")
-    readme_path.write_text(_render_summary_markdown(payload, item_links), encoding="utf-8")
+    summary_path = safe_archive_path(assessments_dir, "grades.md", label="grades summary markdown")
+    summary_path.write_text(_render_summary_markdown(payload, item_links), encoding="utf-8")
 
-    json_path = safe_archive_path(grades_dir, "grades.json", label="grades json")
+    json_path = safe_archive_path(bb_dir, "grades.json", label="grades json")
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     items = payload.get("items") or []

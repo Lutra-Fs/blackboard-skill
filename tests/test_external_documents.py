@@ -93,6 +93,18 @@ class LinkDiscoveryTests(unittest.TestCase):
             self.assertNotIn("https://www.youtube.com/watch?v=O1VOZhwRvWo", urls)
 
 
+class BucketPriorityTests(unittest.TestCase):
+    def test_unified_layout_assessment_beats_weeks_and_earlier_week_beats_later(self) -> None:
+        assessment = ed._bucket_priority("assessments/assessment-1")
+        week_02 = ed._bucket_priority("weeks/week-02")
+        week_10 = ed._bucket_priority("weeks/week-10")
+        admin = ed._bucket_priority("admin")
+        self.assertGreater(assessment, week_02)
+        self.assertGreater(assessment, week_10)
+        self.assertGreater(week_02, week_10)
+        self.assertGreater(week_10, admin)
+
+
 class DryRunTests(unittest.TestCase):
     def test_dry_run_emits_planned_without_downloading(self) -> None:
         doc = ed.ExternalDoc(

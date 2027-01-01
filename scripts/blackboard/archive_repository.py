@@ -20,7 +20,6 @@ from .archive_io import (
     utc_now_iso,
 )
 from .content_rules import (
-    assessment_number_for_title,
     normalize_block,
     sha256_text,
 )
@@ -72,20 +71,6 @@ class ArchiveState:
         self.old_hashes = {n["id"]: n.get("page_text_sha256") for n in self.existing_tree.get("nodes", [])}
 
     def bucket_for_page(self, page: Page) -> str:
-        hierarchy_text = " > ".join([*page.breadcrumbs, page.parent_title or "", page.title])
-        assessment_number = assessment_number_for_title(hierarchy_text)
-        if assessment_number is None:
-            return page.bucket
-
-        base = self.root / "20_Assessments"
-        if base.exists():
-            candidates = sorted(
-                path for path in base.iterdir()
-                if path.is_dir() and re.search(rf"\bAssessment\s*{assessment_number}(?:\b|[A-Za-z])", path.name, re.IGNORECASE)
-            )
-            if candidates:
-                return str(candidates[0].relative_to(self.root))
-
         return page.bucket
 
     def load_generation_tree(self, generation_id: str, *, expected_run_id: str | None = None) -> dict[str, Any]:

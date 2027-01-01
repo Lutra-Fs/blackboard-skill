@@ -3418,7 +3418,7 @@ class AttachmentPlanTests(unittest.TestCase):
         )
         plans = plan_unique_attachments([admin, week], lambda page: page.bucket)
         self.assertEqual(len(plans), 1)
-        self.assertEqual(plans[0].destination, Path("13_Week_03/file.pdf"))
+        self.assertEqual(plans[0].destination, Path("weeks/week-03/file.pdf"))
 
 
 class DeepDiscussionCaptureTests(unittest.TestCase):

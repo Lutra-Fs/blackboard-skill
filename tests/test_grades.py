@@ -288,7 +288,7 @@ class GradebookUnitTests(unittest.TestCase):
             self.assertEqual(outcome["graded_count"], 3)
             self.assertEqual(outcome["submission_file_count"], 1)
 
-            saved = json.loads((stage / "90_Grades" / "grades.json").read_text(encoding="utf-8"))
+            saved = json.loads((stage / "_blackboard" / "grades.json").read_text(encoding="utf-8"))
             by_col = {item["column_id"]: item for item in saved["items"]}
             self.assertEqual(by_col["_10_1"]["source"], "calculated")
             self.assertEqual(by_col["_11_1"]["source"], "blackboard")
@@ -316,15 +316,97 @@ class GradebookUnitTests(unittest.TestCase):
             self.assertIn("untrusted", untrusted["download_error"])
 
             # Markdown summaries exist and contain resolved content
-            readme = (stage / "90_Grades" / "README.md").read_text(encoding="utf-8")
+            readme = (stage / "assessments" / "grades.md").read_text(encoding="utf-8")
             self.assertIn("Assessment 1: Position Paper", readme)
             self.assertIn("24 / 30", readme)
+            # Unified layout: JSON metadata lives under _blackboard/, feedback beside its assessment.
+            self.assertEqual(by_col["_11_1"]["feedback_path"], "assessments/assessment-1/feedback/feedback.md")
+            self.assertEqual(by_col["_12_1"]["feedback_path"], "assessments/assessment-2/feedback/feedback.md")
+            self.assertEqual(by_col["_13_1"]["feedback_path"], "assessments/assessment-3/feedback/feedback.md")
+            self.assertIn("assessment-1/feedback/feedback.md", readme)
+            # Calculated summary column without attempts gets no folder.
+            self.assertNotIn("feedback_path", by_col["_10_1"])
+            self.assertFalse((stage / "assessments" / "feedback").exists())
             fb1 = (stage / by_col["_11_1"]["feedback_path"]).read_text(encoding="utf-8")
             self.assertIn("Strong analysis and well-structured argument.", fb1)
             self.assertIn("Argument quality", fb1)
             self.assertIn("Well supported.", fb1)
             fb3 = (stage / by_col["_13_1"]["feedback_path"]).read_text(encoding="utf-8")
             self.assertIn("not yet published", fb3)
+
+
+def _column(column_id: str, name: str, *, content_id: str | None = None, with_attempt: bool = True) -> dict:
+    return {
+        "column_id": column_id,
+        "content_id": content_id,
+        "name": name,
+        "source": "blackboard",
+        "status": "GRADED" if with_attempt else None,
+        "display_grade": {"score": 10.0} if with_attempt else {},
+        "points_possible": 20.0,
+        "due_at": "2026-08-15T13:59:00.000Z",
+        "attempts": [{"attempt_id": f"{column_id}_a1", "submission_files": []}] if with_attempt else [],
+    }
+
+
+def _save_payload(stage: Path, columns: list[dict], *, pages: list[Page] | None = None) -> dict:
+    payload = {"course_id": "_101_1", "revision_fingerprint": "fp-test", "items": columns}
+    fetcher = SimpleNamespace(download=lambda *a, **kw: None)
+    gb.save_gradebook(stage, payload, fetcher, site_config=SITE, pages=pages)
+    return payload
+
+
+class GradebookLayoutTests(unittest.TestCase):
+    def test_assignment_and_assessment_task_titles_map_to_numbered_assessment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            payload = _save_payload(stage, [
+                _column("_21_1", "Assignment 1: Workbook"),
+                _column("_22_1", "Assessment Task 2: Presentation"),
+            ])
+            paths = {item["column_id"]: item["feedback_path"] for item in payload["items"]}
+            self.assertEqual(paths["_21_1"], "assessments/assessment-1/feedback/feedback.md")
+            self.assertEqual(paths["_22_1"], "assessments/assessment-2/feedback/feedback.md")
+            for rel in paths.values():
+                self.assertTrue((stage / rel).is_file(), rel)
+
+    def test_columns_sharing_an_assessment_number_get_slug_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            payload = _save_payload(stage, [
+                _column("_31_1", "Assessment 1a: Proposal"),
+                _column("_32_1", "Assessment 1b: Report"),
+            ])
+            paths = {item["column_id"]: item["feedback_path"] for item in payload["items"]}
+            self.assertEqual(
+                paths["_31_1"],
+                "assessments/assessment-1/feedback/assessment-1a-proposal/feedback.md",
+            )
+            self.assertEqual(
+                paths["_32_1"],
+                "assessments/assessment-1/feedback/assessment-1b-report/feedback.md",
+            )
+            self.assertTrue((stage / "assessments/assessment-1/feedback/assessment-1a-proposal").is_dir())
+            self.assertTrue((stage / "assessments/assessment-1/feedback/assessment-1b-report").is_dir())
+            # No bare feedback.md collides at the shared assessment level.
+            self.assertFalse((stage / "assessments/assessment-1/feedback/feedback.md").exists())
+
+    def test_unnumbered_column_with_attempt_writes_under_assessments_feedback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            payload = _save_payload(stage, [
+                _column("_41_1", "Participation Log", with_attempt=True),
+                _column("_42_1", "Overall Grade", with_attempt=False),
+            ])
+            paths = {item["column_id"]: item.get("feedback_path") for item in payload["items"]}
+            self.assertEqual(paths["_41_1"], "assessments/feedback/participation-log/feedback.md")
+            self.assertIsNone(paths["_42_1"])
+            self.assertTrue((stage / "assessments/feedback/participation-log/feedback.md").is_file())
+            self.assertFalse((stage / "assessments/feedback/overall-grade").exists())
+            self.assertEqual(
+                sorted(p.name for p in (stage / "assessments/feedback").iterdir()),
+                ["participation-log"],
+            )
 
 
 class GradesProviderIntegrationTests(unittest.TestCase):
@@ -358,8 +440,8 @@ class GradesProviderIntegrationTests(unittest.TestCase):
             first, _ = _run_fetch(_sample_routes(score=24.0, version=2))
             self.assertEqual(first["outcome"], "complete")
             self.assertEqual(first["results"][0]["status"], "downloaded")
-            self.assertTrue((root / "90_Grades" / "grades.json").is_file())
-            self.assertTrue((root / "90_Grades" / "README.md").is_file())
+            self.assertTrue((root / "_blackboard" / "grades.json").is_file())
+            self.assertTrue((root / "assessments" / "grades.md").is_file())
             self.assertTrue(first["coverage"]["complete"])
             self.assertEqual(first["coverage"]["expected_resources"], 1)
 
@@ -379,9 +461,9 @@ class GradesProviderIntegrationTests(unittest.TestCase):
             self.assertEqual(third["outcome"], "complete")
             self.assertEqual(third["results"][0]["status"], "downloaded")
             # Unchanged submission PDF is deduplicated; updated grades.json preserves old copy
-            pdf_matches = list((root / "90_Grades").rglob("*position_paper*.pdf"))
+            pdf_matches = list((root / "assessments").rglob("*position_paper*.pdf"))
             self.assertEqual(len(pdf_matches), 1)
-            json_matches = list((root / "90_Grades").glob("grades*.json"))
+            json_matches = list((root / "_blackboard").glob("grades*.json"))
             self.assertEqual(len(json_matches), 2)
 
             # 4. Transient error during revision check preserves local archive

@@ -915,7 +915,7 @@ class RestCrawlerTests(unittest.TestCase):
         crawler, fetcher = _scripted_crawler(responses)
         pages = crawler.crawl()
         assessment = next(p for p in pages if p.content_id == "_2_1")
-        self.assertEqual(assessment.bucket, "50_Assessments/Assessment 1")
+        self.assertEqual(assessment.bucket, "assessments/assessment-1")
 
     def test_recursive_follows_pagination_nextPage(self) -> None:
         """The recursive contents endpoint paginates at 200 nodes; the crawler

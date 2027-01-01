@@ -267,11 +267,11 @@ class AttachmentPlan:
 
 def destination_priority(path: Path) -> int:
     text = str(path).casefold()
-    if "assessment" in text or text.startswith(("20_assessments/", "50_assessments/")):
+    if text.startswith(("assessments/", "20_assessments/", "50_assessments/")) or "assessment" in text:
         return 30
-    if re.search(r"(?:^|/)\d+_week_\d+", text):
+    if text.startswith("weeks/") or re.search(r"(?:^|/)(?:week-\d+|\d+_week_\d+)", text):
         return 20
-    if text.startswith("00_admin/"):
+    if text.startswith(("admin/", "00_admin/")):
         return 0
     return 10
 
@@ -799,7 +799,7 @@ class GradesProvider(Provider):
         def run(stage: Path) -> dict[str, Any]:
             _, fetcher = ctx.session_factory().transport()
             payload = gb.fetch_gradebook(fetcher, course_id, site_config=ctx.site, pages=ctx.pages)
-            return gb.save_gradebook(stage, payload, fetcher, site_config=ctx.site)
+            return gb.save_gradebook(stage, payload, fetcher, site_config=ctx.site, pages=ctx.pages)
 
         return run
 

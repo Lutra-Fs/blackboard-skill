@@ -106,25 +106,28 @@ def embedded_html_linked_download(path: Path, *, site_config: SiteConfig) -> tup
         return href, filename
     return None
 
+_ASSESSMENT_NUMBER_RE = re.compile(r"\b(?:assessment(?:\s+task)?|assignment)\s*(\d+)", re.IGNORECASE)
+
+
 def bucket_for_title(title: str) -> str:
     compact = normalize_inline(title)
     lower = compact.lower()
 
-    assessment = re.search(r"assessment\s*(\d+)", lower)
-    if assessment:
-        return f"50_Assessments/Assessment {int(assessment.group(1))}"
+    assessment_num = assessment_number_for_title(compact)
+    if assessment_num is not None:
+        return f"assessments/assessment-{assessment_num}"
 
     if lower in {"home", "student services"} or "subject outline" in lower or "learning guide" in lower:
-        return "00_Admin"
+        return "admin"
 
     week = re.search(r"\bweek\s*(\d+)\b", lower)
     tutorial = re.search(r"\btutoria?l\s*(\d+)\b", lower)
     number_match = tutorial or week
     if number_match:
         number = int(number_match.group(1))
-        return f"{10 + number:02d}_Week_{number:02d}"
+        return f"weeks/week-{number:02d}"
 
-    return "00_Admin"
+    return "admin"
 
 
 def bucket_for_hierarchy(title: str, parent_title: str | None, breadcrumbs: list[str]) -> str:
@@ -135,18 +138,18 @@ def bucket_for_hierarchy(title: str, parent_title: str | None, breadcrumbs: list
     # Subject-level guidance stays administrative even when its page title has
     # incidental numbers or words such as resources.
     if any(value in {"subject information", "subject info"} for value in lower_labels):
-        return "00_Admin"
+        return "admin"
 
     for value in reversed(labels):
-        assessment = re.search(r"assessment\s*(\d+)", value, re.IGNORECASE)
-        if assessment:
-            return f"50_Assessments/Assessment {int(assessment.group(1))}"
+        assessment_num = assessment_number_for_title(value)
+        if assessment_num is not None:
+            return f"assessments/assessment-{assessment_num}"
 
     for value in reversed(labels):
         week = re.search(r"\bweek\s*(\d+)\b", value, re.IGNORECASE)
         if week:
             number = int(week.group(1))
-            return f"{10 + number:02d}_Week_{number:02d}"
+            return f"weeks/week-{number:02d}"
 
     # Some courses label weekly units as Module 01, Module 02, etc.
     # Use a numerical module only when no explicit Week/Assessment ancestor was
@@ -155,13 +158,13 @@ def bucket_for_hierarchy(title: str, parent_title: str | None, breadcrumbs: list
         module = re.search(r"\bmodule\s*0*(\d+)\b", value, re.IGNORECASE)
         if module:
             number = int(module.group(1))
-            return f"{10 + number:02d}_Week_{number:02d}"
+            return f"weeks/week-{number:02d}"
 
     return bucket_for_title(title)
 
 
 def assessment_number_for_title(title: str) -> int | None:
-    match = re.search(r"assessment\s*(\d+)", normalize_inline(title).lower())
+    match = _ASSESSMENT_NUMBER_RE.search(normalize_inline(title))
     return int(match.group(1)) if match else None
 
 
