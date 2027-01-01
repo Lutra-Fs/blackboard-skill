@@ -21,7 +21,7 @@ from .resource_store import is_private_stage, write_stage_json
 from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
-from .url_policy import canonical_ultra_course_url, is_blackboard_url, is_panopto_url
+from .url_policy import is_blackboard_url, is_panopto_url
 
 if TYPE_CHECKING:
     from .browser_backend import BrowserSession
@@ -215,81 +215,6 @@ def archived_panopto_tools(
     return list(tools.values())
 
 
-def blackboard_course_menu_script(course_id: str) -> str:
-    return f"""
-(async () => {{
-  const courseId = {json.dumps(course_id)};
-  const [classicResult, ultraResult] = await Promise.all([
-    (async () => {{
-      try {{
-        const url = `/webapps/blackboard/content/courseMenu.jsp?course_id=${{encodeURIComponent(courseId)}}`;
-        const resp = await fetch(url, {{ credentials: 'same-origin' }});
-        const status = resp.status;
-        if (!resp.ok) return {{ status, tools: [] }};
-        const html = await resp.text();
-        const doc = new DOMParser().parseFromString(html || '', 'text/html');
-        const rows = [...doc.querySelectorAll('a')].map(a => {{
-          const text = (a.textContent || '').replace(/\\s+/g, ' ').trim();
-          const href = a.getAttribute('href') ? new URL(a.getAttribute('href'), location.origin).href : '';
-          return {{ text, href, source: 'classic-course-menu' }};
-        }});
-        const tools = rows.filter(item => {{
-          const haystack = `${{item.text}} ${{item.href}}`.toLowerCase();
-          return haystack.includes('panopto') ||
-            haystack.includes('tool_id=_8082_1') ||
-            (haystack.includes('launchplacement') && haystack.includes('panopto'));
-        }});
-        return {{ status, tools }};
-      }} catch (_) {{
-        return {{ status: 0, tools: [] }};
-      }}
-    }})(),
-    (async () => {{
-      try {{
-        const url = `/learn/api/public/v1/lti/placements?courseId=${{encodeURIComponent(courseId)}}&type=Application`;
-        const resp = await fetch(url, {{ credentials: 'same-origin' }});
-        const status = resp.status;
-        if (!resp.ok) return {{ status, tools: [] }};
-        const payload = JSON.parse((await resp.text()) || '{{}}');
-        const placements = payload.results || [];
-        const tools = placements.filter(item => {{
-          const haystack = `${{item.name || ''}} ${{item.handle || ''}} ${{item.url || ''}}`.toLowerCase();
-          return item.allowStudents !== false && haystack.includes('panopto');
-        }}).map(item => {{
-          const launch = new URL(item.launchLink || '', location.origin);
-          launch.searchParams.set('course_id', courseId);
-          launch.searchParams.set('from_ultra', 'true');
-          return {{
-            text: item.name || 'Panopto',
-            href: launch.href,
-            placementId: item.id || '',
-            handle: item.handle || '',
-            source: 'ultra-books-and-tools'
-          }};
-        }});
-        return {{ status, tools }};
-      }} catch (_) {{
-        return {{ status: 0, tools: [] }};
-      }}
-    }})()
-  ]);
-  const seen = new Set();
-  const panoptoTools = [...classicResult.tools, ...ultraResult.tools].filter(item => {{
-    if (!item.href || seen.has(item.href)) return false;
-    seen.add(item.href);
-    return true;
-  }});
-  return JSON.stringify({{
-    courseId,
-    panoptoTools,
-    classicStatus: classicResult.status,
-    ultraStatus: ultraResult.status,
-    settled: classicResult.status === 200 && ultraResult.status === 200
-  }});
-}})()
-"""
-
-
 def panopto_page_info_script() -> str:
     return """
 (() => {
@@ -405,7 +330,7 @@ def _resolve_origin_href(raw_href: str, origin: str) -> str:
 
 
 def parse_classic_course_menu_panopto_tools(html: str, *, site_config: SiteConfig) -> list[dict[str, Any]]:
-    """Parse classic ``courseMenu.jsp`` HTML for Panopto tool links (parity with ``blackboard_course_menu_script``)."""
+    """Parse classic ``courseMenu.jsp`` HTML for Panopto tool links."""
     parser = _CourseMenuAnchorParser()
     parser.feed(html or "")
     parser.close()
@@ -649,31 +574,13 @@ def discover_course_menu_panopto_links(
     links: dict[str, PanoptoLink] = {}
     effective_cookie_store = cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
     tools = archived_panopto_tools(pages, site_config=site)
-    if not tools:
-        if (
-            fetcher is not None
-            and callable(getattr(fetcher, "fetch_text", None))
-            and callable(getattr(fetcher, "fetch_json", None))
-        ):
-            tools = _discover_course_menu_panopto_tools_http(fetcher, course_id=course_id, site_config=site)
-        else:
-            # Fallback for callers without HttpFetcher: run the menu fetch script in the browser.
-            outline_url = canonical_ultra_course_url(course_id, site_config=site)
-            menu_script = blackboard_course_menu_script(course_id)
-            menu_info, _ = browser.open_and_poll_json(
-                outline_url,
-                menu_script,
-                ready_js=(
-                    "(data) => Boolean("
-                    "data && ((Array.isArray(data.panoptoTools) && data.panoptoTools.length > 0)"
-                    " || data.settled === true"
-                    " || (data.classicStatus === 200 && data.ultraStatus === 200))"
-                    ")"
-                ),
-                timeout_seconds=wait_seconds,
-                poll_interval_seconds=POLL_INTERVAL_SECONDS,
-            )
-            tools = list(menu_info.get("panoptoTools") or []) if isinstance(menu_info, dict) else []
+    if (
+        not tools
+        and fetcher is not None
+        and callable(getattr(fetcher, "fetch_text", None))
+        and callable(getattr(fetcher, "fetch_json", None))
+    ):
+        tools = _discover_course_menu_panopto_tools_http(fetcher, course_id=course_id, site_config=site)
     for tool in tools:
         href = tool.get("href") or ""
         if not href:

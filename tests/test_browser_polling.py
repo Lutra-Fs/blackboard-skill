@@ -194,41 +194,6 @@ class SubprocessRegressionBenchmarkTests(unittest.TestCase):
                 self.assertEqual(calls, 1)
                 self.assertEqual(len(links), 0 if scenario == "timeout" else 1)
 
-            with self.subTest(workflow="discover_course_menu_panopto_links", scenario=scenario):
-                calls = 0
-
-                def fake_menu(cmd, *, timeout, input_text=None, scenario=scenario):
-                    nonlocal calls
-                    calls += 1
-                    if scenario == "timeout":
-                        return _marker({"ok": True, "settled": False, "value": None, "cookies": None})
-                    return _marker({
-                        "ok": True,
-                        "settled": True,
-                        "value": {
-                            "courseId": "_1_1",
-                            "panoptoTools": [],
-                            "classicStatus": 200,
-                            "ultraStatus": 200,
-                            "settled": True,
-                        },
-                        "cookies": None,
-                    })
-
-                with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
-                     patch.object(browser_backend, "_run_cli", side_effect=fake_menu):
-                    links = pan.discover_course_menu_panopto_links(
-                        self.root,
-                        BrowserSession(session="bench"),
-                        wait_seconds=2.0,
-                        retry_count=2,
-                        course_id="_1_1",
-                        pages=[],
-                        site_config=EXAMPLE_SITE,
-                    )
-                self.assertEqual(calls, 1)
-                self.assertEqual(links, [])
-
             with self.subTest(workflow="resolve_leganto_list", scenario=scenario):
                 calls = 0
 
@@ -358,52 +323,6 @@ class NodeJsScriptExecutionTests(unittest.TestCase):
         self.assertEqual(cli.traces[0]["evals"], 3)
         self.assertEqual(cli.traces[0]["sleeps"], [250])
         self.assertEqual([(l.url, l.link_title) for l in links], [(self.recording_url, "Lecture 1")])
-
-    def test_course_menu_script_runs_two_async_fetches_and_stops_on_empty_200(self) -> None:
-        harness = f"""
-        let virtualNow = 1000;
-        Date.now = () => virtualNow;
-        global.setTimeout = (fn, ms) => {{ __trace.sleeps.push(ms); virtualNow += ms; fn(); }};
-        global.location = {{ origin: {json.dumps(EXAMPLE_SITE.origin)} }};
-        global.XMLHttpRequest = function() {{ __trace.xhrCalls += 1; throw new Error("XHR forbidden"); }};
-        global.DOMParser = class {{
-          parseFromString() {{ return {{ querySelectorAll: () => [] }}; }}
-        }};
-        global.fetch = async (url, opts) => {{
-          __trace.fetchCalls.push({{ url, credentials: opts && opts.credentials }});
-          if (url.includes('courseMenu.jsp')) {{
-            return {{ ok: true, status: 200, text: async () => '<html><body><a href="/home">Home</a></body></html>' }};
-          }}
-          return {{ ok: true, status: 200, text: async () => JSON.stringify({{ results: [] }}) }};
-        }};
-        global.taskSpace = async () => ({{
-          page: () => ({{
-            goto: async (u) => {{ __trace.gotos.push(u); }},
-            evaluate: async (script) => {{ __trace.evals += 1; return await eval(script); }},
-            cdp: async () => ({{ cookies: [] }}),
-          }}),
-        }});
-        """
-        cli = _NodeBackedEgoCli(harness)
-        with patch.object(browser_backend, "_resolve_tool", return_value=EGO_TOOL), \
-             patch.object(browser_backend, "_run_cli", side_effect=cli):
-            links = pan.discover_course_menu_panopto_links(
-                self.root,
-                BrowserSession(session="t"),
-                wait_seconds=2.0,
-                retry_count=2,
-                course_id="_9007_1",
-                pages=[],
-                site_config=EXAMPLE_SITE,
-            )
-        self.assertEqual(links, [])
-        self.assertEqual(len(cli.calls), 1)
-        trace = cli.traces[0]
-        self.assertEqual(trace["xhrCalls"], 0)
-        self.assertEqual(trace["evals"], 1)
-        self.assertEqual(trace["sleeps"], [])
-        self.assertEqual(len(trace["fetchCalls"]), 2)
-        self.assertTrue(all(call["credentials"] == "same-origin" for call in trace["fetchCalls"]))
 
     def test_leganto_poll_captures_cookies_in_same_script_and_timeout_has_no_trailing_sleep(self) -> None:
         harness_settle = f"""

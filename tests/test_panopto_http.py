@@ -667,25 +667,6 @@ class PanoptoPollingTests(unittest.TestCase):
         browser.open_and_poll_json.assert_called_once()
         self.assertEqual(browser.open_and_poll_json.call_args.kwargs["timeout_seconds"], 4.0)
 
-    def test_menu_tools_resolve_through_one_poll_within_the_single_wait(self) -> None:
-        menu = {"courseId": "_1_1", "panoptoTools": [{"text": "Panopto", "href": self.launch_url}]}
-        browser = self._browser(menu)
-        with patch.object(pan, "resolve_panopto_tool_links",
-                          return_value=[pan.PanoptoLink(self.recording_url, course_root=self.root)]) as resolve:
-            links = self._discover(browser)
-        browser.open_and_poll_json.assert_called_once()
-        call = browser.open_and_poll_json.call_args
-        self.assertEqual(call.args[0], f"{self.site.origin}/ultra/courses/_1_1/outline")
-        self.assertEqual(call.kwargs["timeout_seconds"], 2.0)
-        resolve.assert_called_once()
-        self.assertEqual([link.url for link in links], [self.recording_url])
-
-    def test_menu_without_panopto_tool_costs_only_the_single_wait(self) -> None:
-        browser = self._browser(None)
-        self.assertEqual(self._discover(browser), [])
-        browser.open_and_poll_json.assert_called_once()
-        self.assertEqual(browser.open_and_poll_json.call_args.kwargs["timeout_seconds"], 2.0)
-
     def test_archived_tools_skip_the_menu_poll(self) -> None:
         page = Page(
             "ultra-lti-_1173_1", "Panopto", None, None, 0, ["Panopto"], "", "",
