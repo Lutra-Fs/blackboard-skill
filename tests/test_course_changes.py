@@ -17,6 +17,7 @@ from blackboard.archive_io import ArchiveIntegrityError
 from blackboard.cli import main, build_parser
 from blackboard.cli_requests import FetchRequest, UsageError
 from blackboard.content_rules import sha256_file
+from blackboard import providers
 from blackboard.course_changes import ChangeStale, change_diff, decide_resources, remove_files
 from blackboard.resource_store import Store, resource_id
 from site_fixture import EXAMPLE_SITE
@@ -25,6 +26,26 @@ from blackboard.sync_models import Page, Attachment
 URL = EXAMPLE_SITE.origin + '/bbcswebdav/xid-123_1'
 PDF = b'%PDF-1.4\nexample\n%%EOF\n'
 REASON = 'New file includes all old material'
+
+
+class ExpectedResourceIdsTests(unittest.TestCase):
+    def test_planned_rows_plus_registered_dynamic_and_opt_in_kinds(self) -> None:
+        planned = [{'resource_id': 'attachments:' + URL, 'kind': 'attachments'}]
+        catalog = {row['resource_id']: row for row in planned}
+        catalog.update({
+            'panopto:https://example.com/Panopto/Pages/Viewer.aspx?id=1': {'kind': 'panopto'},
+            'panopto-discovery:' + EXAMPLE_SITE.origin + '/ultra/courses/_1_1/outline': {'kind': 'panopto-discovery'},
+            'grades:' + EXAMPLE_SITE.origin + '/webapps/gradebook': {'kind': 'grades'},
+            'attachments:https://example.com/other.pdf': {'kind': 'attachments'},
+        })
+        self.assertEqual(providers.expected_resource_ids(planned, catalog), [
+            'attachments:' + URL,
+            'panopto:https://example.com/Panopto/Pages/Viewer.aspx?id=1',
+            'panopto-discovery:' + EXAMPLE_SITE.origin + '/ultra/courses/_1_1/outline',
+            'grades:' + EXAMPLE_SITE.origin + '/webapps/gradebook',
+        ])
+        self.assertEqual(providers.expected_resource_ids(planned, {row['resource_id']: row for row in planned}),
+                         ['attachments:' + URL])
 
 
 class ChangeTests(unittest.TestCase):

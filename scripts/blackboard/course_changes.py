@@ -231,8 +231,7 @@ def remove_files(
         catalog = resource_catalog(db, planned)
         # Dynamic recordings/discovery and opt-in kinds are registered without a planned row; the
         # same active set ``compute_coverage`` expects is protected from removing its last file.
-        planned_ids = ({row['resource_id'] for row in planned} |
-                       {key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery', 'grades')})
+        planned_ids = set(providers.expected_resource_ids(planned, catalog))
         registered = _registered_files(db)
         verified_hashes: dict[Path, tuple[FileStatKey, str]] = {}
         old_refs: list[FileRef] = []

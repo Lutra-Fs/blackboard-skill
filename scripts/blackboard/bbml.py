@@ -156,7 +156,7 @@ def parse_body(body: str | None, *, site_config: SiteConfig) -> ParsedBody:
     try:
         parser.feed(body)
         parser.close()
-    except Exception:
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         pass
     return ParsedBody(parser.text, parser.attachments, parser.external_links)
 

@@ -14,11 +14,10 @@ from .archive_io import (
     safe_artifact_name,
     utc_now_iso,
 )
-from .browser_backend import SessionRequired
 from . import captions
 from . import lti_http
 from .resource_store import is_private_stage, write_stage_json
-from .safe_fetch import FetchError, RateLimitedError
+from .safe_fetch import FetchError
 from .sync_models import Page
 from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
@@ -342,16 +341,12 @@ def discover_course_menu_panopto_tools_http(
     try:
         classic_html = fetcher.fetch_text(classic_url, url_policy=site_config.matches_origin)
         classic_tools = parse_classic_course_menu_panopto_tools(classic_html, site_config=site_config)
-    except (SessionRequired, RateLimitedError):
-        raise
     except FetchError:
         classic_tools = []
 
     try:
         ultra_payload = fetcher.fetch_json(ultra_url, url_policy=site_config.matches_origin)
         ultra_tools = parse_ultra_lti_panopto_tools(ultra_payload, course_id=course_id, site_config=site_config)
-    except (SessionRequired, RateLimitedError):
-        raise
     except FetchError:
         ultra_tools = []
 
@@ -396,8 +391,6 @@ def _resolve_panopto_tool_links_http(
         if not folder_id:
             return []
         return fetch_folder_sessions(fetcher, folder_id, root=root, site_config=site_config)
-    except (SessionRequired, RateLimitedError):
-        raise
     except (lti_http.LtiHttpError, FetchError):
         return []
 
@@ -426,8 +419,6 @@ def bootstrap_cookies_http(
                 cookie_store=cookie_store,
                 transport=lti_http.transport_for(fetcher),
             )
-        except (SessionRequired, RateLimitedError):
-            raise
         except (lti_http.LtiHttpError, FetchError):
             continue
         if result.cookies:

@@ -17,11 +17,10 @@ from urllib.parse import urlencode, urljoin
 
 from .archive_io import safe_archive_path
 from .bbml import parse_body
-from .browser_backend import SessionRequired
 from .content_rules import assessment_number_for_title, normalize_inline, safe_filename
 from .redaction import redact_urls_for_error
 from .resource_store import file_evidence, file_stat_key, record_stage_evidence
-from .safe_fetch import FetchError, HttpFetcher, RateLimitedError
+from .safe_fetch import FetchError, HttpFetcher
 from .site_config import SiteConfig
 from .sync_models import Page
 from .url_policy import (
@@ -317,8 +316,6 @@ def _collect_attempt_ids(
                 aid = str(row.get("id") or "").strip()
                 if aid and aid not in ordered:
                     ordered.append(aid)
-        except (SessionRequired, RateLimitedError):
-            raise
         except FetchError:
             pass
     for candidate in (first_id, last_id):
@@ -391,8 +388,6 @@ def fetch_gradebook(
                     cat = detail.get("gradebookCategory")
                     if isinstance(cat, dict):
                         category_name = normalize_inline(str(cat.get("title") or ""))
-            except (SessionRequired, RateLimitedError):
-                raise
             except FetchError:
                 pass
 
@@ -403,8 +398,6 @@ def fetch_gradebook(
                     _bb_url(site_config, f"/learn/api/v1/courses/{cid}/gradebook/attempts/{aid}"),
                     url_policy=site_config.matches_origin,
                 )
-            except (SessionRequired, RateLimitedError):
-                raise
             except FetchError:
                 continue
             if not isinstance(raw_attempt, dict):
@@ -671,8 +664,6 @@ def save_gradebook(
                 dest = safe_archive_path(item_dir, fname, label="submission file")
                 try:
                     fetcher.download(url, dest, url_policy=is_safe_public_https_url)
-                except (SessionRequired, RateLimitedError):
-                    raise
                 except FetchError as exc:
                     f_entry["download_error"] = redact_urls_for_error(str(exc))
                     continue

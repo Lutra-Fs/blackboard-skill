@@ -16,3 +16,4 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created l
 
 - System scope and external invariants: [SPEC.md](SPEC.md).
 - Contribution, review, and document ownership rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Before committing, run the hooks in [.pre-commit-config.yaml](.pre-commit-config.yaml) (`prek run --all-files`) and `.venv/bin/pytest -q`.

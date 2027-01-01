@@ -1,5 +1,6 @@
 from __future__ import annotations
 from contextlib import nullcontext
+import hashlib
 import json
 import os
 import stat
@@ -26,7 +27,7 @@ from blackboard import panopto_transcripts as pan
 from blackboard import resource_store as store
 from blackboard import youtube_transcripts as yt
 from blackboard.cli import main
-from blackboard.redaction import clean, is_secret_key
+from blackboard.redaction import clean, is_secret_key, stable_url
 
 SCRIPTS = SCRIPT_DIR
 from blackboard.course_lock import CourseLock
@@ -1166,6 +1167,19 @@ def test_panopto_save_transcripts_uses_atomic_writes_outside_stage(tmp_path):
             assert direct_obj == staged_obj
         else:
             assert direct_bytes == staged_bytes
+
+
+def test_revision_keys_survive_clean():
+    """Store.prepare persists exactly these revision keys; redaction must never strip one."""
+    snapshot = "snap-20260101-0123456789abcdef"
+    cdn_path = stable_url("https://cdn.blackboardcdn.com/xid-123_1/guide.pdf")
+    fingerprint = hashlib.sha256(b"gradebook").hexdigest()
+    assert clean({"cdn_path": cdn_path, "checked_snapshot": snapshot}) == {
+        "cdn_path": cdn_path, "checked_snapshot": snapshot}
+    assert clean({"fingerprint": fingerprint, "checked_snapshot": snapshot}) == {
+        "fingerprint": fingerprint, "checked_snapshot": snapshot}
+    for key in ("cdn_path", "revision_fingerprint", "checked_snapshot", "fingerprint"):
+        assert not is_secret_key(key)
 
 
 def test_secret_key_cache_preserves_non_string_dict_keys():

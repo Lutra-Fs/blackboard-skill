@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from .archive_io import ArchiveIntegrityError, is_dataless
 from .archive_repository import ArchiveState
+from . import providers
 from .cli_requests import UsageError
 from .redaction import stable_url
 from .resource_store import Store
@@ -111,8 +112,7 @@ def compute_coverage(
     def _compute(store: Store) -> dict[str, Any]:
         catalog = resource_catalog(store, planned)
         # Dynamic recordings/discovery and opt-in kinds are not enumerated by the static tree.
-        expected = list(dict.fromkeys([item['resource_id'] for item in planned] +
-                    [key for key, row in catalog.items() if row['kind'] in ('panopto', 'panopto-discovery', 'grades')]))
+        expected = providers.expected_resource_ids(planned, catalog)
         verified_dirs: set[str] = set()
         available = {key for key in catalog if store.reusable(key, _verified_dirs=verified_dirs)}
         gaps, excluded = [], []

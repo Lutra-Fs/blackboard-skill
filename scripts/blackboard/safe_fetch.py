@@ -58,8 +58,12 @@ class FetchError(AcquisitionError):
         self.code: FetchErrorCode | None = code
 
 
-class RateLimitedError(FetchError):
-    """Raised when the remote server rate-limits requests (HTTP 429) past retry bounds."""
+class RateLimitedError(AcquisitionError):
+    """Raised when the remote server rate-limits requests (HTTP 429) past retry bounds.
+
+    A sibling of ``FetchError`` (not a subclass) so ``except FetchError`` handlers cannot
+    swallow it: a rate limit ends the run so the shared backoff can do its job.
+    """
 
     def __init__(
         self,
@@ -69,8 +73,11 @@ class RateLimitedError(FetchError):
         retry_after: float | None = None,
         origin: str | None = None,
     ) -> None:
-        super().__init__(message, http_status=http_status, retry_after=retry_after)
+        super().__init__(message)
+        self.http_status: int | None = http_status
+        self.retry_after: float | None = retry_after
         self.origin: str | None = origin
+        self.code: FetchErrorCode | None = None
 
 
 OriginKey = tuple[str, str, int]
@@ -724,7 +731,7 @@ class HttpFetcher:
                 headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
             )
             response, effective_url = self._open(url, request, timeout=timeout, url_policy=url_policy, validated=True)
-        except (FetchError, httpx.HTTPError, OSError):
+        except (FetchError, RateLimitedError, httpx.HTTPError, OSError):
             return None
         try:
             content_length: int | None = None

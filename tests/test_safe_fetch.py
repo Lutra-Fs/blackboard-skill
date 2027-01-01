@@ -466,6 +466,11 @@ class FetchJsonTests(unittest.TestCase):
         self.assertIsNone(FetchError("HTTP 404", http_status=404).code)
         self.assertIsNone(RateLimitedError().code)
 
+    def test_rate_limit_is_not_a_fetch_error_so_fetch_handlers_cannot_swallow_it(self) -> None:
+        from blackboard.archive_io import AcquisitionError
+        self.assertTrue(issubclass(RateLimitedError, AcquisitionError))
+        self.assertFalse(issubclass(RateLimitedError, FetchError))
+
     def test_json_raises_fetch_error_on_deeply_nested_json(self) -> None:
         from blackboard.panopto_transcripts import _is_auth_fetch_error
 

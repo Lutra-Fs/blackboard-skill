@@ -673,7 +673,7 @@ class RestCrawler:
             self.rest_status["api_calls"] = int(self.rest_status.get("api_calls", 0)) + 1
             try:
                 return self.fetcher.fetch_json(url, url_policy=self.site.matches_origin)
-            except FetchError as exc:
+            except (FetchError, RateLimitedError) as exc:
                 status = exc.http_status
                 # HttpFetcher already retried HTTP 429 with shared Retry-After backoff.
                 if (

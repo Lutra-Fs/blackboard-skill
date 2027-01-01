@@ -40,7 +40,7 @@ from .resource_store import (
     record_stage_evidence,
     stable_url,
 )
-from .safe_fetch import FetchError, RateLimitedError, cdn_path_key, filename_from_content_disposition
+from .safe_fetch import FetchError, cdn_path_key, filename_from_content_disposition
 from .site_config import SiteConfig
 from .sync_models import Attachment, Page
 from .url_policy import (
@@ -669,8 +669,6 @@ class PanoptoProvider(Provider):
         try:
             minted = pan.bootstrap_cookies_http(
                 tool_urls, fetcher=fetcher, site_config=ctx.site, cookie_store=cookie_store)
-        except (SessionRequired, RateLimitedError):
-            raise
         except lti_http.LtiHttpError as exc:
             # A refused hop or transfer failure is reported (redacted), not masked as an expired session.
             minted = []
@@ -844,6 +842,19 @@ OPT_IN_KINDS: frozenset[str] = frozenset(kind for kind, provider in REGISTRY.ite
 def resource_kind(key: str) -> str:
     kind = key.split(':', 1)[0]
     return 'panopto' if kind == 'panopto-discovery' else kind
+
+
+def expected_resource_ids(planned: Iterable[dict[str, Any]], catalog: dict[str, dict[str, Any]]) -> list[str]:
+    """Planned ids plus the registered dynamic/opt-in catalog rows, deduplicated in order.
+
+    Kinds with dynamic discovery or opt-in registration appear in the store's
+    catalog without a static planned row; they are still expected resources.
+    """
+    dynamic_kinds = {provider.kind for provider in REGISTRY.values()
+                     if provider.has_dynamic_discovery or provider.opt_in}
+    return list(dict.fromkeys(
+        [item['resource_id'] for item in planned]
+        + [key for key in catalog if resource_kind(key) in dynamic_kinds]))
 
 
 def requested_kinds(request: FetchRequest) -> list[str]:

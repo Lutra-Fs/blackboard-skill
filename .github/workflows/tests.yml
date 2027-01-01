@@ -38,7 +38,7 @@ jobs:
       - name: Run repository guard tests
         run: python .github/scripts/test_repo_checks.py
       - name: Lint with ruff
-        run: ruff check --isolated --select F,E9,B scripts tests .github/scripts
+        run: ruff check --isolated --select F,E9,B,S110,S112,TRY201,TRY203,TRY401 scripts tests .github/scripts
       - name: Detect dead code with vulture
         run: vulture scripts/ .github/scripts/vulture_whitelist.py --min-confidence 60
       - name: Check docs and CLI examples

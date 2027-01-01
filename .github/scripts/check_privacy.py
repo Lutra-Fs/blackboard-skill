@@ -71,8 +71,13 @@ def is_synthetic_domain(host: str) -> bool:
 
 
 def tracked_files(root: Path) -> list[Path]:
-    """Git-tracked files below the scanned directories plus the root ``*.md``, falling back to ``rglob``."""
-    proc = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=False)
+    """Git-tracked and untracked (non-ignored) files below the scanned directories plus the root ``*.md``,
+    so a pre-stage run sees newly created files; falls back to ``rglob``."""
+    proc = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        capture_output=True,
+        check=False,
+    )
     if proc.returncode == 0:
         candidates = (root / Path(part) for part in proc.stdout.decode().split("\0") if part)
     else:

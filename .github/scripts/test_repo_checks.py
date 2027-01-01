@@ -504,6 +504,17 @@ class CheckPrivacyTests(TempDirTestCase):
         )
         self.assertEqual(self.scan_text("tests/fixtures.py", clean + "\n"), [])
 
+    def test_untracked_files_are_scanned(self) -> None:
+        """A new, never-staged file with a violation is caught by a local pre-stage run."""
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.write(".gitignore", ".venv/\n")
+        leak = 'origin = "https://www.olduni.' + 'ac.uk/x.pdf"\n'
+        self.write("tests/leak.py", leak)
+        self.write(".venv/leak.py", leak)
+        errors, files_checked = check_privacy.scan(self.root)
+        self.assertEqual([error.split(": ", 1)[1].split(":")[0] for error in errors], ["academic-domain"])
+        self.assertEqual(files_checked, 1)
+
     def test_synthetic_list_ids(self) -> None:
         for list_id in (check_privacy.SYNTHETIC_LIST_ID, "99999999999999999", "0000123456789"):
             with self.subTest(list_id=list_id):
