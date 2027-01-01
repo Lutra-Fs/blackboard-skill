@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -28,7 +29,8 @@ from blackboard.cli_requests import BrowserOptions  # noqa: E402
 
 
 EXAMPLE_DOMAINS = EXAMPLE_SITE.cookie_origins()
-LEARN_API = "https://learn.example.edu/learn/api"
+ORIGIN = EXAMPLE_SITE.origin
+LEARN_API = f"{ORIGIN}/learn/api"
 LEGANTO_RIS = "https://example.leganto.exlibrisgroup.com/leganto/rl/files/ris/list/123"
 
 
@@ -191,7 +193,7 @@ class CookieStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.cookie_header("")
         with self.assertRaises(ValueError):
-            store.cached_cookie_header("")
+            store.cookie_header("")
         self.assertEqual(browser.fetched_urls, [])
 
     def test_cookie_header_fails_closed_on_hostless_urls(self) -> None:
@@ -359,7 +361,7 @@ class CookieStoreUpdateTests(unittest.TestCase):
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
 
         panopto_url = pan.delivery_info_url(EXAMPLE_SITE)
-        self.assertIsNone(store.cached_cookie_header(panopto_url))
+        self.assertIsNone(store._cached)  # cold: no read has happened yet
 
         self.assertIsNone(store.update([
             {"name": ".ASPXAUTH", "value": "fresh-panopto", "domain": "example.au.panopto.com", "path": "/", "secure": True},
@@ -369,9 +371,9 @@ class CookieStoreUpdateTests(unittest.TestCase):
         ]))
 
         # The snapshot is injected whole, yet each origin still reads only its own cookies.
-        self.assertEqual(store.cached_cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
-        self.assertEqual(store.cached_cookie_header(LEGANTO_RIS), "leganto_sid=fresh-leg")
-        self.assertEqual(store.cached_cookie_header(LEARN_API), "")
+        self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
+        self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=fresh-leg")
+        self.assertEqual(store.cookie_header(LEARN_API), "")
         self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=fresh-panopto")
         self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=fresh-leg")
         browser.cookies.assert_not_called()
@@ -390,7 +392,7 @@ class CookieStoreUpdateTests(unittest.TestCase):
         self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=bb")
         self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=leg")
         self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=pan")
-        self.assertEqual(store.cached_cookie_header(LEARN_API), "BbRouter=bb")
+        self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=bb")
         self.assertIsNone(store.refresh())
         self.assertEqual(store.cookie_header(LEGANTO_RIS), "leganto_sid=leg")
         self.assertEqual(store.cookie_header(panopto_url), ".ASPXAUTH=pan")
@@ -403,11 +405,10 @@ class CookieStoreWarmTests(unittest.TestCase):
         store = CookieStore(browser, domains=EXAMPLE_DOMAINS)
         clock = {"now": 1000.0}
         with patch("blackboard.cookie_store.time.time", side_effect=lambda: clock["now"]):
-            self.assertIsNone(store.cached_cookie_header(LEARN_API))
             self.assertIsNone(store.warm())
             self.assertIsNone(store.warm())  # fresh cache: no second browser read
             self.assertEqual(len(browser.fetched_urls), 1)
-            self.assertEqual(store.cached_cookie_header(LEARN_API), "BbRouter=v")
+            self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=v")
             self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=v")
             self.assertEqual(len(browser.fetched_urls), 1)
             clock["now"] = 1400.0  # older than max_age_seconds: the next warm re-reads
@@ -497,21 +498,82 @@ class PrefetchProbesPrewarmTests(unittest.TestCase):
         self.assertIsNone(store._cached)
 
 class SameBackendInvariantTests(unittest.TestCase):
-    """Cookies always come from the browser the session owns — there is no other one."""
+    """Cookies always come from the one provider the session owns — there is no other one."""
 
     def test_service_session_store_reads_through_the_session_browser(self) -> None:
         session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE)
         self.assertIs(session.cookies._browser, session.browser)
         self.assertEqual(session.browser.backend, "ego")
         with patch.object(BrowserSession, "cookies",
-                          return_value=[{"name": "BbRouter", "value": "x", "domain": "learn.example.edu"}]) as ego_cookies, \
-                patch.object(BrowserSession, "open_and_poll_cookies",
-                             side_effect=AssertionError("reading cookies must not navigate")), \
-                patch.object(BrowserSession, "open_and_poll_json",
-                             side_effect=AssertionError("reading cookies must not navigate")):
+                          return_value=[{"name": "BbRouter", "value": "x", "domain": "learn.example.edu"}]) as ego_cookies:
             header = session.cookies.cookie_header(LEARN_API)
         self.assertIn("BbRouter=x", header)
         ego_cookies.assert_called_once()
+        # The browser backend is a CookieProvider: reading cookies is its entire surface.
+        for name in ("open_and_poll_json", "open_and_poll_cookies"):
+            self.assertFalse(hasattr(session.browser, name))
+        session.close()
+
+
+class _StaticCookieProvider:
+    """A non-browser ``CookieProvider``: an in-memory jar with the protocol's three members."""
+
+    backend = "memory"
+
+    def __init__(self, cookies: list[dict]) -> None:
+        self._cookies = cookies
+        self.reads: list[list[str] | None] = []
+        self.closed = 0
+
+    def cookies(self, urls: list[str] | None = None) -> list[dict]:
+        self.reads.append(urls)
+        return list(self._cookies)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class CustomCookieProviderTests(unittest.TestCase):
+    def test_store_reads_through_any_cookie_provider(self) -> None:
+        provider = _StaticCookieProvider([
+            {"name": "BbRouter", "value": "jar-1", "domain": "learn.example.edu", "path": "/", "secure": True},
+        ])
+        store = CookieStore(provider, domains=EXAMPLE_SITE.cookie_origins())
+        self.assertEqual(store.cookie_header(LEARN_API), "BbRouter=jar-1")
+        self.assertEqual(provider.reads, [list(EXAMPLE_SITE.cookie_origins())])
+        store.refresh()
+        self.assertEqual(len(provider.reads), 2)
+        self.assertEqual(store.cookie_header("https://cdn.example.com/file"), "")
+
+    def test_provider_read_failure_is_browser_unavailable(self) -> None:
+        class _Broken(_StaticCookieProvider):
+            def cookies(self, urls=None):
+                raise RuntimeError("fixture transport failure")
+
+        store = CookieStore(_Broken([]), domains=EXAMPLE_SITE.cookie_origins())
+        with self.assertRaises(BrowserUnavailable) as ctx:
+            store.cookie_header(LEARN_API)
+        self.assertIn("memory backend failed", str(ctx.exception))
+
+    def test_session_accepts_a_custom_cookie_provider_and_closes_it(self) -> None:
+        from blackboard.safe_fetch import HttpFetcher
+        from http_fixture import ScriptedTransport, mock_response
+
+        provider = _StaticCookieProvider([
+            {"name": "session", "value": "jar-2", "domain": "learn.example.edu", "path": "/", "secure": True},
+        ])
+        mock = ScriptedTransport(lambda _request: mock_response(200, body=b'{}'))
+        with patch.object(svc, "BrowserSession", side_effect=AssertionError("default backend must not be built")), \
+                patch.object(svc, "HttpFetcher", partial(HttpFetcher, transport=mock.transport)):
+            session = svc.Session("_1_", BrowserOptions(), site_config=EXAMPLE_SITE, cookie_provider=provider)
+            browser, fetcher = session.transport()
+            self.assertIs(browser, provider)
+            self.assertIs(session.cookies._browser, provider)
+            self.assertEqual(fetcher.fetch_json(ORIGIN + "/learn/api/public/v1/courses/_1_1/contents"), {})
+            session.close()
+        request, = mock.requests
+        self.assertEqual(request.headers.get('Cookie'), "session=jar-2")
+        self.assertEqual(provider.closed, 1)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from .archive_repository import ArchiveState, MetadataWriter, snapshot_id
 from .crawl_policy import evaluate_crawl_completeness
 from . import providers
 from .browser_backend import BrowserSession
-from .cookie_store import CookieStore
+from .cookie_store import CookieProvider, CookieStore
 from .redaction import clean, stable_url
 from .resource_store import (
     Acquisition,
@@ -50,23 +50,27 @@ def resolve_course(value: str, site_config: SiteConfig) -> str:
 
 
 class Session:
-    def __init__(self, course_id: str, options: BrowserOptions, *, site_config: SiteConfig) -> None:
+    """One course run: a ``CookieProvider`` (ego-browser by default), its cookie store and an HTTP fetcher.
+
+    ``cookie_provider`` lets another runtime supply cookies; it must satisfy ``CookieProvider``
+    and is closed with the session.
+    """
+
+    def __init__(self, course_id: str, options: BrowserOptions, *, site_config: SiteConfig,
+                 cookie_provider: CookieProvider | None = None) -> None:
         self.site = site_config
         origin_token = self.site.origin.split('://', 1)[1].replace('.', '_').replace(':', '_')
         default_session = f"blackboard-{origin_token}-{course_id.strip('_')}"
-        self.browser = BrowserSession(session=options.browser_session or default_session)
-        # Same-browser invariant by construction: the store reads cookies through the session that navigates.
+        # Same-source invariant by construction: the store reads cookies only through this provider.
+        self.browser = cookie_provider if cookie_provider is not None else BrowserSession(
+            session=options.browser_session or default_session)
         self.cookies = CookieStore(self.browser, domains=self.site.cookie_origins())
         self.fetcher = HttpFetcher(cookie_store=self.cookies, auth_origin=self.site.origin,
                                    site_config=self.site)
 
-    def transport(self) -> tuple[BrowserSession, HttpFetcher]:
-        """Return business transports without navigating or checking login."""
+    def transport(self) -> tuple[CookieProvider, HttpFetcher]:
+        """Return business transports without reading cookies or checking login."""
         return self.browser, self.fetcher
-
-    def refresh_credentials(self) -> None:
-        """Re-read browser cookies after an in-browser hop minted new ones."""
-        self.cookies.refresh()
 
     def close(self) -> None:
         try:
@@ -226,7 +230,7 @@ def request_get(root: Path, path: str, *, site_config: SiteConfig | None = None)
     if not path.startswith('/'):
         path = '/' + path
     url = site.origin.rstrip('/') + path
-    # One short-lived session per call; it cleans up its own task group afterward.
+    # One short-lived cookie provider per call; it cleans up its own task group afterward.
     browser = BrowserSession(session='blackboard-request')
     fetcher = None
     try:
@@ -580,7 +584,7 @@ def fetch(root: Path, request: FetchRequest, session: Session | None, *, site_co
         owns_session = False
 
         def session_for() -> Session:
-            """Construct browser/cookie transports only when a provider needs them."""
+            """Construct cookie/HTTP transports only when a provider needs them."""
             nonlocal session, owns_session
             if session is None:
                 session = Session(resolve_course(tree['course_id'], site),

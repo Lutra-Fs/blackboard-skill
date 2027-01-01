@@ -563,9 +563,6 @@ class ArchiveBoundaryTests(unittest.TestCase):
 
 class ReadingListRegressionTests(unittest.TestCase):
     def test_ris_below_visible_citation_count_is_candidate(self) -> None:
-        class Browser:
-            tab_id = "tab"
-
         class FakeFetcher:
             def __init__(self):
                 self.urls = []
@@ -589,8 +586,7 @@ class ReadingListRegressionTests(unittest.TestCase):
             fetcher = FakeFetcher()
             with mock.patch.object(reading_lists, "resolve_leganto_list", return_value=resolved):
                 result = reading_lists.export_reading_list(
-                    Browser(), fetcher, tool, wait_seconds=0.01, retry_count=1,
-                    site_config=EXAMPLE_SITE,
+                    fetcher, tool, site_config=EXAMPLE_SITE,
                 )
             self.assertEqual(result["status"], "ambiguous")
             self.assertEqual(result["reason"], "leganto-ris-below-visible-citation-count")

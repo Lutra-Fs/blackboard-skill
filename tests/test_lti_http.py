@@ -1,4 +1,4 @@
-"""Pure-HTTP LTI 1.1/1.3 handshake: cookie scoping, form replay, Panopto/Leganto resolution and fallbacks.
+"""Pure-HTTP LTI 1.1/1.3 handshake: cookie scoping, form replay, Panopto/Leganto resolution and fail-closed paths.
 
 Synthetic deployment: Blackboard on ``learn.example.edu``, Panopto on ``video.example.edu``
 and Leganto on ``reading.example.edu``; every hop goes through ``httpx.MockTransport``.
@@ -12,9 +12,10 @@ import tempfile
 import unittest
 import zipfile
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
 
 import httpx
@@ -186,10 +187,13 @@ class LtiHttpTestCase(unittest.TestCase):
         return CookieStore(FakeBrowser([BB_COOKIE]), domains=site.cookie_origins())  # type: ignore[arg-type]
 
     def browser_that_must_not_open(self) -> MagicMock:
-        browser = MagicMock()
-        browser.open_and_poll_json.side_effect = AssertionError("the browser must not be opened")
-        browser.open_and_poll_cookies.side_effect = AssertionError("the browser must not be opened")
+        """A cookie provider: reading cookies is its whole job, nothing else may be called on it."""
+        browser = MagicMock(spec=["cookies", "close", "backend"])
+        browser.backend = "ego"
         return browser
+
+    def assert_only_cookie_reads(self, browser: MagicMock) -> None:
+        self.assertTrue(all(name in {"cookies", "close"} for name, _args, _kwargs in browser.method_calls), browser.method_calls)
 
 
 class LegantoHttpHandshakeTests(LtiHttpTestCase):
@@ -226,8 +230,8 @@ class LegantoHttpHandshakeTests(LtiHttpTestCase):
         self.assertEqual(tool_post.headers["Origin"], lti_http.DEVELOPER_GATEWAY_ORIGIN)
         self.assertEqual(tool_post.headers["Referer"], lti_http.DEVELOPER_GATEWAY_ORIGIN)
         # The store keeps the browser's Blackboard cookies and gains the minted one.
-        self.assertEqual(store.cached_cookie_header(LIST_URL), "leg_sid=minted-1")
-        self.assertEqual(store.cached_cookie_header(f"{LEARN}/webapps/blackboard/execute/blti/other"), "session=bb-1")
+        self.assertEqual(store.cookie_header(LIST_URL), "leg_sid=minted-1")
+        self.assertEqual(store.cookie_header(f"{LEARN}/webapps/blackboard/execute/blti/other"), "session=bb-1")
 
     def test_export_reading_list_downloads_ris_and_excel_without_a_browser(self) -> None:
         site = SiteConfig(origin=LEARN, leganto_origin=READING)
@@ -236,11 +240,10 @@ class LegantoHttpHandshakeTests(LtiHttpTestCase):
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
+        store._browser = browser  # type: ignore[assignment]
         tool = rl.ReadingListTool(course_root=self.root / "COMP1001_Course", course_id="_123_1", launch_url=LAUNCH)
 
-        result = rl.export_reading_list(
-            browser, fetcher, tool, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-        )
+        result = rl.export_reading_list(fetcher, tool, site_config=site)
 
         self.assertEqual(result["status"], "downloaded", result)
         self.assertEqual(result["list_id"], LIST_ID)
@@ -252,11 +255,11 @@ class LegantoHttpHandshakeTests(LtiHttpTestCase):
         self.assertTrue(Path(result["excel_path"]).is_file())
         self.assertTrue(Path(result["manifest"]).is_file())
         self.assertEqual(json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))["list_id"], LIST_ID)
-        # Both downloads carried the minted Leganto cookie; the browser was never asked.
+        # Both downloads carried the minted Leganto cookie; the provider was never asked for more than cookies.
         downloads = [r for r in transport.requests if "/rl/files/" in str(r.url)]
         self.assertEqual(len(downloads), 2)
         self.assertTrue(all(r.headers.get("Cookie") == "leg_sid=minted-1" for r in downloads))
-        browser.open_and_poll_json.assert_not_called()
+        browser.cookies.assert_called_once()
 
 
 class PanoptoHttpHandshakeTests(LtiHttpTestCase):
@@ -271,14 +274,12 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         store = self.store(site)
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
-        browser = self.browser_that_must_not_open()
 
         links = pan.discover_course_menu_panopto_links(
-            self.root, browser, wait_seconds=2, retry_count=2, course_id="_123_1",  # type: ignore[arg-type]
-            pages=[_panopto_tool_page()], site_config=site, fetcher=fetcher, cookie_store=store,
+            self.root, fetcher, course_id="_123_1", pages=[_panopto_tool_page()],
+            site_config=site, cookie_store=store,
         )
 
-        browser.open_and_poll_json.assert_not_called()
         self.assertEqual(len(links), 149)
         self.assertEqual(links[0].url, f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=delivery-000")
         self.assertEqual(links[0].link_title, "Session 0")
@@ -311,8 +312,8 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         self.assertFalse(any(
             "session=bb-1" in (r.headers.get("Cookie") or "") for r in transport.requests if r.url.host != "learn.example.edu"
         ))
-        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
-        self.assertEqual(store.cached_cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=bb-1")
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        self.assertEqual(store.cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=bb-1")
 
     def test_direct_viewer_landing_resolves_to_that_recording(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
@@ -327,13 +328,10 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
 
-        links = pan.resolve_panopto_tool_links(
-            browser, self.root, LAUNCH, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-            cookie_store=store, fetcher=fetcher,
-        )
+        links = pan.resolve_panopto_tool_links(fetcher, self.root, LAUNCH, site_config=site, cookie_store=store)
 
         self.assertEqual([(link.url, link.source_type) for link in links], [(viewer, "course-menu-current-viewer")])
-        browser.open_and_poll_json.assert_not_called()
+        self.assert_only_cookie_reads(browser)
 
     def test_bootstrap_auth_mints_cookies_over_http_first(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
@@ -342,7 +340,7 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
         browser = self.browser_that_must_not_open()
-        session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=store.refresh)
+        session = SimpleNamespace(transport=lambda: (browser, fetcher))
         ctx = providers.FetchContext(
             root=self.root, tree={"course_id": "_123_1"}, pages=[_panopto_tool_page()], site=site,
             request=FetchRequest(), snapshot="snap-1", session_factory=lambda: session,
@@ -352,9 +350,9 @@ class PanoptoHttpHandshakeTests(LtiHttpTestCase):
         providers.PanoptoProvider().bootstrap_auth(ctx, link)
 
         self.assertTrue(ctx.panopto_bootstrapped)
-        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
-        self.assertEqual(store.cached_cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=bb-1")
-        browser.open_and_poll_cookies.assert_not_called()
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        self.assertEqual(store.cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=bb-1")
+        self.assert_only_cookie_reads(browser)
         self.assertEqual([str(r.url) for r in transport.requests][-1], FOLDER_PAGE)
         # A second bootstrap in the same run is a no-op.
         providers.PanoptoProvider().bootstrap_auth(ctx, link)
@@ -410,18 +408,13 @@ class LtiHttpSecurityTests(LtiHttpTestCase):
                 store = self.store(site)
                 fetcher = _make_fetcher(site, store, transport)
                 self.addCleanup(fetcher.close)
-                browser = MagicMock()
+                browser = self.browser_that_must_not_open()
+                store._browser = browser  # type: ignore[assignment]
                 tool = rl.ReadingListTool(course_root=self.root, course_id="_123_1", launch_url=LAUNCH)
                 with self.assertRaises(SessionRequired):
-                    rl.resolve_leganto_list(
-                        browser, tool, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-                        cookie_store=store, fetcher=fetcher,
-                    )
+                    rl.resolve_leganto_list(fetcher, tool, site_config=site, cookie_store=store)
                 with self.assertRaises(SessionRequired):
-                    pan.resolve_panopto_tool_links(
-                        browser, self.root, LAUNCH, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-                        cookie_store=store, fetcher=fetcher,
-                    )
+                    pan.resolve_panopto_tool_links(fetcher, self.root, LAUNCH, site_config=site, cookie_store=store)
                 session = SimpleNamespace(transport=lambda browser=browser, fetcher=fetcher: (browser, fetcher))
                 ctx = providers.FetchContext(
                     root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
@@ -431,8 +424,7 @@ class LtiHttpSecurityTests(LtiHttpTestCase):
                     providers.PanoptoProvider().bootstrap_auth(
                         ctx, pan.PanoptoLink(f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=delivery-001", course_root=self.root),
                     )
-                browser.open_and_poll_json.assert_not_called()
-                browser.open_and_poll_cookies.assert_not_called()
+                self.assert_only_cookie_reads(browser)
                 # One GET per attempt (Leganto, Panopto, bootstrap), each stopping at the sign-in hop.
                 self.assertEqual(len(transport.requests), 3)
 
@@ -493,41 +485,35 @@ class LtiHttpSecurityTests(LtiHttpTestCase):
         self.assertIs(lti_http.transport_for(HttpFetcher(transport=mock)), mock)
 
 
-class LtiHttpFallbackTests(LtiHttpTestCase):
-    def test_leganto_falls_back_to_the_browser_on_lti_http_error(self) -> None:
+class LtiHttpFailClosedTests(LtiHttpTestCase):
+    """With no browser engine left, an unreplayable handshake simply resolves nothing."""
+
+    def test_leganto_resolves_nothing_on_lti_http_error(self) -> None:
         site = SiteConfig(origin=LEARN, leganto_origin=READING)
         transport = RecordingTransport([("GET", LAUNCH, _static(302, headers={"Location": "https://evil.example/"}))])
         store = self.store(site)
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
-        browser = SimpleNamespace(open_and_poll_json=MagicMock(return_value=({"url": LIST_URL, "title": "Week 1", "citationCount": 3}, None)))
         tool = rl.ReadingListTool(course_root=self.root, course_id="_123_1", launch_url=LAUNCH)
 
-        resolved = rl.resolve_leganto_list(
-            browser, tool, wait_seconds=2, retry_count=2, site_config=site, cookie_store=store, fetcher=fetcher,  # type: ignore[arg-type]
+        self.assertIsNone(rl.resolve_leganto_list(fetcher, tool, site_config=site, cookie_store=store))
+        self.assertEqual(
+            rl.export_reading_list(fetcher, replace(tool, course_root=self.root), site_config=site, formats=("xlsx",))["status"],
+            "failed",
         )
+        with patch.object(rl, "resolve_leganto_list", return_value=None):
+            failed = rl.export_reading_list(fetcher, tool, site_config=site)
+        self.assertEqual(failed, {"course_id": "_123_1", "status": "failed", "reason": "leganto-list-not-resolved"})
 
-        self.assertEqual(resolved, (LIST_URL, "Week 1", 3))
-        browser.open_and_poll_json.assert_called_once()
-        self.assertEqual(browser.open_and_poll_json.call_args.args[0], LAUNCH)
-        self.assertEqual(browser.open_and_poll_json.call_args.kwargs["cookie_urls"], list(store.domains))
-
-    def test_leganto_falls_back_on_a_non_lti_page_and_reads_html_list_ids(self) -> None:
+    def test_leganto_resolves_nothing_on_a_non_lti_page_and_reads_html_list_ids(self) -> None:
         site = SiteConfig(origin=LEARN, leganto_origin=READING)
         store = self.store(site)
         tool = rl.ReadingListTool(course_root=self.root, course_id="_123_1", launch_url=LAUNCH)
-        # A Blackboard page with no LTI form: the browser settles the launch instead.
+        # A Blackboard page with no LTI form: nothing can be replayed, so nothing resolves.
         transport = RecordingTransport([("GET", LAUNCH, _static(200, body=html_page("<h1>Course</h1>"), headers={"Content-Type": "text/html"}))])
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
-        browser = SimpleNamespace(open_and_poll_json=MagicMock(return_value=({"url": LIST_URL, "title": "Readings", "citationCount": 1}, None)))
-        self.assertEqual(
-            rl.resolve_leganto_list(
-                browser, tool, wait_seconds=2, retry_count=2, site_config=site, cookie_store=store, fetcher=fetcher,  # type: ignore[arg-type]
-            ),
-            (LIST_URL, "Readings", 1),
-        )
-        browser.open_and_poll_json.assert_called_once()
+        self.assertIsNone(rl.resolve_leganto_list(fetcher, tool, site_config=site, cookie_store=store))
         # A tenant that settles on a course route without a list id: the HTML still names the list.
         course_url = f"{READING}/leganto/nui/course/12345678900000001"
         for page in (
@@ -540,19 +526,15 @@ class LtiHttpFallbackTests(LtiHttpTestCase):
                     ("POST", GATEWAY, _static(302, headers={"Location": course_url})),
                     ("GET", course_url, _static(200, body=page, headers={"Content-Type": "text/html"})),
                 ])
-                browser = self.browser_that_must_not_open()
                 self.assertEqual(
                     rl.resolve_leganto_list(
-                        browser, tool, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-                        cookie_store=store, fetcher=_make_fetcher(site, store, transport),
+                        _make_fetcher(site, store, transport), tool, site_config=site, cookie_store=store,
                     ),
                     (LIST_URL, tool.title, 0),
                 )
-                browser.open_and_poll_json.assert_not_called()
 
-    def test_panopto_falls_back_to_the_browser_when_http_lti_fails_or_the_folder_is_missing(self) -> None:
+    def test_panopto_resolves_nothing_when_http_lti_fails_or_the_folder_is_missing(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
-        viewer = f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=rec-1"
         cases = {
             "redirect-outside-allowed-origins": [("GET", LAUNCH, _static(302, headers={"Location": "https://evil.example/"}))],
             "non-lti-page": [("GET", LAUNCH, _static(200, body=html_page("<h1>Course</h1>"), headers={"Content-Type": "text/html"}))],
@@ -567,15 +549,9 @@ class LtiHttpFallbackTests(LtiHttpTestCase):
                 store = self.store(site)
                 fetcher = _make_fetcher(site, store, transport)
                 self.addCleanup(fetcher.close)
-                browser = SimpleNamespace(open_and_poll_json=MagicMock(return_value=({"url": viewer, "title": "Lecture 1", "links": []}, None)))
-                links = pan.resolve_panopto_tool_links(
-                    browser, self.root, LAUNCH, wait_seconds=2, retry_count=2, site_config=site,  # type: ignore[arg-type]
-                    cookie_store=store, fetcher=fetcher,
-                )
-                self.assertEqual([(link.url, link.source_type) for link in links], [(viewer, "course-menu-current-viewer")])
-                browser.open_and_poll_json.assert_called_once()
+                self.assertEqual(pan.resolve_panopto_tool_links(fetcher, self.root, LAUNCH, site_config=site, cookie_store=store), [])
 
-    def test_bootstrap_auth_falls_back_to_the_browser_when_http_lti_yields_no_cookies(self) -> None:
+    def test_bootstrap_auth_requires_a_session_when_http_lti_yields_no_cookies(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
         routes = panopto_routes()[:2] + [
             ("POST", f"{VIDEO}/Panopto/LTI/Launch", _static(200, body=html_page("<h1>Panopto</h1>"), headers={"Content-Type": "text/html"})),
@@ -584,20 +560,59 @@ class LtiHttpFallbackTests(LtiHttpTestCase):
         store = self.store(site)
         fetcher = _make_fetcher(site, store, transport)
         self.addCleanup(fetcher.close)
-        browser = SimpleNamespace(open_and_poll_cookies=MagicMock(return_value=[
-            {"name": ".ASPXAUTH", "value": "browser-fresh", "domain": "video.example.edu", "path": "/", "secure": True},
-        ]))
-        session = SimpleNamespace(transport=lambda: (browser, fetcher), refresh_credentials=store.refresh)
+        browser = self.browser_that_must_not_open()
+        session = SimpleNamespace(transport=lambda: (browser, fetcher))
         ctx = providers.FetchContext(
             root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
+            snapshot="snap-1", session_factory=lambda: session,
+        )
+        with self.assertRaises(SessionRequired) as raised:
+            providers.PanoptoProvider().bootstrap_auth(
+                ctx, pan.PanoptoLink(f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=delivery-001", course_root=self.root),
+            )
+        self.assertIn("Panopto session expired", str(raised.exception))
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), "")
+        self.assert_only_cookie_reads(browser)
+
+    def test_bootstrap_auth_discovers_course_menu_tools_when_none_are_archived(self) -> None:
+        site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
+        classic_menu = f'<a href="{LAUNCH}">Panopto</a>'
+        routes = [
+            ("GET", f"{LEARN}/webapps/blackboard/content/courseMenu.jsp?course_id=_123_1", _static(200, body=classic_menu.encode(), headers={"Content-Type": "text/html"})),
+            ("GET", f"{LEARN}/learn/api/public/v1/lti/placements?courseId=_123_1&type=Application", _static(404, body=b"Not Found")),
+            *panopto_routes(),
+        ]
+        transport = RecordingTransport(routes)
+        store = self.store(site)
+        fetcher = _make_fetcher(site, store, transport)
+        self.addCleanup(fetcher.close)
+        session = SimpleNamespace(transport=lambda: (self.browser_that_must_not_open(), fetcher))
+        ctx = providers.FetchContext(
+            root=self.root, tree={"course_id": "_123_1"}, pages=[], site=site, request=FetchRequest(),
             snapshot="snap-1", session_factory=lambda: session,
         )
         providers.PanoptoProvider().bootstrap_auth(
             ctx, pan.PanoptoLink(f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=delivery-001", course_root=self.root),
         )
-        browser.open_and_poll_cookies.assert_called_once()
-        self.assertEqual(browser.open_and_poll_cookies.call_args.args[0], LAUNCH)
-        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=browser-fresh")
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        self.assertEqual([str(r.url) for r in transport.requests][:2], [
+            f"{LEARN}/webapps/blackboard/content/courseMenu.jsp?course_id=_123_1",
+            f"{LEARN}/learn/api/public/v1/lti/placements?courseId=_123_1&type=Application",
+        ])
+
+    def test_bootstrap_auth_fails_closed_without_a_session_cookie_store(self) -> None:
+        site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)
+        fetcher = SimpleNamespace(cookie_store=None, transport=None)
+        session = SimpleNamespace(transport=lambda: (self.browser_that_must_not_open(), fetcher))
+        ctx = providers.FetchContext(
+            root=self.root, tree={}, pages=[_panopto_tool_page()], site=site, request=FetchRequest(),
+            snapshot="snap-1", session_factory=lambda: session,
+        )
+        with self.assertRaises(RuntimeError) as raised:
+            providers.PanoptoProvider().bootstrap_auth(
+                ctx, pan.PanoptoLink(f"{VIDEO}/Panopto/Pages/Viewer.aspx?id=delivery-001", course_root=self.root),
+            )
+        self.assertIn("requires the session cookie store", str(raised.exception))
 
 
 class LtiHttpUnitTests(LtiHttpTestCase):
@@ -679,12 +694,12 @@ class LtiHttpUnitTests(LtiHttpTestCase):
             {"name": ".ASPXAUTH", "value": "minted-auth", "domain": "video.example.edu", "path": "/", "secure": True},
         ])
         self.assertEqual(browser.fetches, 1)
-        self.assertEqual(store.cached_cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=rotated")
-        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
+        self.assertEqual(store.cookie_header(f"{LEARN}/ultra/courses/_123_1/outline"), "session=rotated")
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), ".ASPXAUTH=minted-auth")
         # A later browser snapshot is authoritative again (minted cookies live only in this process).
         store.update([BB_COOKIE])
-        self.assertEqual(store.cached_cookie_header(pan.delivery_info_url(site)), "")
-        self.assertEqual(store.cached_cookie_header(f"{LEARN}/"), "session=bb-1")
+        self.assertEqual(store.cookie_header(pan.delivery_info_url(site)), "")
+        self.assertEqual(store.cookie_header(f"{LEARN}/"), "session=bb-1")
 
     def test_oidc_login_initiation_form_replays_over_http(self) -> None:
         site = SiteConfig(origin=LEARN, leganto_origin=READING)
@@ -728,7 +743,7 @@ class LtiHttpUnitTests(LtiHttpTestCase):
             transport=transport.transport,
         )
         self.assertEqual(result.final_url, LIST_URL)
-        self.assertEqual(store.cached_cookie_header(LIST_URL), "JSESSIONID=leg-2")
+        self.assertEqual(store.cookie_header(LIST_URL), "JSESSIONID=leg-2")
 
     def test_fetch_folder_sessions_unwraps_wcf_d_envelope(self) -> None:
         site = SiteConfig(origin=LEARN, panopto_origin=VIDEO)

@@ -8,8 +8,8 @@ merged into the session's ``CookieStore``.
 
 Every hop must stay on the Blackboard origin, Blackboard's LTI 1.3 gateway
 (``developer.blackboard.com``) or the configured target origin; anything else is refused
-with ``LtiHttpError`` so callers can fall back to the browser. A Blackboard sign-in
-redirect raises ``SessionRequired`` and is never masked by a fallback.
+with ``LtiHttpError`` so callers can fail closed. A Blackboard sign-in
+redirect raises ``SessionRequired`` and is never masked.
 """
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ def transport_for(fetcher: Any) -> httpx.BaseTransport | None:
     """The ``HttpFetcher``'s transport: an injected ``httpx`` transport, or ``None`` for the network.
 
     A fetcher double without a ``transport`` attribute, or with one that is not an ``httpx``
-    transport, disables the HTTP handshake (``LtiHttpError``) so callers fall back to the browser.
+    transport, disables the HTTP handshake (``LtiHttpError``) so callers fail closed.
     """
     if not hasattr(fetcher, "transport"):
         raise LtiHttpError("Fetcher exposes no HTTP transport")

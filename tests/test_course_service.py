@@ -295,7 +295,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         self.capture()
         tool=rl.ReadingListTool(self.root,'_1_1','https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1')
         calls=Counter()
-        def export(browser,fetcher,tool,**kw):
+        def export(fetcher,tool,**kw):
             fmt=kw['formats'][0];calls[fmt]+=1
             if fmt=='xlsx' and calls[fmt]==1:return {'status':'failed','reason':'Excel unavailable'}
             out=tool.course_root/f'readings.{fmt}'
@@ -317,15 +317,11 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
         self.capture()
         launch_url = 'https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_1_1'
-        list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+        list_url = f'{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/75083168910001571'
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
-        browser = SimpleNamespace(
-            open_and_poll_json=MagicMock(return_value=(
-                {'url': list_url, 'title': 'Reading List', 'citationCount': 1}, None,
-            )),
-        )
         downloaded_urls: list[str] = []
+        launches: list[str] = []
 
         def download(url, dest, *, url_policy=None, headers=None):
             downloaded_urls.append(url)
@@ -337,27 +333,27 @@ class IntegrationOutcomeTests(unittest.TestCase):
                     z.writestr('[Content_Types].xml', '<Types/>')
                     z.writestr('xl/workbook.xml', '<workbook/>')
 
+        def resolve(fetcher, tool_arg, *, site_config):
+            launches.append(tool_arg.launch_url)
+            return list_url, 'Reading List', 1
+
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
         session = SimpleNamespace(
-            login=lambda: browser,
+            login=lambda: None,
             fetcher=fetcher,
             runner=MagicMock(),
-            transport=lambda: (browser, fetcher),
+            transport=lambda: (None, fetcher),
         )
 
-        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]):
+        with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
+             patch.object(rl, 'resolve_leganto_list', side_effect=resolve):
             result = svc.fetch(self.root, args(kind=['reading-list']), session)
 
         self.assertTrue(result['complete'], result)
         self.assertEqual(len(result['results']), 2)
         self.assertEqual([r['status'] for r in result['results']], ['downloaded', 'downloaded'])
-        # One compound poll resolves the launch; the second format reuses the cached resolution.
-        browser.open_and_poll_json.assert_called_once()
-        call = browser.open_and_poll_json.call_args
-        self.assertEqual(call.args[0], launch_url)
-        self.assertEqual(call.kwargs['timeout_seconds'], 4.0)
-        self.assertEqual(call.kwargs['poll_interval_seconds'], rl.POLL_INTERVAL_SECONDS)
-        self.assertIsNone(call.kwargs['cookie_urls'])  # no cookie store on the fetcher: nothing to capture
+        # One HTTP resolution; the second format reuses the cached resolution.
+        self.assertEqual(launches, [launch_url])
         self.assertEqual(len(downloaded_urls), 2)
         self.assertTrue(any('/ris/' in u for u in downloaded_urls))
         self.assertTrue(any('/excel/' in u for u in downloaded_urls))
@@ -370,7 +366,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
         list_url = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
         tool = rl.ReadingListTool(self.root, '_1_1', launch_url)
 
-        browser = SimpleNamespace()  # resolve_leganto_list is patched below; the browser is never driven.
+        # resolve_leganto_list is patched below; no transport is ever driven.
 
         def download(url, dest, *, url_policy=None, headers=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -380,10 +376,10 @@ class IntegrationOutcomeTests(unittest.TestCase):
 
         fetcher = SimpleNamespace(download=MagicMock(side_effect=download))
         session = SimpleNamespace(
-            login=lambda: browser,
+            login=lambda: None,
             fetcher=fetcher,
             runner=MagicMock(),
-            transport=lambda: (browser, fetcher),
+            transport=lambda: (None, fetcher),
         )
 
         with patch.object(rl, 'iter_archived_reading_list_tools', return_value=[tool]), \
@@ -426,7 +422,7 @@ class IntegrationOutcomeTests(unittest.TestCase):
                   'kind':'panopto','url':pan.canonical_viewer_url(url,site_config=EXAMPLE_SITE),'metadata':{}}]
         static=[{'resource_id':planned[0]['resource_id'],'kind':'panopto',
                  'url':planned[0]['url'],'metadata':{},'source':link}]
-        browser=SimpleNamespace(open_and_poll_cookies=MagicMock(side_effect=AssertionError('should not poll cookies')))
+        browser=SimpleNamespace()
         fetcher=SimpleNamespace(
             cookie_store=None,
             post_form_json=MagicMock(return_value={'Delivery':{'SessionName':'Lecture','AvailableCaptions':[]}}),

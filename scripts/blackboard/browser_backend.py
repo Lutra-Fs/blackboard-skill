@@ -1,8 +1,10 @@
-"""Browser automation through ego-browser (the sole browser backend).
+"""Browser backend: ego-browser, used only to read cookies.
 
-``BrowserSession`` drives one task space with one ``ego-browser nodejs`` subprocess
-per operation. Navigation and polling compound into one script per workflow
-(``open_and_poll_json``, ``open_and_poll_cookies``) so callers never sleep between subprocesses.
+``BrowserSession`` drives one task space with one ``ego-browser nodejs`` subprocess per
+operation. Its sole runtime job is the ``CookieProvider`` contract: read the signed-in
+profile's cookies through the page's CDP ``Network.getCookies`` passthrough. Every
+production workflow (REST crawl, attachments, grades, Panopto/Leganto LTI) is pure HTTP
+over those cookies; no browser navigation happens from this module.
 """
 
 from __future__ import annotations
@@ -104,7 +106,7 @@ _EGO_PAGE_LABEL = "p1"
 
 
 class BrowserSession:
-    """One ego-browser task space, driven by one subprocess per operation.
+    """One ego-browser task space, driven by one subprocess per operation; a ``CookieProvider``.
 
     Each script re-acquires ``taskSpace(<session>)`` and the tracked page label; results
     are printed as a ``__BB_RESULT__ `` JSON marker line. Construction never probes or
@@ -117,6 +119,12 @@ class BrowserSession:
         self.session = session
         self._closed = False
         self._task_open = False
+
+    def __enter__(self) -> BrowserSession:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def _script(self, body: str, *, include_page: bool = True) -> str:
         lines = [f"const task = await taskSpace({json.dumps(self.session)});"]
@@ -181,13 +189,14 @@ class BrowserSession:
         finally:
             self._task_open = False
 
-    def cookies(self, urls: list[str]) -> list[dict[str, Any]]:
-        """Read cookies for ``urls`` via the page's CDP passthrough."""
+    def cookies(self, urls: list[str] | None = None) -> list[dict[str, Any]]:
+        """Read cookies for ``urls`` (all profile cookies when ``None``) via the page's CDP passthrough."""
         finish_inline = not self._task_open
+        cdp_params = {"urls": list(urls)} if urls is not None else {}
         if finish_inline:
             body = (
                 "try {\n"
-                f"  const res = await page.cdp('Network.getCookies', {{urls: {json.dumps(list(urls))}}});\n"
+                f"  const res = await page.cdp('Network.getCookies', {json.dumps(cdp_params)});\n"
                 f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
                 "} finally {\n"
                 "  try { await task.finish({keep: []}); } catch (e) {}\n"
@@ -195,243 +204,11 @@ class BrowserSession:
             )
         else:
             body = (
-                f"const res = await page.cdp('Network.getCookies', {{urls: {json.dumps(list(urls))}}});\n"
+                f"const res = await page.cdp('Network.getCookies', {json.dumps(cdp_params)});\n"
                 f'console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: (res && res.cookies) || []}}));\n'
             )
         payload = self._run("cookie fetch", body, timeout=30, finish_inline=finish_inline)
         return _extract_valid_cookies(payload, op="cookie fetch")
-
-    def open_and_poll_json(
-        self,
-        url: str,
-        script: str,
-        *,
-        ready_js: str,
-        timeout_seconds: float,
-        poll_interval_seconds: float = 0.25,
-        iframe_follow: dict[str, Any] | None = None,
-        cookie_urls: list[str] | None = None,
-    ) -> tuple[Any | None, list[dict[str, Any]] | None]:
-        """Navigate to ``url`` and poll ``script`` inside one ego-browser subprocess."""
-        budget_ms = max(0, round(timeout_seconds * 1000))
-        interval_ms = max(10, round(poll_interval_seconds * 1000))
-        cookie_list = list(cookie_urls) if cookie_urls else []
-        iframe_cfg = iframe_follow or None
-        body = (
-            "try {\n"
-            f"{_JS_MATCHES_ORIGIN}"
-            "  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n"
-            f"  const targetUrl = {json.dumps(url)};\n"
-            f"  const evalScript = {json.dumps(script)};\n"
-            f"  const isReady = ({ready_js});\n"
-            f"  const budgetMs = {budget_ms};\n"
-            f"  const intervalMs = {interval_ms};\n"
-            f"  const iframeFollow = {json.dumps(iframe_cfg)};\n"
-            f"  const cookieUrls = {json.dumps(cookie_list)};\n"
-            "  const readOnce = async () => {\n"
-            "    const raw = await page.evaluate(evalScript);\n"
-            "    if (typeof raw === 'string') return JSON.parse(raw);\n"
-            "    return raw;\n"
-            "  };\n"
-            "  const matchesIframeRule = (src, cfg) => {\n"
-            "    if (!src || !cfg) return false;\n"
-            "    for (const origin of (cfg.allow_origins || [])) {\n"
-            "      if (matchesOrigin(src, origin)) return true;\n"
-            "    }\n"
-            "    for (const rule of (cfg.allow_origin_prefixes || [])) {\n"
-            "      if (!matchesOrigin(src, rule.origin)) continue;\n"
-            "      try {\n"
-            "        const pathname = new URL(String(src)).pathname;\n"
-            "        if ((rule.prefixes || []).some((p) => pathname.startsWith(p))) return true;\n"
-            "      } catch (_) {}\n"
-            "    }\n"
-            "    return false;\n"
-            "  };\n"
-            '  await page.goto(targetUrl, {timeout: 30000, waitUntil: "domcontentloaded"});\n'
-            "  let settled = false;\n"
-            "  let result = null;\n"
-            "  if (iframeFollow) {\n"
-            "    const initial = await readOnce();\n"
-            "    if (isReady(initial)) {\n"
-            "      settled = true;\n"
-            "      result = initial;\n"
-            "    } else {\n"
-            "      const currentUrl = initial && initial.url ? String(initial.url) : '';\n"
-            "      const skip = (iframeFollow.skip_origins || []).some((o) => matchesOrigin(currentUrl, o));\n"
-            "      if (!skip) {\n"
-            "        for (const iframeSrc of ((initial && Array.isArray(initial.iframes)) ? initial.iframes : [])) {\n"
-            "          if (matchesIframeRule(iframeSrc, iframeFollow)) {\n"
-            '            await page.goto(String(iframeSrc), {timeout: 30000, waitUntil: "domcontentloaded"});\n'
-            "            break;\n"
-            "          }\n"
-            "        }\n"
-            "      }\n"
-            "      const deadline = Date.now() + budgetMs;\n"
-            "      while (true) {\n"
-            "        const current = await readOnce();\n"
-            "        if (isReady(current)) {\n"
-            "          settled = true;\n"
-            "          result = current;\n"
-            "          break;\n"
-            "        }\n"
-            "        const remaining = deadline - Date.now();\n"
-            "        if (remaining <= 0) break;\n"
-            "        await sleep(Math.min(intervalMs, remaining));\n"
-            "      }\n"
-            "    }\n"
-            "  } else {\n"
-            "    const deadline = Date.now() + budgetMs;\n"
-            "    while (true) {\n"
-            "      const current = await readOnce();\n"
-            "      if (isReady(current)) {\n"
-            "        settled = true;\n"
-            "        result = current;\n"
-            "        break;\n"
-            "      }\n"
-            "      const remaining = deadline - Date.now();\n"
-            "      if (remaining <= 0) break;\n"
-            "      await sleep(Math.min(intervalMs, remaining));\n"
-            "    }\n"
-            "  }\n"
-            "  let cookies = null;\n"
-            "  if (settled && cookieUrls.length > 0) {\n"
-            "    const res = await page.cdp('Network.getCookies', {urls: cookieUrls});\n"
-            "    cookies = (res && res.cookies) || [];\n"
-            "  }\n"
-            f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, settled, value: result, cookies}}));\n'
-            "} catch (err) {\n"
-            "  const msg = err && err.message ? err.message : String(err);\n"
-            f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: false, error: msg}}));\n'
-            "}\n"
-        )
-        goto_allowance = 60.0 if iframe_cfg else 30.0
-        outer_timeout = goto_allowance + max(0.0, timeout_seconds) + 15.0
-        payload = self._run("poll", body, timeout=outer_timeout)
-        settled = bool(payload.get("settled"))
-        value = payload.get("value") if settled else None
-        cookies: list[dict[str, Any]] | None = None
-        if settled and cookie_list:
-            cookies = _extract_valid_cookies(payload, op="poll")
-        return value, cookies
-
-    def open_and_poll_cookies(
-        self,
-        url: str,
-        cookie_urls: list[str],
-        *,
-        match_url: str,
-        previous_header: str | None,
-        timeout_seconds: float,
-        poll_interval_seconds: float = 0.25,
-    ) -> list[dict[str, Any]]:
-        """Navigate to ``url`` and poll CDP cookies inside one ego-browser subprocess."""
-        budget_ms = max(0, round(timeout_seconds * 1000))
-        interval_ms = max(10, round(poll_interval_seconds * 1000))
-        body = (
-            "try {\n"
-            f"{_JS_COOKIE_HEADER}"
-            "  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n"
-            f"  const targetUrl = {json.dumps(url)};\n"
-            f"  const cookieUrls = {json.dumps(list(cookie_urls))};\n"
-            f"  const matchUrl = {json.dumps(match_url)};\n"
-            f"  const previousHeader = {json.dumps(previous_header)};\n"
-            f"  const budgetMs = {budget_ms};\n"
-            f"  const intervalMs = {interval_ms};\n"
-            "  let beforeHeader = previousHeader;\n"
-            "  if (beforeHeader === null) {\n"
-            "    const pre = await page.cdp('Network.getCookies', {urls: cookieUrls});\n"
-            "    beforeHeader = buildCookieHeader((pre && pre.cookies) || [], matchUrl);\n"
-            "  }\n"
-            '  await page.goto(targetUrl, {timeout: 30000, waitUntil: "domcontentloaded"});\n'
-            "  const deadline = Date.now() + budgetMs;\n"
-            "  let latestCookies = [];\n"
-            "  while (true) {\n"
-            "    const res = await page.cdp('Network.getCookies', {urls: cookieUrls});\n"
-            "    latestCookies = (res && res.cookies) || [];\n"
-            "    const afterHeader = buildCookieHeader(latestCookies, matchUrl);\n"
-            "    if (!matchUrl || (afterHeader && afterHeader !== beforeHeader)) break;\n"
-            "    const remaining = deadline - Date.now();\n"
-            "    if (remaining <= 0) break;\n"
-            "    await sleep(Math.min(intervalMs, remaining));\n"
-            "  }\n"
-            f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: true, cookies: latestCookies}}));\n'
-            "} catch (err) {\n"
-            "  const msg = err && err.message ? err.message : String(err);\n"
-            f'  console.log("{_EGO_RESULT_MARKER}" + JSON.stringify({{ok: false, error: msg}}));\n'
-            "}\n"
-        )
-        outer_timeout = 30.0 + max(0.0, timeout_seconds) + 15.0
-        payload = self._run("cookie poll", body, timeout=outer_timeout)
-        return _extract_valid_cookies(payload, op="cookie poll")
-
-
-_JS_MATCHES_ORIGIN = """\
-  const matchesOrigin = (rawUrl, expectedOrigin) => {
-    if (!rawUrl || !expectedOrigin) return false;
-    try {
-      const actual = new URL(String(rawUrl));
-      const expected = new URL(String(expectedOrigin));
-      if (actual.username || actual.password) return false;
-      if (actual.protocol !== expected.protocol) return false;
-      const actualHost = actual.hostname.toLowerCase().replace(/\\.+$/, '');
-      const expectedHost = expected.hostname.toLowerCase().replace(/\\.+$/, '');
-      if (!actualHost || actualHost !== expectedHost) return false;
-      const defaultPort = expected.protocol === 'https:' ? '443' : '80';
-      return (actual.port || defaultPort) === (expected.port || defaultPort);
-    } catch (_) {
-      return false;
-    }
-  };
-"""
-
-_JS_COOKIE_HEADER = """\
-  const buildCookieHeader = (cookies, url) => {
-    if (!url) {
-      return (cookies || [])
-        .filter((c) => c && c.name && c.value)
-        .map((c) => `${c.name}=${c.value}`)
-        .join('; ');
-    }
-    let parsed;
-    try {
-      parsed = new URL(String(url));
-    } catch (_) {
-      return '';
-    }
-    const requestHost = (parsed.hostname || '').toLowerCase().replace(/\\.+$/, '');
-    if (!requestHost) return '';
-    const requestPath = parsed.pathname || '/';
-    const isHttps = parsed.protocol === 'https:';
-    const nowSec = Date.now() / 1000;
-    const pairs = [];
-    for (const c of (cookies || [])) {
-      if (!c || !c.name || !c.value) continue;
-      if (typeof c.expires === 'number' && !Number.isNaN(c.expires) && c.expires > 0 && c.expires <= nowSec) {
-        continue;
-      }
-      const rawDomain = String(c.domain || '');
-      const cookieDomain = rawDomain.toLowerCase().replace(/^\\.+|\\.+$/g, '');
-      if (!cookieDomain) continue;
-      const hostOnly = c.hostOnly === true || (c.hostOnly == null && !rawDomain.startsWith('.'));
-      const hostMatch = hostOnly
-        ? requestHost === cookieDomain
-        : (requestHost === cookieDomain || requestHost.endsWith('.' + cookieDomain));
-      let cookiePath = String(c.path || '/');
-      if (!cookiePath.startsWith('/')) cookiePath = '/';
-      const pathMatch = (
-        requestPath === cookiePath
-        || (cookiePath.endsWith('/') && requestPath.startsWith(cookiePath))
-        || (requestPath.startsWith(cookiePath) && requestPath[cookiePath.length] === '/')
-      );
-      const secureMatch = !c.secure || isHttps;
-      if (hostMatch && pathMatch && secureMatch) {
-        pairs.push(`${c.name}=${c.value}`);
-      }
-    }
-    return pairs.join('; ');
-  };
-"""
-
 
 def _extract_valid_cookies(payload: dict[str, Any], *, op: str) -> list[dict[str, Any]]:
     cookies = payload.get("cookies")

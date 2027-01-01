@@ -1,17 +1,28 @@
-"""Blackboard cookie cache + RFC 6265 origin filtering over one browser session.
+"""Blackboard cookie cache + RFC 6265 origin filtering over one cookie source.
 
-``document.cookie`` misses ``HttpOnly`` cookies, so cookies come via CDP ``Network.getCookies``
-from the same ego-browser session that navigates (never a second browser's cookie jar).
+``document.cookie`` misses ``HttpOnly`` cookies, so cookies come from a ``CookieProvider``:
+in production the ego-browser session reading them via CDP ``Network.getCookies``. The store
+depends only on the protocol, so tests (or other runtimes) can supply any cookie source.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
-from .browser_backend import BrowserSession, BrowserUnavailable
+from .browser_backend import BrowserUnavailable
+
+
+class CookieProvider(Protocol):
+    """The one thing ``CookieStore`` needs from a runtime: read cookies, then close."""
+
+    backend: str
+
+    def cookies(self, urls: list[str] | None = None) -> list[dict[str, Any]]: ...
+
+    def close(self) -> None: ...
 
 
 def _is_expired(cookie: dict[str, Any], now: float) -> bool:
@@ -35,13 +46,13 @@ def _cookie_key(cookie: dict[str, Any]) -> tuple[str, str, str]:
 
 
 class CookieStore:
-    """Cookie cache from the session's browser backend, filtered per request URL (no all-origins header).
+    """Cookie cache from a ``CookieProvider``, filtered per request URL (no all-origins header).
 
     ``domains`` names the origins whose cookies are read (the site's ``cookie_origins()``).
     """
 
-    def __init__(self, browser: BrowserSession, *, domains: tuple[str, ...]) -> None:
-        self._browser = browser
+    def __init__(self, source: CookieProvider, *, domains: tuple[str, ...]) -> None:
+        self._browser = source
         self.domains = tuple(domains)
         self._cached: list[dict[str, Any]] | None = None
         self._cache_at: float = 0.0
@@ -70,15 +81,6 @@ class CookieStore:
             self._cached = None
             self._cached = self._fetch_raw()
             self._cache_at = time.time()
-
-    def cached_cookie_header(self, url: str) -> str | None:
-        """Return the filtered header from the current cache without fetching, or ``None`` if cold."""
-        if not url:
-            raise ValueError("cached_cookie_header requires the request URL")
-        cached = self._cached
-        if cached is None:
-            return None
-        return self._filtered_header(url, cached)
 
     def update(self, cookies: list[dict[str, Any]]) -> None:
         """Inject a freshly captured CDP cookie snapshot into the cache."""

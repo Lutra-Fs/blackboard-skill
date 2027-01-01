@@ -48,7 +48,7 @@ def test_missing_cookies_only_block_protected_blackboard_requests():
 
 
 def test_cookie_read_failure_is_a_dependency_not_authentication():
-    browser = MagicMock(backend='ego')
+    browser = MagicMock(spec=['cookies', 'close'], backend='ego')
     browser.cookies.side_effect = RuntimeError('fixture transport failure')
     cookies = CookieStore(browser, domains=EXAMPLE_SITE.cookie_origins())
     fetcher = HttpFetcher(cookie_store=cookies, auth_origin=ORIGIN)
@@ -56,24 +56,23 @@ def test_cookie_read_failure_is_a_dependency_not_authentication():
         fetcher.fetch_json(API)
 
 
-def test_session_uses_cookies_without_a_login_navigation():
-    browser = MagicMock()
+def test_session_reads_cookies_through_the_injected_provider():
+    browser = MagicMock(spec=['cookies', 'close'], backend='fixture')
     browser.cookies.return_value = [{
         'name': 'fixture-cookie', 'value': 'fixture',
         'domain': 'learn.example.edu', 'path': '/', 'secure': True,
     }]
     mock = ScriptedTransport(mock_response(401))
-    with patch.object(service, 'BrowserSession', return_value=browser), \
+    with patch.object(service, 'BrowserSession', side_effect=AssertionError('the injected provider must win')), \
             patch.object(service, 'HttpFetcher', partial(HttpFetcher, transport=mock.transport)):
-        session = service.Session('_1_1', BrowserOptions(), site_config=EXAMPLE_SITE)
+        session = service.Session('_1_1', BrowserOptions(), site_config=EXAMPLE_SITE, cookie_provider=browser)
         _, fetcher = session.transport()
+        assert session.browser is browser and session.cookies._browser is browser
         try:
             with pytest.raises(SessionRequired):
                 fetcher.fetch_json(API)
             request, = mock.requests
             assert request.headers.get('Cookie') == 'fixture-cookie=fixture'
-            browser.open_and_poll_cookies.assert_not_called()
-            browser.open_and_poll_json.assert_not_called()
         finally:
             session.close()
     browser.close.assert_called_once()
@@ -81,7 +80,7 @@ def test_session_uses_cookies_without_a_login_navigation():
 
 @pytest.mark.parametrize('failure', [False, True])
 def test_raw_request_cleans_up_its_own_group(failure):
-    browser = MagicMock()
+    browser = MagicMock(spec=['cookies', 'close'])
     fetcher = MagicMock()
     if failure:
         fetcher.fetch_json.side_effect = SessionRequired('fixture auth failure')

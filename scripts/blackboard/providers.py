@@ -39,7 +39,7 @@ from .resource_store import (
     record_stage_evidence,
     stable_url,
 )
-from .safe_fetch import cdn_path_key, filename_from_content_disposition
+from .safe_fetch import FetchError, cdn_path_key, filename_from_content_disposition
 from .site_config import SiteConfig
 from .sync_models import Attachment, Page
 from .url_policy import (
@@ -55,7 +55,6 @@ if TYPE_CHECKING:
     from .runtime import CommandRunner
 
 
-_AUTH_TIMEOUT_SECONDS = 2.0
 _PROBE_WORKERS = 3
 _PANOPTO_WORKERS = 3
 
@@ -96,7 +95,7 @@ class FetchContext:
     """Per-fetch context handed to the provider hooks.
 
     ``session_factory`` lazily returns the (possibly caller-owned) ``Session``; only
-    browser-backed downloads and live Panopto expansion use it. Offline planning never opens a browser.
+    authenticated downloads and live Panopto expansion use it. Offline planning never opens one.
     The ``panopto_*`` and ``attachment_probes`` fields are provider-private caches.
     """
     root: Path
@@ -138,7 +137,7 @@ class Provider:
     """Per-kind acquisition knowledge; see the module docstring."""
 
     kind: str
-    #: Stateless HTTP/subprocess kinds may download in worker threads; browser-backed kinds stay sequential.
+    #: Stateless HTTP/subprocess kinds may download in worker threads; session-bound kinds stay sequential.
     supports_concurrent_download: bool = False
     #: The kind's item list is completed live (``expand``) before anything is built.
     has_dynamic_discovery: bool = False
@@ -147,7 +146,7 @@ class Provider:
 
     def plan(self, root: Path, state: ArchiveState, tree: dict[str, Any],
              pages: list[Page], site: SiteConfig) -> list[StaticResource]:
-        """Offline enumeration from the published tree; no browser or network."""
+        """Offline enumeration from the published tree; no session or network."""
         raise NotImplementedError
 
     def configured(self, ctx: FetchContext) -> bool:
@@ -472,10 +471,8 @@ class ReadingListProvider(Provider):
         tool = resource['source']
         fmt = resource['metadata']['format']
         def export(stage: Path) -> dict[str, Any]:
-            session = ctx.session_factory()
-            browser, fetcher = session.transport()
-            return rl.export_reading_list(browser, fetcher, replace(tool, course_root=stage),
-                                          wait_seconds=2, retry_count=2, formats=(fmt,),
+            _, fetcher = ctx.session_factory().transport()
+            return rl.export_reading_list(fetcher, replace(tool, course_root=stage), formats=(fmt,),
                                           site_config=ctx.site,
                                           resolved_cache=ctx.reading_list_resolved)
         return export
@@ -582,7 +579,8 @@ class PanoptoProvider(Provider):
         """Dynamic course-menu discovery for recordings the tree cannot list.
 
         Reuses a cached discovery run's recorded links, otherwise walks the course
-        menu live and persists the outcome as its own ``panopto-discovery`` resource.
+        menu live over HTTP (archived tools, else the course menu) and persists the
+        outcome as its own ``panopto-discovery`` resource.
         """
         results: list[dict[str, Any]] = []
         links = {item['url']: item['source'] for item in seeds}
@@ -594,7 +592,7 @@ class PanoptoProvider(Provider):
             url = catalog[key]['url']
             links.setdefault(url, pan.PanoptoLink(url, course_root=ctx.root))
         # A selected attachment (or a decided recording) must not trigger dynamic menu discovery:
-        # discovery is a network operation, gated before creating a state record or opening the browser.
+        # discovery is a network operation, gated before creating a state record or a session.
         need_discovery = not selected or discovery_key in selected or bool(selected_panopto - set(decisions))
         discovery_decision = decisions.get(discovery_key)
         if discovery_decision:
@@ -614,16 +612,10 @@ class PanoptoProvider(Provider):
                     attempt = discovery_db.start(discovery_key, ctx.snapshot)
                     try:
                         session = ctx.session_factory()
-                        browser, fetcher = session.transport()
-                        cookie_store = getattr(fetcher, 'cookie_store', None)
+                        _, fetcher = session.transport()
                         discovered = pan.discover_course_menu_panopto_links(
-                            ctx.root, browser, wait_seconds=2, retry_count=2,
-                            course_id=ctx.tree['course_id'], pages=ctx.pages, site_config=ctx.site,
-                            fetcher=fetcher, cookie_store=cookie_store)
-                        if discovered and not pan.supports_inline_cookie_capture(browser, cookie_store):
-                            refresh = getattr(session, 'refresh_credentials', None)
-                            if callable(refresh):
-                                refresh()
+                            ctx.root, fetcher, course_id=ctx.tree['course_id'], pages=ctx.pages,
+                            site_config=ctx.site)
                         for link in discovered:
                             links.setdefault(pan.canonical_viewer_url(link.url, site_config=ctx.site), link)
                         discovery_db.finish(attempt, 'complete', {
@@ -649,39 +641,36 @@ class PanoptoProvider(Provider):
         return [_record('panopto', url, link) for url, link in links.items()], results
 
     def bootstrap_auth(self, ctx: FetchContext, link: pan.PanoptoLink) -> None:
-        """Mint Panopto cookies once: over the HTTP LTI launch when an archived tool exists, else in the browser.
+        """Mint Panopto cookies once, purely over the HTTP LTI launch.
 
-        An archived Panopto LTI tool is replayed over HTTP first (``lti_http``), which merges
-        the minted cookies into the session's cookie store; only when that fails or yields no
-        Panopto cookies does one ego-browser subprocess poll cookies instead, for at most
-        ``_AUTH_TIMEOUT_SECONDS`` (``SessionRequired`` propagates).
+        The archived Panopto tools in ``ctx.pages`` are replayed first; when none are
+        archived, the course menu is queried live and those tools are replayed instead.
+        ``launch_lti_http`` merges the minted cookies into the session's cookie store; if
+        no launch yields Panopto cookies, the session has expired (``SessionRequired``).
         """
         if ctx.panopto_bootstrapped:
             return
         ctx.panopto_bootstrapped = True
+        if not ctx.site.panopto_origin:
+            raise RuntimeError('Panopto auth bootstrap requires a configured Panopto origin')
         session = ctx.session_factory()
-        browser, fetcher = session.transport()
+        _, fetcher = session.transport()
         cookie_store = getattr(fetcher, 'cookie_store', None)
         if cookie_store is None:
             raise RuntimeError('Panopto auth bootstrap requires the session cookie store')
-        tools = pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)
-        target_url = tools[0]['href'] if tools else link.url
-        match_url = pan.delivery_info_url(ctx.site)
-        if tools and ctx.site.panopto_origin:
+        tool_urls = [tool['href'] for tool in pan.archived_panopto_tools(ctx.pages, site_config=ctx.site)]
+        if not tool_urls and ctx.tree.get('course_id'):
+            tool_urls = [
+                tool['href'] for tool in pan._discover_course_menu_panopto_tools_http(
+                    fetcher, course_id=ctx.tree['course_id'], site_config=ctx.site)
+            ]
+        try:
             minted = pan.bootstrap_cookies_http(
-                tools[0]['href'], fetcher=fetcher, site_config=ctx.site, cookie_store=cookie_store,
-            )
-            if minted:
-                return
-        cookies = browser.open_and_poll_cookies(
-            target_url,
-            list(cookie_store.domains),
-            match_url=match_url,
-            previous_header=cookie_store.cached_cookie_header(match_url),
-            timeout_seconds=_AUTH_TIMEOUT_SECONDS,
-            poll_interval_seconds=pan.POLL_INTERVAL_SECONDS,
-        )
-        cookie_store.update(cookies)
+                tool_urls, fetcher=fetcher, site_config=ctx.site, cookie_store=cookie_store)
+        except (pan.lti_http.LtiHttpError, FetchError):
+            minted = []
+        if not minted:
+            raise SessionRequired('Panopto session expired; sign in to Blackboard and re-run')
 
     def fetch_with_bootstrap(self, ctx: FetchContext, link: pan.PanoptoLink) -> dict[str, Any]:
         """Fetch one Panopto recording over HTTP, bootstrapping auth at most once per run."""
@@ -704,7 +693,7 @@ class PanoptoProvider(Provider):
         """Prefetch delivery payloads concurrently over Keep-Alive connections.
 
         The first pending recording goes through ``fetch_with_bootstrap`` (a main-thread
-        browser hop when cookies are missing); the rest fan out over the HTTP fetcher.
+        LTI bootstrap when cookies are missing); the rest fan out over the HTTP fetcher.
         """
         pending = [item for item in items if self._download_pending(db, ctx, item)]
         if len(pending) < 2:
@@ -883,7 +872,7 @@ def plan_resources(root: Path, state: ArchiveState, tree: dict[str, Any], pages:
 
 def plan_catalog(root: Path, state: ArchiveState, tree: dict[str, Any], pages: list[Page], site: SiteConfig,
                 kinds: Iterable[str] | None = None, *, resources: list[StaticResource] | None = None) -> list[dict[str, Any]]:
-    """Enumerate archived resources without browser, authentication or network."""
+    """Enumerate archived resources without authentication or network."""
     resources = resources if resources is not None else plan_resources(root, state, tree, pages, site, kinds)
     catalog: list[dict[str, Any]] = [{'resource_id': item['resource_id'], 'kind': item['kind'], 'url': item['url'], 'metadata': item['metadata']}
                                     for item in resources]

@@ -118,7 +118,7 @@ class AgentRecoveryTests(unittest.TestCase):
         self.publish()
         key = self.failed_resource('panopto', self.site.panopto_origin +
                                    '/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000001')
-        browser = MagicMock()
+        browser = MagicMock(spec=['cookies', 'close'])
         fetcher = MagicMock(cookie_store=None)
         fetcher.post_form_json.return_value = {'Delivery': {'AvailableCaptions': []}}
         session = SimpleNamespace(transport=lambda: (browser, fetcher), close=MagicMock())
@@ -129,8 +129,8 @@ class AgentRecoveryTests(unittest.TestCase):
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload['data']['results'][0]['resource_id'], key)
         fetcher.post_form_json.assert_called_once()
-        browser.open.assert_not_called()
-        browser.open_and_poll_cookies.assert_not_called()
+        browser.method_calls == [] or self.assertEqual(
+            [name for name, _a, _k in browser.method_calls], ['cookies'])
         session.close.assert_called_once()
 
     def test_post_discovery_failure_always_closes_owned_session(self):

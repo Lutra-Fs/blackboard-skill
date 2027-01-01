@@ -272,20 +272,21 @@ class SiteGeneralizationTests(unittest.TestCase):
     def test_custom_session_reuses_authenticated_browser(self):
         for site in (CUSTOM, EXAMPLE_SITE):
             with self.subTest(origin=site.origin):
-                fake_browser = MagicMock()
+                fake_browser = MagicMock(spec=["cookies", "close", "backend"])
+                fake_browser.backend = "ego"
                 with patch.object(svc, "BrowserSession", return_value=fake_browser):
                     session = svc.Session("_1_1", BrowserOptions(), site_config=site)
                     browser, fetcher = session.transport()
                     self.assertIs(browser, fake_browser)
                     self.assertIs(fetcher, session.fetcher)
+                    self.assertIs(session.cookies._browser, fake_browser)
                     self.assertEqual(session.transport(), (browser, fetcher))
-                    fake_browser.open_and_poll_cookies.assert_not_called()
-                    fake_browser.open_and_poll_json.assert_not_called()
+                    self.assertEqual(fake_browser.method_calls, [])
                     session.close()
                     fake_browser.close.assert_called_once()
 
     def test_custom_session_profile_includes_origin_port(self):
-        fake_browser = MagicMock()
+        fake_browser = MagicMock(spec=["cookies", "close", "backend"])
         fake_browser.session = "custom-session"
         fake_browser.backend = "ego"
         with patch.object(svc, "BrowserSession", return_value=fake_browser) as browser_ctor:

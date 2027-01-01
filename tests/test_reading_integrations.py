@@ -7,9 +7,11 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0,str(SCRIPT_DIR))
+from blackboard.safe_fetch import FetchError
+from blackboard.site_config import SiteConfig
 from blackboard.sync_models import Page
 from blackboard.crawl_policy import evaluate_crawl_completeness
 from blackboard.cookie_store import CookieStore
@@ -124,10 +126,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
                 else:
                     Path(destination).write_text(ris_text, encoding="utf-8")
 
-        class FakeBrowser:
-            pass
-
-        list_url = "https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571"
+        list_url = f"{EXAMPLE_SITE.leganto_origin}/leganto/nui/lists/75083168910001571"
 
         # 1. Direct export_leganto_excel() returns a pure JSON-serializable dict;
         #    the evidence reaches the acquisition through record_stage_evidence.
@@ -177,10 +176,7 @@ class BooksAndToolsStageTests(unittest.TestCase):
                             launch_url="https://learn.example.edu/webapps/blackboard/execute/blti/launchPlacement",
                         )
                         result = reading_lists.export_reading_list(
-                            FakeBrowser(), FakeFetcher(), tool,
-                            wait_seconds=0.01, retry_count=1,
-                            formats=("ris", "xlsx"),
-                            site_config=EXAMPLE_SITE,
+                            FakeFetcher(), tool, formats=("ris", "xlsx"), site_config=EXAMPLE_SITE,
                         )
                         self.assertEqual(json.loads(json.dumps(result)), result)
                         self.assertNotIn("_verified_evidence", json.dumps(result))
@@ -194,54 +190,50 @@ class BooksAndToolsStageTests(unittest.TestCase):
 
 
 class LegantoResolutionTests(unittest.TestCase):
-    """resolve_leganto_list runs navigation and polling in one subprocess; it never sleeps blind."""
+    """``resolve_leganto_list`` replays the LTI launch over HTTP; it never touches a browser."""
 
     LAUNCH_URL = f'{EXAMPLE_SITE.origin}/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_977_1'
-    LIST_URL = 'https://example.leganto.exlibrisgroup.com/leganto/nui/lists/75083168910001571'
+    LIST_URL = 'https://reading.example.edu/leganto/nui/lists/75083168910001571'
 
-    def resolve(self, page, *, cookies=None, **options) -> tuple:
-        """Resolve once against a browser whose single compound poll answers with ``(page, cookies)``."""
-        browser = SimpleNamespace(
-            open_and_poll_json=MagicMock(return_value=(page, cookies)),
-        )
+    def test_resolution_uses_the_launch_transport_and_the_tool_title(self) -> None:
+        site = SiteConfig(origin=EXAMPLE_SITE.origin, leganto_origin='https://reading.example.edu')
+        launched: list[str] = []
+
+        def fake_launch(url, *, site_config, target_origin, cookie_store, transport):
+            launched.append(url)
+            self.assertEqual(target_origin, site.leganto_origin)
+            self.assertIs(cookie_store, store)
+            return SimpleNamespace(final_url=self.LIST_URL, html='', cookies=[])
+
+        store = CookieStore(SimpleNamespace(), domains=site.cookie_origins())
+        tool = reading_lists.ReadingListTool(Path.cwd(), COURSE_ID, self.LAUNCH_URL, title="Week readings")
+        fetcher = SimpleNamespace(cookie_store=store, transport=None)
+        with patch.object(reading_lists.lti_http, "launch_lti_http", side_effect=fake_launch):
+            resolved = reading_lists.resolve_leganto_list(fetcher, tool, site_config=site)
+        self.assertEqual(resolved, (self.LIST_URL, "Week readings", 0))
+        self.assertEqual(launched, [self.LAUNCH_URL])
+
+    def test_unreplayable_handshake_or_missing_list_resolves_nothing(self) -> None:
+        site = SiteConfig(origin=EXAMPLE_SITE.origin, leganto_origin='https://reading.example.edu')
+        store = CookieStore(SimpleNamespace(), domains=site.cookie_origins())
         tool = reading_lists.ReadingListTool(Path.cwd(), COURSE_ID, self.LAUNCH_URL)
-        settings = {'wait_seconds': 2, 'retry_count': 2, 'site_config': EXAMPLE_SITE, **options}
-        resolved = reading_lists.resolve_leganto_list(browser, tool, **settings)
-        return resolved, browser
+        fetcher = SimpleNamespace(cookie_store=store, transport=None)
+        for outcome in (reading_lists.lti_http.LtiHttpError("no form"), FetchError("boom", http_status=500),
+                        SimpleNamespace(final_url=f"{site.leganto_origin}/leganto/nui/course/1", html="", cookies=[])):
+            with self.subTest(outcome=outcome):
+                with patch.object(reading_lists.lti_http, "launch_lti_http", **(
+                        {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome})):
+                    self.assertIsNone(reading_lists.resolve_leganto_list(fetcher, tool, site_config=site))
 
-    def test_settled_launch_resolves_from_one_poll_bounded_by_the_wait_budget(self) -> None:
-        resolved, browser = self.resolve({'url': self.LIST_URL, 'title': 'Week 1 readings', 'citationCount': 3})
-        self.assertEqual(resolved, (self.LIST_URL, 'Week 1 readings', 3))
-        browser.open_and_poll_json.assert_called_once()
-        call = browser.open_and_poll_json.call_args
-        self.assertEqual(call.args[0], self.LAUNCH_URL)
-        self.assertEqual(call.kwargs['timeout_seconds'], 4.0)  # 2 s x 2 retries
-        self.assertEqual(call.kwargs['poll_interval_seconds'], reading_lists.POLL_INTERVAL_SECONDS)
-        self.assertIsNone(call.kwargs['cookie_urls'])  # no store: no cookie capture
-
-    def test_title_falls_back_to_the_tool_and_an_unsettled_launch_resolves_nothing(self) -> None:
-        # A list page without a title falls back to the tool's own title.
-        resolved, browser = self.resolve({'url': self.LIST_URL, 'citationCount': 2})
-        self.assertEqual(resolved, (self.LIST_URL, 'Reading List', 2))
-        browser.open_and_poll_json.assert_called_once()
-        # A launch page that never settles inside the budget yields nothing, still in one subprocess.
-        resolved, browser = self.resolve(None)
-        self.assertIsNone(resolved)
-        browser.open_and_poll_json.assert_called_once()
-        self.assertEqual(browser.open_and_poll_json.call_args.kwargs['timeout_seconds'], 4.0)
-
-    def test_small_wait_scales_the_budget(self) -> None:
-        _resolved, browser = self.resolve(None, wait_seconds=0.1, retry_count=1)
-        self.assertEqual(browser.open_and_poll_json.call_args.kwargs['timeout_seconds'], 0.1)
-
-    def test_captured_cookies_are_injected_into_the_store_and_scoped_to_its_domains(self) -> None:
-        leganto = {'name': 'leg_sid', 'value': 'v1', 'domain': 'example.leganto.exlibrisgroup.com',
-                   'path': '/', 'secure': True}
-        store = CookieStore(SimpleNamespace(), domains=EXAMPLE_SITE.cookie_origins())
-        resolved, browser = self.resolve(
-            {'url': self.LIST_URL, 'title': 'Week 1 readings', 'citationCount': 4},
-            cookies=[leganto], cookie_store=store,
-        )
-        self.assertEqual(resolved, (self.LIST_URL, 'Week 1 readings', 4))
-        self.assertEqual(browser.open_and_poll_json.call_args.kwargs['cookie_urls'], list(store.domains))
-        self.assertEqual(store.cached_cookie_header(self.LIST_URL), 'leg_sid=v1')
+    def test_no_cookie_store_or_unconfigured_origin_resolves_nothing(self) -> None:
+        site = SiteConfig(origin=EXAMPLE_SITE.origin, leganto_origin='https://reading.example.edu')
+        store = CookieStore(SimpleNamespace(), domains=site.cookie_origins())
+        tool = reading_lists.ReadingListTool(Path.cwd(), COURSE_ID, self.LAUNCH_URL)
+        with patch.object(reading_lists.lti_http, "launch_lti_http", side_effect=AssertionError("must not launch")):
+            self.assertIsNone(reading_lists.resolve_leganto_list(
+                SimpleNamespace(cookie_store=None, transport=None), tool, site_config=site))
+            self.assertIsNone(reading_lists.resolve_leganto_list(
+                SimpleNamespace(cookie_store=store, transport=None), tool, site_config=SiteConfig(origin=EXAMPLE_SITE.origin)))
+        # A fetcher that exposes no HTTP transport fail-closes before any launch.
+        with patch.object(reading_lists.lti_http, "launch_lti_http", side_effect=AssertionError("must not launch")):
+            self.assertIsNone(reading_lists.resolve_leganto_list(SimpleNamespace(cookie_store=store), tool, site_config=site))

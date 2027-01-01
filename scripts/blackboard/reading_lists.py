@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,12 +20,10 @@ from .sync_models import Page
 from .url_policy import is_blackboard_url, is_leganto_url
 
 if TYPE_CHECKING:
-    from .browser_backend import BrowserSession
     from .cookie_store import CookieStore
     from .safe_fetch import HttpFetcher
 
 
-POLL_INTERVAL_SECONDS = 0.25
 # A Leganto list id embedded in the settled page's HTML (e.g. ``"listId":"<digits>"``) or in
 # a list path the page links to, for tenants whose final URL carries no list route.
 _LEGANTO_LIST_ID_IN_HTML = re.compile(r"""\blistId["']?\s*[:=]\s*["']?(\d{6,})""")
@@ -140,94 +137,31 @@ def iter_archived_reading_list_tools(
     return list(tools.values())
 
 
-def leganto_page_info_script() -> str:
-    return r"""
-(() => JSON.stringify({
-  url: location.href,
-  title: (document.querySelector('#page-title')?.textContent || document.title || '')
-    .replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(),
-  sectionCount: document.querySelectorAll('lg-section h2').length,
-  citationCount: document.querySelectorAll('div[id^="citation-"]').length
-}))()
-"""
-
-
 def resolve_leganto_list(
-    browser: BrowserSession,
+    fetcher: HttpFetcher,
     tool: ReadingListTool,
     *,
-    wait_seconds: float,
-    retry_count: int,
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
-    fetcher: HttpFetcher | None = None,
 ) -> tuple[str, str, int] | None:
-    """Resolve the LTI launch to its list: over HTTP first, else in one ego-browser subprocess.
+    """Resolve the LTI launch to its list purely over HTTP.
 
-    With ``fetcher`` and ``cookie_store``, the launch is replayed over HTTP (``lti_http``)
-    and a list id in the final URL or the settled HTML resolves the list without a browser;
-    otherwise the browser settles the launch (``SessionRequired`` propagates).
-
-    Polls every ``POLL_INTERVAL_SECONDS`` within ``wait_seconds * retry_count`` (no sleep
-    after the last read). With ``cookie_store``, the LTI-minted Leganto session cookie is
-    captured and injected in the same script.
+    ``launch_lti_http`` replays the launch (merging the minted Leganto cookie into the
+    store); the list id comes from the final URL or the settled HTML. ``SessionRequired``
+    propagates; an unreplayable handshake or a page without a list id yields ``None``.
     """
-    if fetcher is not None and cookie_store is not None and site_config.leganto_origin:
-        resolved = _resolve_leganto_list_http(tool, fetcher, site_config=site_config, cookie_store=cookie_store)
-        if resolved is not None:
-            return resolved
-    budget = wait_seconds * max(1, retry_count)
-    leganto_origin = json.dumps(site_config.leganto_origin or "")
-    ready_js = (
-        "(info) => {"
-        " if (!info || !info.url) return false;"
-        f" const legantoOrigin = {leganto_origin};"
-        " if (!legantoOrigin || !matchesOrigin(info.url, legantoOrigin)) return false;"
-        " try {"
-        "  return /\\/leganto\\/nui\\/lists\\/(\\d+)(?:\\/|$)/.test(new URL(String(info.url)).pathname);"
-        " } catch (_) { return false; }"
-        "}"
-    )
-    cookie_urls = list(cookie_store.domains) if cookie_store is not None else None
-    info, cookies = browser.open_and_poll_json(
-        tool.launch_url,
-        leganto_page_info_script(),
-        ready_js=ready_js,
-        timeout_seconds=budget,
-        poll_interval_seconds=POLL_INTERVAL_SECONDS,
-        cookie_urls=cookie_urls,
-    )
-    if not isinstance(info, dict):
+    store = cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
+    if store is None or not site_config.leganto_origin:
         return None
-    current_url = str(info.get("url") or "")
-    if not leganto_list_id(current_url, site_config=site_config):
-        return None
-    if cookie_store is not None and cookies is not None:
-        cookie_store.update(cookies)
-    return current_url, str(info.get("title") or tool.title), int(info.get("citationCount") or 0)
-
-
-def _resolve_leganto_list_http(
-    tool: ReadingListTool,
-    fetcher: HttpFetcher,
-    *,
-    site_config: SiteConfig,
-    cookie_store: CookieStore,
-) -> tuple[str, str, int] | None:
-    """Pure-HTTP LTI launch → list URL; ``None`` when the browser must take over.
-
-    ``SessionRequired`` propagates (never masked by a fallback); ``LtiHttpError`` or a settled
-    page without a list id means the browser resolves the launch instead.
-    """
     try:
         result = lti_http.launch_lti_http(
             tool.launch_url,
             site_config=site_config,
             target_origin=site_config.leganto_origin or "",
-            cookie_store=cookie_store,
+            cookie_store=store,
             transport=lti_http.transport_for(fetcher),
         )
-    except lti_http.LtiHttpError:
+    except (lti_http.LtiHttpError, FetchError):
         return None
     list_url = leganto_list_url_for(result.final_url, result.html, site_config=site_config)
     if not list_url:
@@ -271,12 +205,9 @@ def export_leganto_excel(
 
 
 def export_reading_list(
-    browser: BrowserSession,
     fetcher: HttpFetcher,
     tool: ReadingListTool,
     *,
-    wait_seconds: float,
-    retry_count: int,
     formats: tuple[str, ...] = ("ris", "xlsx"),
     site_config: SiteConfig,
     resolved_cache: dict[str, tuple[str, str, int]] | None = None,
@@ -286,13 +217,9 @@ def export_reading_list(
     if cached is not None:
         resolved = cached
     else:
-        cookie_store = getattr(fetcher, "cookie_store", None)
-        # The LTI launch mints the Leganto session cookie (over HTTP, else inside the
-        # browser subprocess); the store captures it so the RIS/Excel downloads carry it.
-        resolved = resolve_leganto_list(
-            browser, tool, wait_seconds=wait_seconds, retry_count=retry_count,
-            site_config=site, cookie_store=cookie_store, fetcher=fetcher,
-        )
+        # The HTTP LTI launch mints the Leganto session cookie into the store, so the
+        # RIS/Excel downloads carry it.
+        resolved = resolve_leganto_list(fetcher, tool, site_config=site)
         if not resolved:
             return {"course_id": tool.course_id, "status": "failed", "reason": "leganto-list-not-resolved"}
         if resolved_cache is not None:
@@ -320,7 +247,7 @@ def export_reading_list(
         excel_path = out_dir / safe_artifact_name(f"{code}-reading-list.xlsx", fallback="reading-list.xlsx")
         return export_leganto_excel(fetcher, list_url, excel_path, site_config=site)
 
-    # The HTTP fetcher + Leganto cookie downloads RIS directly (no browser navigation).
+    # The HTTP fetcher carries the Leganto cookie straight to the RIS export.
     out_dir.mkdir(parents=True, exist_ok=True)
     temporary = out_path.with_name(out_path.name + ".part")
     temporary.unlink(missing_ok=True)

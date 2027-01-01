@@ -1,8 +1,9 @@
-"""ego-browser is the sole browser backend.
+"""ego-browser is the sole browser backend, and its only job is reading cookies.
 
 Every test here drives :class:`BrowserSession` through fakes at the single
 subprocess seam (``_run_cli`` / the ``CommandRunner``), so no ego-browser
-binary, daemon, or network is ever touched.
+binary, daemon, or network is ever touched. There is no navigation or polling
+engine to test: the browser is a ``CookieProvider`` and nothing more.
 """
 from __future__ import annotations
 
@@ -153,38 +154,14 @@ class MarkerAndErrorTests(unittest.TestCase):
                 self._session().cookies(["https://learn.example.edu/"])
             self.assertIn("produced no result marker", str(ctx.exception))
 
-    def _open_task_space(self, session: BrowserSession) -> None:
-        session.open_and_poll_json(
-            "https://learn.example.edu/",
-            "() => ({ready: true})",
-            ready_js="(v) => Boolean(v && v.ready)",
-            timeout_seconds=1.0,
-        )
-
-    def test_close_finishes_task_and_swallows_errors(self) -> None:
-        poll_ok = _result(0, '__BB_RESULT__ {"ok": true, "settled": true, "value": {"ready": true}, "cookies": null}\n', "")
-        fake = _FakeCli([poll_ok, _result(1, "", "space gone")])
+    def test_context_manager_closes_on_exit_and_swallows_close_errors(self) -> None:
+        fake = _FakeCli([_cookies_result([{"name": "BbRouter", "value": "bb"}]), _result(1, "", "space gone")])
         with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
-            session = self._session()
-            self._open_task_space(session)
-            session.close()  # must not raise
-        self.assertEqual(len(fake.calls), 2)
-        close_call = fake.calls[1]
-        self.assertIn("task.finish({keep: []})", close_call["input_text"])
-        self.assertNotIn('task.page("p1")', close_call["input_text"])
-        self.assertEqual(close_call["timeout"], 30)
-
-    def test_close_is_idempotent(self) -> None:
-        poll_ok = _result(0, '__BB_RESULT__ {"ok": true, "settled": true, "value": {"ready": true}, "cookies": null}\n', "")
-        fake = _FakeCli([poll_ok, _result(0, '__BB_RESULT__ {"ok": true}\n', "")])
-        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
-            session = self._session()
-            self._open_task_space(session)
-            session.close()
-            session.close()
-        self.assertEqual(len(fake.calls), 2)
-        self.assertIn("task.finish({keep: []})", fake.calls[1]["input_text"])
-        self.assertNotIn('task.page("p1")', fake.calls[1]["input_text"])
+            with BrowserSession(session="t") as session:
+                session.cookies(["https://learn.example.edu/"])
+        # The cookie read finished its task space inline, so close is a silent no-op.
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("task.finish({keep: []})", fake.calls[0]["input_text"])
 
     def test_close_unused_session_runs_no_subprocess(self) -> None:
         fake = _FakeCli([])
@@ -206,48 +183,6 @@ class MarkerAndErrorTests(unittest.TestCase):
     def test_close_without_the_cli_is_a_silent_noop(self) -> None:
         with _ego_tool(None):
             self._session().close()  # must not raise
-
-    def test_cookie_only_flow_finishes_inline_in_one_subprocess(self) -> None:
-        fake = _FakeCli([_cookies_result([{"name": "BbRouter", "value": "bb"}])])
-        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
-            session = self._session()
-            cookies = session.cookies(["https://learn.example.edu/"])
-            session.close()
-        self.assertEqual(cookies, [{"name": "BbRouter", "value": "bb"}])
-        self.assertEqual(len(fake.calls), 1)
-        script = fake.calls[0]["input_text"]
-        self.assertIn("finally", script)
-        self.assertIn("task.finish({keep: []})", script)
-
-    def test_cookies_after_open_poll_defers_finish_to_close(self) -> None:
-        poll_ok = _result(0, '__BB_RESULT__ {"ok": true, "settled": true, "value": {"ready": true}, "cookies": null}\n', "")
-        cookie_ok = _cookies_result([{"name": "BbRouter", "value": "bb"}])
-        close_ok = _result(0, '__BB_RESULT__ {"ok": true}\n', "")
-        fake = _FakeCli([poll_ok, cookie_ok, close_ok])
-        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
-            session = self._session()
-            self._open_task_space(session)
-            cookies = session.cookies(["https://learn.example.edu/"])
-            session.close()
-        self.assertEqual(cookies, [{"name": "BbRouter", "value": "bb"}])
-        self.assertEqual(len(fake.calls), 3)
-        self.assertNotIn("task.finish({keep: []})", fake.calls[1]["input_text"])
-        self.assertIn("task.finish({keep: []})", fake.calls[2]["input_text"])
-        self.assertNotIn('task.page("p1")', fake.calls[2]["input_text"])
-
-    def test_cookies_mid_subprocess_failure_still_runs_close_cleanup(self) -> None:
-        fake = _FakeCli([
-            _result(1, "", "subprocess crashed"),
-            _result(0, '__BB_RESULT__ {"ok": true}\n', ""),
-        ])
-        with _ego_tool(), patch.object(browser_backend, "_run_cli", side_effect=fake):
-            session = self._session()
-            with self.assertRaises(RuntimeError):
-                session.cookies(["https://learn.example.edu/"])
-            session.close()
-        self.assertEqual(len(fake.calls), 2)
-        self.assertIn("task.finish({keep: []})", fake.calls[1]["input_text"])
-        self.assertNotIn('task.page("p1")', fake.calls[1]["input_text"])
 
 
 class EgoCookieTests(unittest.TestCase):

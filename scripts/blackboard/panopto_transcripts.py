@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -24,12 +23,10 @@ from .site_config import SiteConfig
 from .url_policy import is_blackboard_url, is_panopto_url
 
 if TYPE_CHECKING:
-    from .browser_backend import BrowserSession
     from .cookie_store import CookieStore
     from .safe_fetch import HttpFetcher
 
 
-POLL_INTERVAL_SECONDS = 0.25
 # A Panopto folder id as a URL parameter (query or fragment) is an opaque bounded token;
 # in HTML only a GUID-shaped ``folderID`` is trusted.
 _FOLDER_ID_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -215,65 +212,6 @@ def archived_panopto_tools(
     return list(tools.values())
 
 
-def panopto_page_info_script() -> str:
-    return """
-(() => {
-  const links = [];
-  const seen = new Set();
-  const push = (a) => {
-    if (!a?.href) return;
-    if (!/\\/Panopto\\/Pages\\/(Viewer|Embed)\\.aspx/.test(a.href)) return;
-    const url = new URL(a.href, location.href);
-    if (!url.searchParams.get('id') && !url.searchParams.get('tid')) return;
-    const href = url.href;
-    if (seen.has(href)) return;
-    seen.add(href);
-    links.push({ text: (a.textContent || '').replace(/\\s+/g, ' ').trim(), href });
-  };
-  for (const selector of [
-    '#listViewContainer tbody > tr a.detail-title',
-    '#detailsTable tbody > tr a.detail-title',
-    '#thumbnailGrid > li a.detail-title',
-    'a.detail-title',
-    'a[href*="/Panopto/Pages/Viewer.aspx"]',
-    'a[href*="/Panopto/Pages/Embed.aspx"]'
-  ]) {
-    document.querySelectorAll(selector).forEach(push);
-  }
-  const iframes = [...document.querySelectorAll('iframe')].map(f => f.src).filter(Boolean);
-  return JSON.stringify({
-    url: location.href,
-    title: document.title || '',
-    text: (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1200),
-    iframes,
-    links
-  });
-})()
-"""
-
-
-def _page_links(info: dict[str, Any], root: Path, *, site_config: SiteConfig) -> list[PanoptoLink]:
-    site = site_config
-    links: dict[str, PanoptoLink] = {}
-    current_url = str(info.get("url") or "")
-    if is_viewer_url(current_url, site_config=site):
-        add_unique_link(links, PanoptoLink(
-            current_url,
-            course_root=root,
-            link_title=info.get("title"),
-            source_type="course-menu-current-viewer",
-        ), site_config=site)
-    for item in info.get("links") or []:
-        add_unique_link(links, PanoptoLink(
-            item.get("href") or "",
-            course_root=root,
-            link_title=item.get("text") or None,
-            page_title=info.get("title") or None,
-            source_type="course-menu-recordings",
-        ), site_config=site)
-    return list(links.values())
-
-
 class _CourseMenuAnchorParser(HTMLParser):
     """Extract ``(text, raw_href)`` pairs from ``<a>`` elements in classic course-menu HTML."""
 
@@ -419,30 +357,22 @@ def _discover_course_menu_panopto_tools_http(
     return panopto_tools
 
 
-def supports_inline_cookie_capture(browser: Any, cookie_store: Any) -> bool:
-    """Return True when ``browser`` and ``cookie_store`` support inline LTI cookie capture."""
-    return (
-        callable(getattr(browser, "open_and_poll_json", None))
-        and cookie_store is not None
-        and hasattr(cookie_store, "domains")
-        and callable(getattr(cookie_store, "update", None))
-    )
-
-
 def _resolve_panopto_tool_links_http(
     fetcher: HttpFetcher,
     root: Path,
     tool_url: str,
     *,
     site_config: SiteConfig,
-    cookie_store: CookieStore,
-) -> list[PanoptoLink] | None:
-    """Pure-HTTP LTI launch → folder listing; ``None`` when the browser must take over.
+    cookie_store: CookieStore | None = None,
+) -> list[PanoptoLink]:
+    """Pure-HTTP LTI launch → folder listing; empty when the launch cannot be replayed.
 
-    ``SessionRequired`` propagates (never masked by a fallback); ``LtiHttpError`` and
-    ``FetchError`` mean this tenant's handshake is not replayable over HTTP, and a landing
-    page without a ``folderID`` cannot be listed, so the browser resolves it instead.
+    ``SessionRequired`` propagates (never masked); ``LtiHttpError``/``FetchError`` or a
+    landing page without a ``folderID`` yield no links.
     """
+    cookie_store = effective_cookie_store(fetcher, cookie_store)
+    if cookie_store is None:
+        return []
     try:
         result = lti_http.launch_lti_http(
             tool_url,
@@ -455,145 +385,101 @@ def _resolve_panopto_tool_links_http(
             return [PanoptoLink(result.final_url, course_root=root, source_type="course-menu-current-viewer")]
         folder_id = extract_folder_id(result.final_url, result.html)
         if not folder_id:
-            return None
+            return []
         return fetch_folder_sessions(fetcher, folder_id, root=root, site_config=site_config)
     except (lti_http.LtiHttpError, FetchError):
-        return None
+        return []
 
 
 def bootstrap_cookies_http(
-    tool_url: str,
+    tool_urls: list[str],
     *,
     fetcher: HttpFetcher,
     site_config: SiteConfig,
     cookie_store: CookieStore,
 ) -> list[dict[str, Any]]:
-    """Mint Panopto cookies through the pure-HTTP LTI launch; empty when the browser must bootstrap.
+    """Mint Panopto cookies through the pure-HTTP LTI launch of the first tool that works.
 
-    ``launch_lti_http`` merges the minted cookies into ``cookie_store`` itself. ``SessionRequired``
-    propagates; ``LtiHttpError``/``FetchError`` mean the handshake is not replayable here.
+    ``tool_urls`` are the archived Panopto tools, else the ones discovered from the course
+    menu, so a course without an archived Panopto page still bootstraps over HTTP.
+    ``launch_lti_http`` merges the minted cookies into ``cookie_store`` itself; the first
+    launch that yields any returns them. ``SessionRequired`` propagates; ``LtiHttpError``/
+    ``FetchError`` on every tool mean the handshake is not replayable here.
     """
-    try:
-        result = lti_http.launch_lti_http(
-            tool_url,
-            site_config=site_config,
-            target_origin=site_config.panopto_origin or "",
-            cookie_store=cookie_store,
-            transport=lti_http.transport_for(fetcher),
-        )
-    except (lti_http.LtiHttpError, FetchError):
-        return []
-    return result.cookies
+    for tool_url in tool_urls:
+        try:
+            result = lti_http.launch_lti_http(
+                tool_url,
+                site_config=site_config,
+                target_origin=site_config.panopto_origin or "",
+                cookie_store=cookie_store,
+                transport=lti_http.transport_for(fetcher),
+            )
+        except (lti_http.LtiHttpError, FetchError):
+            continue
+        if result.cookies:
+            return result.cookies
+    return []
+
+
+def effective_cookie_store(
+    fetcher: HttpFetcher, cookie_store: CookieStore | None,
+) -> CookieStore | None:
+    """The explicitly passed store, else the one attached to the fetcher."""
+    return cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
 
 
 def resolve_panopto_tool_links(
-    browser: BrowserSession,
+    fetcher: HttpFetcher,
     root: Path,
-    tool_url: str,
+    launch_url: str,
     *,
-    wait_seconds: float,
-    retry_count: int,
     site_config: SiteConfig,
     cookie_store: CookieStore | None = None,
-    fetcher: HttpFetcher | None = None,
 ) -> list[PanoptoLink]:
-    """Resolve one LTI tool's recording links: over HTTP first, else in one ego-browser subprocess.
+    """Resolve one LTI tool's recording links purely over HTTP.
 
-    With ``fetcher`` and ``cookie_store``, the launch is replayed over HTTP (``lti_http``)
-    and the folder is listed through ``GetSessions``; only an unreplayable handshake or an
-    unlisted landing page falls back to the browser (``SessionRequired`` propagates).
-
-    Reads repeat within ``wait_seconds * retry_count``; no sleep follows the last read.
-    With ``cookie_store``, LTI-minted Panopto cookies are captured and injected inline.
+    The launch is replayed with ``lti_http`` (minting Panopto cookies into the store) and the
+    folder is listed through ``GetSessions``; a direct viewer landing is that one recording.
+    ``SessionRequired`` propagates; an unreplayable handshake or an unlistable landing page
+    yields ``[]``.
     """
-    site = site_config
-    if not is_blackboard_url(tool_url, prefixes=("/webapps/blackboard/",), site_config=site):
+    if not is_blackboard_url(launch_url, prefixes=("/webapps/blackboard/",), site_config=site_config):
         return []
-    if fetcher is not None and cookie_store is not None and site.panopto_origin:
-        http_links = _resolve_panopto_tool_links_http(
-            fetcher, root, tool_url, site_config=site, cookie_store=cookie_store,
-        )
-        if http_links is not None:
-            return http_links
-    budget = wait_seconds * max(1, retry_count)
-    panopto_origin = json.dumps(site.panopto_origin or "")
-    ready_js = (
-        "(data) => {"
-        " if (!data) return false;"
-        " if (Array.isArray(data.links) && data.links.length > 0) return true;"
-        f" const panoptoOrigin = {panopto_origin};"
-        " if (!panoptoOrigin || !matchesOrigin(data.url, panoptoOrigin)) return false;"
-        " try {"
-        "  const parsed = new URL(String(data.url));"
-        "  if (parsed.pathname !== '/Panopto/Pages/Viewer.aspx' && parsed.pathname !== '/Panopto/Pages/Embed.aspx') return false;"
-        "  return Boolean(parsed.searchParams.get('id') || parsed.searchParams.get('tid'));"
-        " } catch (_) { return false; }"
-        "}"
-    )
-    iframe_follow = {
-        "skip_origins": [site.panopto_origin] if site.panopto_origin else [],
-        "allow_origins": [site.panopto_origin] if site.panopto_origin else [],
-        "allow_origin_prefixes": [
-            {"origin": site.origin, "prefixes": ["/webapps/blackboard/execute/blti/"]},
-        ],
-    }
-    can_capture_cookies = cookie_store is not None and supports_inline_cookie_capture(browser, cookie_store)
-    poll_kwargs: dict[str, Any] = {
-        "ready_js": ready_js,
-        "timeout_seconds": budget,
-        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
-        "iframe_follow": iframe_follow,
-    }
-    if can_capture_cookies and cookie_store is not None:
-        poll_kwargs["cookie_urls"] = list(cookie_store.domains)
-    final_info, cookies = browser.open_and_poll_json(
-        tool_url,
-        panopto_page_info_script(),
-        **poll_kwargs,
-    )
-    if not isinstance(final_info, dict):
+    if not site_config.panopto_origin:
         return []
-    if can_capture_cookies and cookie_store is not None and cookies is not None:
-        cookie_store.update(cookies)
-    return _page_links(final_info, root, site_config=site)
+    return _resolve_panopto_tool_links_http(
+        fetcher, root, launch_url, site_config=site_config,
+        cookie_store=effective_cookie_store(fetcher, cookie_store),
+    )
 
 
 def discover_course_menu_panopto_links(
     root: Path,
-    browser: BrowserSession,
+    fetcher: HttpFetcher,
     *,
-    wait_seconds: float,
-    retry_count: int,
     course_id: str,
     pages: list[Page],
     site_config: SiteConfig,
-    fetcher: HttpFetcher | None = None,
     cookie_store: CookieStore | None = None,
 ) -> list[PanoptoLink]:
+    """List recordings behind every Panopto tool the course exposes, purely over HTTP.
+
+    Tools come from the archived ``pages``; when none are archived, the classic course menu
+    and Ultra LTI placements are queried live. Each tool's launch is replayed with ``lti_http``
+    and its folder listed through ``GetSessions``. ``SessionRequired`` propagates.
+    """
     site = site_config
     links: dict[str, PanoptoLink] = {}
-    effective_cookie_store = cookie_store if cookie_store is not None else getattr(fetcher, "cookie_store", None)
-    tools = archived_panopto_tools(pages, site_config=site)
-    if (
-        not tools
-        and fetcher is not None
-        and callable(getattr(fetcher, "fetch_text", None))
-        and callable(getattr(fetcher, "fetch_json", None))
-    ):
-        tools = _discover_course_menu_panopto_tools_http(fetcher, course_id=course_id, site_config=site)
+    tools = archived_panopto_tools(pages, site_config=site) or _discover_course_menu_panopto_tools_http(
+        fetcher, course_id=course_id, site_config=site,
+    )
     for tool in tools:
         href = tool.get("href") or ""
         if not href:
             continue
         for link in resolve_panopto_tool_links(
-            browser,
-            root.resolve(),
-            href,
-            wait_seconds=wait_seconds,
-            retry_count=retry_count,
-            site_config=site,
-            cookie_store=effective_cookie_store,
-            fetcher=fetcher,
+            fetcher, root.resolve(), href, site_config=site, cookie_store=cookie_store,
         ):
             add_unique_link(links, link, site_config=site)
     return list(links.values())
@@ -693,7 +579,7 @@ def fetch_delivery_info(
     """Fetch Panopto delivery metadata and captions via HTTP POST into ``{ok, delivery, captions}``.
 
     Raises ``PanoptoAuthError`` on rejected cookies or a sign-in redirect so callers
-    can run a one-time browser auth bootstrap.
+    can run a one-time HTTP LTI auth bootstrap.
     """
     endpoint = delivery_info_url(site_config)
     policy = lambda url: is_panopto_url(url, site_config=site_config)
