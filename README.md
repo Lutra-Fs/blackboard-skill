@@ -4,7 +4,7 @@ Archive Blackboard Learn course pages and linked files.
 Keep each file linked to its source page, report missing resources, and preserve earlier file versions.
 
 This repository ships an agent skill and a Python CLI.
-The caller supplies a signed-in browser for protected requests.
+The caller supplies a signed-in browser session for cookie reads; crawls, LTI handshakes, downloads, and grades run over HTTP.
 
 ## Install the skill
 
@@ -37,11 +37,11 @@ Install the browser tool separately.
 | Requirement | Purpose |
 |---|---|
 | `uv` | Resolves Python 3.11+ and the CLI's PEP 723 dependencies (`httpx`, `yt-dlp`, `filelock`) on first `uv run`. |
-| `ego-browser` | Sends protected requests through a signed-in browser session. |
+| `ego-browser` | Supplies signed-in session cookies via CDP for protected HTTP requests. |
 
 Without `uv`, install `requirements-dev.txt` into a Python 3.11+ virtualenv on macOS or Linux.
 YouTube and TED captions use `yt-dlp` from the CLI environment, falling back to `yt-dlp` on `PATH`.
-To review the limits of previous live checks, read [SOURCES.md](SOURCES.md).
+Live checks targeted a single Blackboard Learn deployment and do not guarantee compatibility with every institutional configuration.
 
 ## Quick start
 
@@ -73,7 +73,7 @@ To see every verb, option, and exit code, run `uv run scripts/blackboard_cli.py 
 | Check domain terms and vocabulary | [GLOSSARY.md](GLOSSARY.md) |
 | Check system scope and contract invariants | [SPEC.md](SPEC.md) |
 | Report an issue, send a patch, or edit docs | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| Check previous live-site evidence | [SOURCES.md](SOURCES.md) |
+| Check architectural decisions and trade-offs | [docs/adr/](docs/adr/) |
 
 ## Do the offline tests
 

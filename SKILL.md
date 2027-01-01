@@ -19,7 +19,7 @@ When a command returns `errors[].solution`, run that command to recover.
 
 ## Authentication
 
-Protected requests use a signed-in `ego-browser` session.
+Protected requests run over HTTP using cookies read from a signed-in `ego-browser` session.
 To name a `pull` task space, pass `--browser-session`.
 When a command returns `blackboard.browser_session_required`, repair login in that browser profile and run `errors[].solution`.
 For optional services or trusted hosts, pass `--site-config PATH`.

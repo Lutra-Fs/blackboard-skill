@@ -10,7 +10,8 @@ Uses the five default triage labels verbatim (`needs-triage`, `needs-info`, `rea
 
 ### Domain docs
 
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
+Single-context layout: read [GLOSSARY.md](GLOSSARY.md) and relevant [docs/adr/](docs/adr/) files before exploring or editing.
+Use `GLOSSARY.md` terms in issues, proposals, and tests; avoid `_Avoid_` synonyms and flag any ADR contradiction explicitly instead of overriding it silently.
 
 ## Repository contracts
 
